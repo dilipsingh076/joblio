@@ -1,0 +1,11 @@
+/*
+ * Tailwind, scoped to this directory.
+ *
+ * `source(none)` plus an explicit `@source` because the default scan walks upward and would find
+ * `out/` and the CV — which both bloats the bundle and puts words from private files
+ * into a stylesheet. Measured on the other app in this project: the CSS grew 23.8 kB → 29.2 kB from
+ * scanning its own build output.
+ */
+@import "tailwindcss" source(none);
+@source "./";
+@source "../index.html";

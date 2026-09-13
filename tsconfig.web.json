@@ -1,0 +1,30 @@
+{
+  /**
+   * The browser half. Separate from tsconfig.json because it must NOT have Node types:
+   * that separation is what stops a `process.env` or a `readFile` reaching code the
+   * browser runs, which is exactly how a CV or an SMTP password would leak into a page.
+   */
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "types": [],
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+
+    "paths": {
+      "@shared/*": ["./shared/*"],
+      "@/*": ["./web/src/*"]
+    }
+  },
+  "include": ["web/src/**/*.ts", "web/src/**/*.tsx", "vite.config.ts"]
+}

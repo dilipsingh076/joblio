@@ -1,0 +1,30 @@
+# Your own things. None of this belongs in version control.
+#
+# The CV, the job list and the drafted letters are personal data — the letters especially, because
+# each one carries a recruiter's address and what you said to them.
+.env
+.env.local
+
+profile/cv.md
+profile/cv.pdf
+profile/cv.doc
+profile/cv.docx
+profile/answers.md
+profile/sender.json
+
+data/jobs.json
+data/jobs.json.tmp
+data/batches.json
+data/batches.json.tmp
+data/*.bak
+data/sent-addresses.json
+
+out/
+
+# The examples are the point — they show the shape without the contents.
+!profile/*.example
+!profile/*.example.*
+
+node_modules/
+*.tsbuildinfo
+.DS_Store

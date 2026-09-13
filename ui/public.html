@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Open roles — apply with a letter written for you</title>
+    <style>
+      /*
+       * Deep slate with an indigo accent, replacing a green-on-cream palette that
+       * read as a chess board. Type is a step larger throughout — the previous
+       * scale looked cramped on a wide screen.
+       */
+      :root {
+        --bg: #f7f8fa; --surface: #fff; --surface-2: #f1f3f7; --surface-3: #e8ebf1;
+        --line: #dfe3ea; --line-strong: #c6ccd8;
+        --ink: #10131a; --ink-2: #454c5a; --ink-3: #6c7484;
+        --brand: #3b4ee0; --brand-ink: #2b3ac9; --brand-soft: #eef0ff; --brand-line: #c3caf8;
+        --good: #0f7a52; --good-soft: #e7f6ef;
+        --warn: #9a5a00; --warn-soft: #fdf3e4;
+        --bad: #b3261e; --bad-soft: #fdecea;
+        --r: 12px; --r-sm: 8px; --r-pill: 999px;
+        --sh-1: 0 1px 2px rgba(16,19,26,.06), 0 1px 3px rgba(16,19,26,.04);
+        --sh-2: 0 4px 12px rgba(16,19,26,.08), 0 12px 32px rgba(16,19,26,.06);
+        --sh-3: 0 18px 40px rgba(16,19,26,.14);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0d1017; --surface: #151a23; --surface-2: #1b212c; --surface-3: #232b38;
+          --line: #262e3b; --line-strong: #38424f;
+          --ink: #eef1f6; --ink-2: #b3bccb; --ink-3: #8792a3;
+          --brand: #8b9bff; --brand-ink: #a5b2ff; --brand-soft: #1a2036; --brand-line: #33406b;
+          --good: #4cc294; --good-soft: #10241c;
+          --warn: #d99a3d; --warn-soft: #2a2013;
+          --bad: #ef8b83; --bad-soft: #2b1614;
+          --sh-1: 0 1px 2px rgba(0,0,0,.5);
+          --sh-2: 0 6px 20px rgba(0,0,0,.55);
+          --sh-3: 0 20px 48px rgba(0,0,0,.7);
+        }
+      }
+      * { box-sizing: border-box; }
+      html { -webkit-text-size-adjust: 100%; }
+      body {
+        margin: 0; background: var(--bg); color: var(--ink);
+        font: 16px/1.65 ui-sans-serif, -apple-system, "Segoe UI", Inter, system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      :focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; border-radius: var(--r-sm); }
+      .wrap { max-width: 1280px; margin: 0 auto; padding: 0 28px; }
+
+      /* ---------- hero ---------- */
+      header {
+        padding: 46px 0 38px;
+        background:
+          radial-gradient(1100px 340px at 12% -12%, var(--brand-soft), transparent 70%),
+          var(--surface);
+        border-bottom: 1px solid var(--line);
+      }
+      .brand { display: inline-flex; align-items: center; gap: 10px; margin-bottom: 20px; }
+      .brand .mark {
+        width: 30px; height: 30px; border-radius: 9px; background: var(--brand); color: #fff;
+        display: grid; place-items: center; font-weight: 800; font-size: 14px;
+        box-shadow: var(--sh-1);
+      }
+      .brand span { font-weight: 700; letter-spacing: -.01em; }
+      h1 {
+        margin: 0 0 12px; font-size: clamp(30px, 4.4vw, 46px); line-height: 1.1;
+        letter-spacing: -.03em; font-weight: 700; max-width: 22ch;
+      }
+      .sub { margin: 0; color: var(--ink-2); font-size: 17.5px; max-width: 66ch; }
+      .stats { display: flex; gap: 30px; flex-wrap: wrap; margin-top: 26px; }
+      .stat .n { font-size: 27px; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+      .stat .l { font-size: 13px; color: var(--ink-3); text-transform: uppercase; letter-spacing: .07em;
+                 font-weight: 650; }
+
+      main { padding: 30px 0 10px; }
+      .layout { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 30px;
+                align-items: start; }
+      @media (max-width: 1000px) { .layout { grid-template-columns: 1fr; } }
+
+      .card {
+        background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
+        box-shadow: var(--sh-1);
+      }
+      .pad { padding: 22px 24px; }
+      h2 { margin: 0 0 3px; font-size: 17px; letter-spacing: -.01em; }
+      label { display: block; font-size: 13px; color: var(--ink-2); margin-bottom: 6px; font-weight: 550; }
+      input, textarea, button {
+        font: inherit; border-radius: var(--r-sm);
+        border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink);
+      }
+      input, textarea { width: 100%; padding: 11px 13px; font-size: 15px; }
+      input::placeholder, textarea::placeholder { color: var(--ink-3); }
+      input:focus, textarea:focus {
+        border-color: var(--brand); outline: none; box-shadow: 0 0 0 4px var(--brand-soft);
+      }
+      textarea { font: 14px/1.6 ui-monospace, "SF Mono", Menlo, monospace; resize: vertical; }
+      button {
+        padding: 11px 18px; cursor: pointer; box-shadow: var(--sh-1); font-size: 15px; font-weight: 550;
+        transition: transform .08s, box-shadow .12s, background .12s, border-color .12s;
+      }
+      button:hover:not(:disabled) { border-color: var(--line-strong); box-shadow: var(--sh-2); }
+      button:active:not(:disabled) { transform: translateY(1px); }
+      button:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; }
+      button.primary, a.primary {
+        background: var(--brand); border: 1px solid var(--brand); color: #fff; font-weight: 650;
+      }
+      button.primary:hover, a.primary:hover { background: var(--brand-ink); border-color: var(--brand-ink); }
+      button.quiet { border-color: transparent; background: none; box-shadow: none; color: var(--ink-2); }
+      button.quiet:hover { background: var(--surface-2); box-shadow: none; }
+      .row { display: flex; gap: 11px; flex-wrap: wrap; align-items: center; }
+      .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+      @media (max-width: 620px) { .grid2 { grid-template-columns: 1fr; } }
+
+      /* ---------- filters ---------- */
+      .filters { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 20px; }
+      .chip {
+        padding: 9px 16px; font-size: 14.5px; border-radius: var(--r-pill);
+        border: 1px solid var(--line-strong); background: var(--surface); box-shadow: none;
+        color: var(--ink-2); font-weight: 550;
+      }
+      .chip:hover { background: var(--surface-2); box-shadow: none; }
+      .chip[aria-pressed="true"] {
+        background: var(--brand); border-color: var(--brand); color: #fff;
+      }
+
+      /* ---------- job cards ---------- */
+      .list { display: grid; gap: 14px; }
+      .job {
+        text-align: left; width: 100%; padding: 20px 22px; background: var(--surface);
+        border: 1px solid var(--line); border-radius: var(--r); cursor: pointer;
+        box-shadow: var(--sh-1); display: block;
+        transition: transform .1s, box-shadow .14s, border-color .14s;
+      }
+      .job:hover { transform: translateY(-2px); box-shadow: var(--sh-2); border-color: var(--line-strong); }
+      .job[aria-current="true"] {
+        border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft), var(--sh-2);
+      }
+      .job .role { font-weight: 680; font-size: 18.5px; letter-spacing: -.015em; line-height: 1.3; }
+      .job .co { color: var(--ink-2); font-size: 15px; margin-top: 3px; }
+      .job .meta { margin-top: 13px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+      .tag {
+        font-size: 12px; font-weight: 700; letter-spacing: .03em; padding: 4px 10px;
+        border-radius: var(--r-pill); border: 1px solid var(--line); color: var(--ink-3);
+        background: var(--surface-2); text-transform: uppercase;
+      }
+      .tag.remote { color: var(--good); border-color: transparent; background: var(--good-soft); }
+      .tag.mail { color: var(--brand); border-color: transparent; background: var(--brand-soft); }
+      .tag.link { color: var(--warn); border-color: transparent; background: var(--warn-soft); }
+
+      /* ---------- the letter ---------- */
+      pre {
+        margin: 0; padding: 20px 22px; background: var(--surface-2); border: 1px solid var(--line);
+        border-radius: var(--r-sm); white-space: pre-wrap; word-break: break-word;
+        font: 15px/1.7 inherit; max-height: 420px; overflow: auto; color: var(--ink);
+      }
+      .note {
+        padding: 13px 16px; border-radius: var(--r-sm); border: 1px solid var(--line);
+        border-left: 3px solid var(--line-strong); font-size: 14.5px; color: var(--ink-2);
+        margin: 0 0 12px; background: var(--surface-2);
+      }
+      .note.ok { border-left-color: var(--good); background: var(--good-soft); color: var(--good); }
+      .note.warn { border-left-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+      .note.bad { border-left-color: var(--bad); background: var(--bad-soft); color: var(--bad); }
+      .hint { color: var(--ink-3); font-size: 13.5px; margin: 8px 0 0; }
+      .empty {
+        text-align: center; padding: 60px 24px; color: var(--ink-3); background: var(--surface);
+        border: 1px dashed var(--line-strong); border-radius: var(--r);
+      }
+      .skeleton {
+        height: 96px; border-radius: var(--r); margin-bottom: 14px;
+        background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface-3) 50%, var(--surface-2) 75%);
+        background-size: 200% 100%; animation: sh 1.3s infinite;
+      }
+      @keyframes sh { 0% { background-position: 200% 0 } 100% { background-position: -200% 0 } }
+      @media (prefers-reduced-motion: reduce) {
+        .skeleton { animation: none } * { transition: none !important }
+      }
+      footer {
+        margin-top: 46px; padding: 30px 0 54px; border-top: 1px solid var(--line);
+        color: var(--ink-3); font-size: 13.5px;
+      }
+      a { color: var(--brand); }
+      .sticky { position: sticky; top: 24px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap">
+        <div class="brand"><span class="mark">ja</span><span>jopapplier</span></div>
+        <h1>Open roles, with the letter already written</h1>
+        <p class="sub">
+          Current openings that publish a contact address or an apply link. Paste your CV once and
+          every application comes with a letter built from it. Nothing you type is stored — no account,
+          no upload, and nothing is sent from here: applying opens your own mail app or the listing.
+        </p>
+        <div class="stats" id="stats">
+          <div class="stat"><div class="n" id="sTotal">—</div><div class="l">open roles</div></div>
+          <div class="stat"><div class="n" id="sMail">—</div><div class="l">email directly</div></div>
+          <div class="stat"><div class="n" id="sRemote">—</div><div class="l">remote</div></div>
+          <div class="stat"><div class="n" id="sFresh">—</div><div class="l">updated</div></div>
+        </div>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <div class="layout">
+        <section>
+          <div class="filters">
+            <input type="search" id="q" placeholder="Search role, company, or the listing text…"
+                   style="max-width:330px" />
+            <button class="chip" id="fRemote" aria-pressed="false">Remote only</button>
+            <button class="chip" id="fMail" aria-pressed="false">Has an email address</button>
+            <span class="hint" id="counts" style="margin:0"></span>
+          </div>
+          <div class="list" id="list">
+            <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+          </div>
+        </section>
+
+        <aside>
+          <div class="sticky">
+            <div class="card pad" style="margin-bottom:14px">
+              <h2>Your details</h2>
+              <p class="hint" style="margin-top:0">
+                Kept in this browser only. It is sent to write a letter and not stored anywhere.
+              </p>
+              <div class="grid2" style="margin-top:10px">
+                <div><label for="name">Name</label><input id="name" autocomplete="name" /></div>
+                <div><label for="email">Email</label><input id="email" type="email" autocomplete="email" /></div>
+              </div>
+              <div style="margin-top:10px">
+                <label for="cv">Your CV, pasted as text</label>
+                <textarea id="cv" rows="7" spellcheck="false"
+                  placeholder="Paste the text of your CV. Skills, roles and projects are what the letter draws on."></textarea>
+              </div>
+              <div class="row" style="margin-top:10px">
+                <button id="save">Save in this browser</button>
+                <button class="quiet" id="clear">Clear</button>
+                <span class="hint" id="saved" style="margin:0"></span>
+              </div>
+            </div>
+
+            <div class="card pad" id="letterCard">
+              <h2>The letter</h2>
+              <div id="letter">
+                <p class="hint" style="margin-top:0">Pick a role on the left and the letter appears here.</p>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <footer class="wrap">
+      Openings are read from public sources and refreshed a few times a day; each one links back to
+      where it was posted so you can check it yourself. Roles close without notice — the listing is
+      the source of truth, not this page.
+    </footer>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+        ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+      const state = { jobs: [], picked: null, remote: false, mail: false, q: "" };
+      const KEY = "jopapplier.me";
+
+      /* The CV lives in this browser. It is sent when a letter is asked for and
+         never stored on the server, so there is nothing here to leak. */
+      function loadMe() {
+        try {
+          const me = JSON.parse(localStorage.getItem(KEY) ?? "{}");
+          $("name").value = me.name ?? "";
+          $("email").value = me.email ?? "";
+          $("cv").value = me.cv ?? "";
+        } catch { /* ignore a corrupt value */ }
+      }
+      function me() {
+        return { name: $("name").value.trim(), email: $("email").value.trim(), cv: $("cv").value.trim() };
+      }
+      $("save").onclick = () => {
+        localStorage.setItem(KEY, JSON.stringify(me()));
+        $("saved").textContent = "saved in this browser";
+        setTimeout(() => ($("saved").textContent = ""), 2200);
+      };
+      $("clear").onclick = () => {
+        localStorage.removeItem(KEY);
+        $("name").value = $("email").value = $("cv").value = "";
+        $("saved").textContent = "cleared";
+        setTimeout(() => ($("saved").textContent = ""), 2200);
+      };
+
+      async function api(path, options) {
+        const r = await fetch(path, {
+          ...options,
+          headers: options?.body ? { "content-type": "application/json" } : undefined,
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+        return d;
+      }
+
+      function ago(iso) {
+        const mins = Math.round((Date.now() - Date.parse(iso)) / 60000);
+        if (mins < 2) return "just now";
+        if (mins < 60) return `${mins}m ago`;
+        const hours = Math.round(mins / 60);
+        return hours < 24 ? `${hours}h ago` : `${Math.round(hours / 24)}d ago`;
+      }
+
+      let searchTimer = null;
+      async function load() {
+        const params = new URLSearchParams();
+        if (state.q) params.set("q", state.q);
+        if (state.remote) params.set("remote", "1");
+        if (state.mail) params.set("email", "1");
+        try {
+          const d = await api(`/api/jobs?${params}`);
+          state.jobs = d.jobs;
+          $("sTotal").textContent = d.total;
+          $("sMail").textContent = d.withEmail;
+          $("sRemote").textContent = d.remote;
+          $("sFresh").textContent = ago(d.fetchedAt);
+          $("counts").textContent = `${d.jobs.length} shown`;
+          render();
+        } catch (e) {
+          $("list").innerHTML = `<div class="note bad">Could not load the list: ${esc(e.message)}</div>`;
+        }
+      }
+
+      function render() {
+        if (state.jobs.length === 0) {
+          $("list").innerHTML = `<div class="empty">Nothing matches those filters.</div>`;
+          return;
+        }
+        $("list").innerHTML = state.jobs.map((j) => `
+          <button class="job" data-id="${esc(j.id)}" aria-current="${state.picked === j.id}">
+            <div class="role">${esc(j.role)}</div>
+            <div class="co">${esc(j.company)}${j.location ? ` · ${esc(j.location)}` : ""}</div>
+            <div class="meta">
+              ${j.remote ? `<span class="tag remote">remote</span>` : ""}
+              ${j.contactEmail
+                ? `<span class="tag mail">email</span>`
+                : `<span class="tag link">apply by link</span>`}
+            </div>
+          </button>`).join("");
+        for (const el of $("list").querySelectorAll("[data-id]")) {
+          el.onclick = () => pick(el.dataset.id);
+        }
+      }
+
+      async function pick(id) {
+        state.picked = id;
+        render();
+        const job = state.jobs.find((j) => j.id === id);
+        const who = me();
+        if (!who.name || !who.cv) {
+          $("letter").innerHTML =
+            `<div class="note warn">Add your name and paste your CV, then this writes the letter.</div>`;
+          $("cv").focus();
+          return;
+        }
+        $("letter").innerHTML = `<div class="skeleton" style="height:150px"></div>`;
+        try {
+          const d = await api("/api/letter", {
+            method: "POST",
+            body: JSON.stringify({ ...who, jobId: id }),
+          });
+          showLetter(d, job);
+        } catch (e) {
+          $("letter").innerHTML = `<div class="note bad">${esc(e.message)}</div>`;
+        }
+      }
+
+      function showLetter(d, job) {
+        /* mailto: opens the visitor's own mail app with everything filled in. No
+           credential is involved and nothing is sent from the server. */
+        const mailto = d.job.contactEmail
+          ? `mailto:${encodeURIComponent(d.job.contactEmail)}` +
+            `?subject=${encodeURIComponent(d.subject)}&body=${encodeURIComponent(d.body)}`
+          : null;
+        $("letter").innerHTML = `
+          <p class="hint" style="margin:0 0 8px">
+            <strong>${esc(d.job.role)}</strong> — ${esc(d.job.company)}
+          </p>
+          <p class="hint" style="margin:0 0 10px">Subject: ${esc(d.subject)}</p>
+          <pre id="body">${esc(d.body)}</pre>
+          <div class="row" style="margin-top:12px">
+            ${mailto ? `<a class="primary" id="send" href="${esc(mailto)}"
+                 style="text-decoration:none;padding:8px 14px;border-radius:5px;display:inline-block"
+                 >Open in my mail app</a>` : ""}
+            ${d.job.applyUrl ? `<a href="${esc(d.job.applyUrl)}" target="_blank" rel="noreferrer noopener"
+                 ><button>Open the listing</button></a>` : ""}
+            <button id="copy">Copy</button>
+            <a href="${esc(d.job.sourceUrl)}" target="_blank" rel="noreferrer noopener"
+               class="hint" style="margin:0">original post</a>
+          </div>
+          <p class="hint">
+            ${mailto
+              ? "Opens your own mail app with the address, subject and letter filled in — read it, then send it yourself."
+              : "This listing gave no address, so apply through its own link. Copy the letter to paste in."}
+            Check the letter before sending: it is built from what you pasted.
+          </p>`;
+        const copy = $("copy");
+        if (copy) {
+          copy.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(`${d.subject}\n\n${d.body}`);
+              copy.textContent = "Copied";
+              setTimeout(() => (copy.textContent = "Copy"), 1800);
+            } catch {
+              copy.textContent = "Select it above to copy";
+            }
+          };
+        }
+      }
+
+      $("q").addEventListener("input", () => {
+        state.q = $("q").value;
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(load, 280);
+      });
+      for (const [id, key] of [["fRemote", "remote"], ["fMail", "mail"]]) {
+        $(id).onclick = () => {
+          state[key] = !state[key];
+          $(id).setAttribute("aria-pressed", String(state[key]));
+          load();
+        };
+      }
+
+      loadMe();
+      load();
+    </script>
+  </body>
+</html>

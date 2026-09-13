@@ -1,0 +1,30 @@
+{
+  /**
+   * solo, on its own.
+   *
+   * This is the whole program: `src/` is the tool, `shared/` is the judgement it applies. Both are
+   * inside this directory so it can be lifted into its own repository without reaching for anything.
+   */
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2023"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "types": ["node"],
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+
+    /**
+     * Nothing is compiled — tsx runs the TypeScript directly, and `npm run typecheck` only checks.
+     *
+     * A build step would mean a `dist/` to keep in step with `src/`, and for a tool somebody runs on
+     * their own machine that is a second thing to get wrong for no gain.
+     */
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts", "shared/**/*.ts"]
+}

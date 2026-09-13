@@ -1,0 +1,20 @@
+{
+  "active": "full-stack-web-developer-mtz0ecb3",
+  "resumes": [
+    {
+      "id": "full-stack-web-developer-mtz0ecb3",
+      "label": "FULL STACK WEB DEVELOPER",
+      "filename": "cv.pdf",
+      "addedAt": "2026-09-12T23:21:23.159Z",
+      "chars": 5305,
+      "sections": [
+        "summary",
+        "skills",
+        "experience",
+        "projects",
+        "education"
+      ],
+      "notes": []
+    }
+  ]
+}
