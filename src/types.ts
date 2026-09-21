@@ -66,7 +66,7 @@ export interface JobRecord {
    * most of what the free global sources offer: of 108 listings parsed from one
    * Hacker News thread, only 25 carried an address.
    */
-  appliedVia?: "email" | "link";
+  appliedVia?: "email" | "mail" | "link" | "whatsapp";
 }
 
 /**

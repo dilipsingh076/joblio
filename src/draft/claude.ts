@@ -112,8 +112,14 @@ function buildUserPrompt(job: JobRecord, cv: string): string {
     job.location ? `Location: ${job.location}` : "",
     job.contactName ? `Contact person: ${job.contactName}` : "",
     job.contactPhone ? "Applying over WhatsApp as well as email." : "",
-    job.notes ? `Listing details: ${job.notes}` : "",
-  ].filter(Boolean);
+  ];
+  if (job.notes && job.notes !== job.raw) {
+    lines.push(`Listing notes: ${job.notes}`);
+  }
+  const jd = job.raw?.trim() || job.notes?.trim();
+  if (jd) {
+    lines.push(`\n## Job Description & Requirements:\n${jd}`);
+  }
   const picked = projectsForRole(cvProjects(cv), job.role);
   const projects =
     picked.length > 0
@@ -125,7 +131,7 @@ function buildUserPrompt(job: JobRecord, cv: string): string {
           )
           .join("\n")}`
       : "";
-  return `Write the application for this opening.\n\n${lines.join("\n")}${projects}`;
+  return `Write the application for this opening.\n\n${lines.filter(Boolean).join("\n")}${projects}`;
 }
 
 export class ClaudeDraftError extends Error {
@@ -244,7 +250,7 @@ async function callOnce(
   const writing: WritingContext = {
     role: job.role,
     cv,
-    hasListingDetails: describesTheJob(job.notes),
+    hasListingDetails: describesTheJob(job.raw || job.notes),
   };
   const fault = findWritingFault(writing, parsed.emailBody, parsed.coverLetter);
   if (fault) throw new ClaudeDraftError(`Draft rejected because ${fault}`, { retryable: true });

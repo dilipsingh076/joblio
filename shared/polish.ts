@@ -186,17 +186,28 @@ export function polishEmailBody(body: string, shape?: LetterShape): PolishResult
     const kept: string[] = [];
     let removed = 0;
     for (const [index, line] of lines.entries()) {
-      const header = index < 8 ? line.match(/^\s*(subject|to|from|cc|bcc|date|re)\s*:\s*(.*)$/i) : null;
-      if (!header) {
-        kept.push(line);
+      const trimmed = line.trim();
+      const header = index < 8 ? trimmed.match(/^(subject|to|from|cc|bcc|date|re)\s*:\s*(.*)$/i) : null;
+      const isTitleLine =
+        index < 8 &&
+        /^(?:#+\s*)?(?:(?:re:\s*)?(?:job\s+)?application(?:\s+for|\s+role)?|.+?\s+(?:role\s+application|application))\s*$/i.test(
+          trimmed,
+        ) &&
+        !/^(?:dear|hello|hi|i am|i'm|my name)/i.test(trimmed);
+      if (header) {
+        if (/^subject$/i.test(header[1]!) && !straySubject) straySubject = header[2]!.trim();
+        removed++;
         continue;
       }
-      if (/^subject$/i.test(header[1]!) && !straySubject) straySubject = header[2]!.trim();
-      removed++;
+      if (isTitleLine) {
+        removed++;
+        continue;
+      }
+      kept.push(line);
     }
     if (removed > 0) {
       text = kept.join("\n").replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n").trim();
-      changes.push(`removed ${removed} mail header line(s) the model wrote into the body`);
+      changes.push(`removed ${removed} mail header or title line(s) the model wrote into the body`);
     }
   }
 

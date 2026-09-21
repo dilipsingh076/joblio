@@ -251,6 +251,7 @@ function assign(target: Partial<JobRecord>, field: keyof JobRecord, value: strin
  * does not.
  */
 export function looksLikeRole(field: string): boolean {
+  if (field.length > 120 || field.split(/\s+/).length > 15) return false;
   if (COMPANY_SUFFIX.test(field)) return false;
   return ROLE_WORDS.test(field);
 }

@@ -1,201 +1,174 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, jobsFrom, routeOf, type CvStatus, type Health, type Job, type Stats } from "./api";
-import { isOwnStep, nextStep, stateOf, type StepKey } from "./flow";
-import { StepRail } from "./StepRail";
-import { Setup } from "./screens/Setup";
-import { Find } from "./screens/Find";
-import { Write } from "./screens/Write";
-import { Apply } from "./screens/Apply";
-import { Replies } from "./screens/Replies";
-import { Pill, Problem } from "./ui";
+import { useCallback, useEffect, useState } from "react";
+import { api, jobsFrom, type CvStatus, type Health, type Job, type Stats } from "./api";
+import { Header, type TabKey } from "./components/Header";
+import { ToastProvider, useToast } from "./components/Toast";
+import { DashboardView } from "./views/DashboardView";
+import { JobsView } from "./views/JobsView";
+import { DraftsView } from "./views/DraftsView";
+import { InboxView } from "./views/InboxView";
+import { ProfileView } from "./views/ProfileView";
+import { JobDrawer } from "./components/JobDrawer";
 
-/**
- * The shell: the state every step reads, and which step is on screen.
- *
- * Jobs, health and stats are loaded here rather than per screen because the steps disagree about the
- * same numbers otherwise — Write finishes 83 letters and Send, holding its own older copy, still says
- * there is nothing to send. One `refresh` after any run keeps the whole line honest.
- */
-
-/** Every step has a screen, so any of them can be addressed by hash. */
-function hashStep(): StepKey | undefined {
+function hashToTab(): TabKey {
   const raw = window.location.hash.replace(/^#/, "");
-  return isOwnStep(raw) ? raw : undefined;
+  if (raw === "jobs" || raw === "drafts" || raw === "inbox" || raw === "profile") {
+    return raw;
+  }
+  return "dashboard";
 }
 
-export function App() {
+function MainApp() {
+  const { toast } = useToast();
   const [jobs, setJobs] = useState<Job[]>([]);
   const [health, setHealth] = useState<Health>();
   const [stats, setStats] = useState<Stats>();
   const [cv, setCv] = useState<CvStatus>();
-  const [failure, setFailure] = useState<string>();
+  const [candidateName, setCandidateName] = useState<string>("Dilip Singh");
   const [loading, setLoading] = useState(true);
-  const [step, setStep] = useState<StepKey | undefined>(hashStep);
+  const [refreshing, setRefreshing] = useState(false);
+  const [currentTab, setCurrentTab] = useState<TabKey>(hashToTab);
+  const [selectedJob, setSelectedJob] = useState<Job | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (quiet = false) => {
+    if (!quiet) setRefreshing(true);
     try {
-      const [jobsPayload, healthPayload, statsPayload, cvPayload] = await Promise.all([
-        api.jobs(),
-        api.health(),
-        api.stats(),
-        api.cv(),
-      ]);
+      const [jobsPayload, healthPayload, statsPayload, cvPayload, senderPayload] =
+        await Promise.all([
+          api.jobs(),
+          api.health(),
+          api.stats(),
+          api.cv(),
+          api.sender().catch(() => ({ name: "Dilip Singh", email: "" })),
+        ]);
       setJobs(jobsFrom(jobsPayload));
       setHealth(healthPayload);
       setStats(statsPayload);
       setCv(cvPayload);
-      setFailure(undefined);
-    } catch (error) {
-      setFailure(error instanceof Error ? error.message : "Could not reach the server.");
+      if (senderPayload?.name) setCandidateName(senderPayload.name);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Could not reach the server.", "error");
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
-  }, []);
+  }, [toast]);
 
   useEffect(() => {
-    void refresh();
+    void refresh(true);
   }, [refresh]);
 
-  // The hash is the address of a step, so Back works and a reload stays put — which matters when a
-  // ten-minute drafting run makes reloading tempting.
   useEffect(() => {
-    const onHash = () => setStep(hashStep());
+    const onHash = () => setCurrentTab(hashToTab());
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const go = useCallback((key: StepKey) => {
-    window.location.hash = key;
-    setStep(key);
-  }, []);
-
-  /**
-   * With no hash, open on the first unfinished step — but decide that once, on arrival.
-   *
-   * Somebody who has already fetched and written should land on Apply, not on Find with 87 rows
-   * telling them to fetch again. Recomputing it on every refresh looked equivalent and was not:
-   * saving the first profile answer marks Setup done, so the next refresh moved the screen out from
-   * under the person still filling in the other four fields. The landing step is a decision about
-   * where to arrive, not a property to keep re-deriving.
-   */
-  const settled = useRef(false);
-  useEffect(() => {
-    if (loading || settled.current) return;
-    settled.current = true;
-    if (!hashStep()) setStep(nextStep(health, stats));
-  }, [loading, health, stats]);
-
-  const active: StepKey = step ?? "find";
+  const handleSelectTab = (tab: TabKey) => {
+    window.location.hash = tab;
+    setCurrentTab(tab);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   return (
-    <div className="min-h-dvh bg-neutral-50 text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100">
-      <header className="sticky top-0 z-20 border-b border-neutral-200/80 bg-white/80 backdrop-blur-md dark:border-neutral-800 dark:bg-neutral-950/80">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 sm:px-6">
-          <span className="flex items-center gap-2 font-semibold tracking-tight">
-            <span className="flex size-7 items-center justify-center rounded-lg bg-indigo-600 text-sm font-bold text-white">
-              s
-            </span>
-            solo
-            <span className="hidden text-sm font-normal text-neutral-500 sm:inline">
-              job applications, on your own machine
-            </span>
-          </span>
+    <div className="min-h-screen bg-slate-50/80 text-slate-900 flex flex-col font-sans relative overflow-x-hidden">
+      {/* Dynamic Ambient Background Glows */}
+      <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden">
+        <div className="absolute -top-32 left-1/2 -translate-x-1/2 w-[1000px] h-[500px] bg-gradient-to-b from-indigo-200/35 via-violet-100/30 to-transparent blur-[120px]" />
+        <div className="absolute top-1/4 -left-32 w-96 h-96 bg-emerald-100/40 blur-[120px] rounded-full" />
+        <div className="absolute top-2/3 -right-32 w-96 h-96 bg-purple-100/40 blur-[120px] rounded-full" />
+      </div>
 
-          <div className="ml-auto flex flex-wrap items-center gap-1.5">
-            {/*
-              What the tool can actually do right now, stated where it is read rather than found out
-              when a button does nothing. Each one is a real prerequisite: no SMTP means no sending,
-              no model means letters come from templates, no resume means nothing true to say.
-            */}
-            {cv?.resumeLabel ? (
-              <button type="button" onClick={() => go("setup")} title="The resume every new letter quotes and attaches. Click to change.">
-                <Pill tone="accent" icon="file">
-                  <span className="max-w-[9rem] truncate">{cv.resumeLabel}</span>
-                </Pill>
-              </button>
-            ) : cv && cv.count === 0 ? (
-              <button type="button" onClick={() => go("setup")} title="Nothing can be drafted until there is a resume">
-                <Pill tone="warn" icon="alert">no resume</Pill>
-              </button>
-            ) : null}
+      <div className="relative z-10 flex flex-col min-h-screen">
+        <Header
+          currentTab={currentTab}
+          onSelectTab={handleSelectTab}
+          health={health}
+          stats={stats}
+          cv={cv}
+          candidateName={candidateName}
+          onRefresh={() => void refresh()}
+          refreshing={refreshing}
+        />
 
-            {health?.ollama ? (
-              <Pill
-                tone={health.ollama.reachable ? "plain" : "warn"}
-                title={health.ollama.reachable ? "Letters are written on this machine" : "Letters would come from templates"}
-              >
-                {health.ollama.reachable ? (health.ollama.model ?? "local model") : "templates only"}
-              </Pill>
-            ) : null}
+        <main className="flex-1 mx-auto max-w-7xl w-full px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+          {loading ? (
+            <div className="space-y-4 max-w-4xl mx-auto py-12">
+              <div className="h-40 rounded-3xl bg-white border border-slate-200 shadow-sm animate-pulse" />
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                <div className="h-24 rounded-2xl bg-white border border-slate-200 shadow-sm animate-pulse" />
+                <div className="h-24 rounded-2xl bg-white border border-slate-200 shadow-sm animate-pulse" />
+                <div className="h-24 rounded-2xl bg-white border border-slate-200 shadow-sm animate-pulse" />
+                <div className="h-24 rounded-2xl bg-white border border-slate-200 shadow-sm animate-pulse" />
+              </div>
+            </div>
+          ) : (
+            <>
+              {currentTab === "dashboard" && (
+                <DashboardView
+                  jobs={jobs}
+                  health={health}
+                  stats={stats}
+                  cv={cv}
+                  onNavigate={handleSelectTab}
+                  onSelectJob={(j) => setSelectedJob(j)}
+                  onRefresh={() => void refresh(true)}
+                />
+              )}
 
-            {health?.smtp ? (
-              <Pill
-                tone={health.sendingArmed ? "warn" : "plain"}
-                icon={health.sendingArmed ? "alert" : undefined}
-                title={`Sending from ${health.smtp}`}
-              >
-                {health.sendingArmed ? "sending armed" : "sending off"}
-              </Pill>
-            ) : health ? (
-              <Pill tone="warn" icon="alert">no SMTP</Pill>
-            ) : null}
-          </div>
-        </div>
-      </header>
+              {currentTab === "jobs" && (
+                <JobsView
+                  jobs={jobs}
+                  health={health}
+                  onSelectJob={(j) => setSelectedJob(j)}
+                  onRefresh={() => void refresh(true)}
+                />
+              )}
 
-      <StepRail active={active} health={health} stats={stats} go={go} />
+              {currentTab === "drafts" && (
+                <DraftsView
+                  jobs={jobs}
+                  health={health}
+                  onSelectJob={(j) => setSelectedJob(j)}
+                  onRefresh={() => void refresh(true)}
+                />
+              )}
 
-      <main className="mx-auto max-w-5xl px-4 py-6 sm:px-6 sm:py-8">
-        {failure ? (
-          <Problem why={failure} retry={() => void refresh()} />
-        ) : loading ? (
-          <Skeleton />
-        ) : active === "setup" ? (
-          <Setup health={health} onSaved={() => void refresh()} go={go} />
-        ) : active === "write" ? (
-          <Write
-            jobs={jobs}
-            state={stateOf("write", health, stats)}
-            secondsPerDraft={health?.secondsPerDraft ?? 7}
-            secondsMeasured={health?.secondsPerDraftMeasured === true}
-            onFinished={() => void refresh()}
-            go={go}
-          />
-        ) : active === "replies" ? (
-          <Replies jobs={jobs} health={health} onChanged={() => void refresh()} go={go} />
-        ) : active === "apply" ? (
-          <Apply
-            jobs={jobs}
-            state={stateOf("apply", health, stats)}
-            health={health}
-            resumeId={cv?.resumeId}
-            onFinished={() => void refresh()}
-            go={go}
-          />
-        ) : (
-          /* Find is the fallback rather than Send: it is the only step that is safe and useful in
-             every state, and the one a fresh clone needs first. */
-          <Find stats={stats} onSaved={() => void refresh()} go={go} />
-        )}
-      </main>
+              {currentTab === "inbox" && (
+                <InboxView
+                  jobs={jobs}
+                  health={health}
+                  onRefresh={() => void refresh(true)}
+                />
+              )}
+
+              {currentTab === "profile" && (
+                <ProfileView
+                  health={health}
+                  cv={cv}
+                  onRefresh={() => void refresh(true)}
+                />
+              )}
+            </>
+          )}
+        </main>
+
+        {/* Global Slide-over Drawer for Job Inspection, Ollama Drafting, and Sending */}
+        <JobDrawer
+          job={selectedJob}
+          onClose={() => setSelectedJob(null)}
+          health={health}
+          cv={cv}
+          onUpdated={() => void refresh(true)}
+        />
+      </div>
     </div>
   );
 }
 
-function Skeleton() {
+export function App() {
   return (
-    <div className="space-y-2" aria-hidden="true">
-      {Array.from({ length: 4 }, (_unused, index) => (
-        <div
-          key={index}
-          className="animate-pulse rounded-lg border border-neutral-200 bg-white p-4 dark:border-neutral-800 dark:bg-neutral-900"
-        >
-          <div className="h-3 w-2/5 rounded bg-neutral-200 dark:bg-neutral-800" />
-          <div className="mt-2.5 h-2.5 w-1/4 rounded bg-neutral-200 dark:bg-neutral-800" />
-        </div>
-      ))}
-    </div>
+    <ToastProvider>
+      <MainApp />
+    </ToastProvider>
   );
 }
-
-export { routeOf };

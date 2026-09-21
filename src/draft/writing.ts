@@ -29,9 +29,9 @@
  * reference "your requirements" and "your job description" for openings that
  * consisted of a job title and two email addresses.
  */
-export function describesTheJob(notes: string | undefined): boolean {
-  if (!notes) return false;
-  const prose = notes
+export function describesTheJob(notesOrRaw: string | undefined): boolean {
+  if (!notesOrRaw) return false;
+  const prose = notesOrRaw
     // Our own bookkeeping is not the employer describing the job. "Full Time;
     // remote; via HN: <url>" survived as 26 characters and five words, which was
     // enough to license "suits your requirements" on every imported listing.

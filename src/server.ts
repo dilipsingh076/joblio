@@ -1,3 +1,4 @@
+import "./env.js";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
@@ -33,6 +34,7 @@ import * as mail from "./mail.js";
 import { ENV_FILE, ROOT } from "./paths.js";
 import { findPhone } from "./phone.js";
 import { fillSenderGaps, loadProfile, profileGaps, writeSender } from "./profile.js";
+import * as sentlog from "./sentlog.js";
 import * as store from "./store.js";
 import {
   renderTemplate,
@@ -44,6 +46,14 @@ import { canGenerate, EXAMPLE_JOB, generateTemplate } from "./draft/templategen.
 import { isTemplateKey, readTemplates, writeTemplate } from "./templates.js";
 import { isStatus, type JobRecord } from "./types.js";
 import * as whatsapp from "./whatsapp.js";
+import {
+  getAutoFetchState,
+  runAutoFetch,
+  startAutoFetchScheduler,
+  updateAutoFetchConfig,
+} from "./sources/autofetch.js";
+import * as autopilot from "./autopilot.js";
+import { generateFormAnswers } from "./draft/formanswers.js";
 
 dotenv.config({ path: ENV_FILE, quiet: true });
 
@@ -94,6 +104,8 @@ const ALLOWED_HOSTS = new Set([
   `127.0.0.1:${PORT}`,
   `localhost:${PORT}`,
   `[::1]:${PORT}`,
+  `127.0.0.1:5180`,
+  `localhost:5180`,
 ]);
 
 function isAllowedHost(request: IncomingMessage): boolean {
@@ -884,6 +896,84 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     return;
   }
 
+  if (path === "/api/autofetch" && method === "GET") {
+    sendJson(response, 200, getAutoFetchState());
+    return;
+  }
+
+  if (path === "/api/autofetch/trigger" && method === "POST") {
+    try {
+      const result = await runAutoFetch();
+      sendJson(response, 200, { success: true, ...result, state: getAutoFetchState() });
+    } catch (error) {
+      sendJson(response, 400, { error: (error as Error).message, state: getAutoFetchState() });
+    }
+    return;
+  }
+
+  if (path === "/api/autofetch/config" && method === "POST") {
+    const body = await readJsonBody(request);
+    const updated = updateAutoFetchConfig(body);
+    sendJson(response, 200, updated);
+    return;
+  }
+
+  if (path === "/api/autopilot" && method === "GET") {
+    sendJson(response, 200, await autopilot.getAutopilotState());
+    return;
+  }
+
+  if (path === "/api/autopilot/trigger" && method === "POST") {
+    try {
+      const result = await autopilot.runAutopilotCycle();
+      sendJson(response, 200, { success: true, ...result });
+    } catch (error) {
+      sendJson(response, 400, { error: (error as Error).message, state: await autopilot.getAutopilotState() });
+    }
+    return;
+  }
+
+  if (path === "/api/autopilot/config" && method === "POST") {
+    const body = await readJsonBody(request);
+    const updated = await autopilot.updateAutopilotConfig(body);
+    sendJson(response, 200, updated);
+    return;
+  }
+
+  if (path === "/api/ollama/test" && method === "POST") {
+    const body = await readJsonBody(request);
+    const prompt = typeof body.prompt === "string" ? body.prompt : "Hello";
+    try {
+      const s = await ollama.status();
+      if (!s.reachable) {
+        sendJson(response, 200, {
+          success: false,
+          error: `Ollama is offline or unreachable at ${s.host}. Start it with 'ollama serve'.`,
+          status: s,
+        });
+        return;
+      }
+      const res = await fetch(`${s.host}/api/chat`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: s.model,
+          stream: false,
+          messages: [{ role: "user", content: prompt }],
+        }),
+      });
+      const data = (await res.json()) as { message?: { content?: string } };
+      sendJson(response, 200, {
+        success: true,
+        content: data.message?.content || "No response received",
+        model: s.model,
+      });
+    } catch (error) {
+      sendJson(response, 502, { success: false, error: (error as Error).message });
+    }
+    return;
+  }
+
   // Openings from Hacker News's monthly hiring thread — free, global, no key, and
   // the only such source that carries a contact address. Preview then save, like
   // every other way data gets in.
@@ -902,6 +992,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       // Strip the preview-only fields before they reach the store.
       const records: JobRecord[] = result.openings.map(({ remote, excerpt, hnUrl, ...rest }) => ({
         ...(rest as JobRecord),
+        raw: rest.raw || excerpt,
         sourceUrl: hnUrl,
         notes: [rest.notes, `via HN: ${hnUrl}`].filter(Boolean).join("; "),
       }));
@@ -1319,9 +1410,12 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
 
       try {
         const messageId = await mail.send(message);
+        const sentAt = new Date().toISOString();
+        await sentlog.record(message.to, sentAt);
         const updated = await store.update(job.id, {
           status: "SENT",
-          sentAt: new Date().toISOString(),
+          sentAt,
+          appliedVia: "mail",
           lastError: undefined,
         });
         sendJson(response, 200, { dryRun: false, messageId, job: updated });
@@ -1329,6 +1423,80 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         const reason = (error as Error).message;
         await store.update(job.id, { lastError: reason });
         sendJson(response, 502, { error: reason });
+      }
+      return;
+    }
+
+    if (action === "/test-send" && method === "POST") {
+      const draft = await readDraft(job.id);
+      if (!draft) {
+        sendJson(response, 400, { error: "no draft yet — generate one first" });
+        return;
+      }
+      const profile = await loadProfile();
+      const ownEmail = profile.sender.email || process.env.SMTP_USER;
+      if (!ownEmail) {
+        sendJson(response, 400, { error: "No email address found in profile or SMTP settings" });
+        return;
+      }
+      try {
+        const message = await mail.prepare(job, draft);
+        message.to = ownEmail;
+        message.subject = `[TEST APPLICATION] ${message.subject}`;
+        const messageId = await mail.send(message);
+        sendJson(response, 200, { success: true, messageId, sentTo: ownEmail });
+      } catch (error) {
+        sendJson(response, 502, { error: (error as Error).message });
+      }
+      return;
+    }
+
+    if (action === "/form-answers" && (method === "GET" || method === "POST")) {
+      try {
+        const answers = await generateFormAnswers(job);
+        sendJson(response, 200, answers);
+      } catch (error) {
+        sendJson(response, 500, { error: (error as Error).message });
+      }
+      return;
+    }
+
+    if (action === "/followup/send" && method === "POST") {
+      if (!job.contactEmail) {
+        sendJson(response, 400, { error: "This opening has no direct recruiter email address" });
+        return;
+      }
+      if (job.appliedVia === "link") {
+        sendJson(response, 400, { error: "This was submitted as a link application with no email recipient" });
+        return;
+      }
+      const daysWaiting = job.sentAt ? Math.floor((Date.now() - Date.parse(job.sentAt)) / 86_400_000) : 0;
+      try {
+        const nudge = await followup.compose(job, daysWaiting);
+        const nudgeDraft = {
+          subject: nudge.subject,
+          emailBody: nudge.body,
+          coverLetter: "",
+          generatedBy: "template" as const,
+          generatedAt: new Date().toISOString(),
+        };
+        const message = await mail.prepare(job, nudgeDraft);
+
+        if (!mail.sendingAllowed()) {
+          sendJson(response, 403, { error: "Sending is disarmed (ALLOW_SEND is not 1)" });
+          return;
+        }
+
+        await mail.send(message);
+        if (job.contactEmail) {
+          await sentlog.record(job.contactEmail);
+        }
+        const updated = await store.update(job.id, {
+          followUpSentAt: new Date().toISOString(),
+        });
+        sendJson(response, 200, { success: true, job: await jobDetail(updated), subject: nudge.subject });
+      } catch (error) {
+        sendJson(response, 502, { error: (error as Error).message });
       }
       return;
     }
@@ -1454,6 +1622,8 @@ server.listen(PORT, HOST, () => {
     console.log(`\n  ! ${credentials}`);
     console.log("    Drafting and applying by link still work — only sending is disabled.");
   }
+  startAutoFetchScheduler();
+  void autopilot.startAutopilotScheduler();
   console.log("Ctrl-C to stop.");
 
   // Load the model now, while the dashboard is being read, so the first draft

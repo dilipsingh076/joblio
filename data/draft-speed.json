@@ -1,84 +1,84 @@
 {
   "samples": [
     {
-      "seconds": 7.536,
-      "model": "qwen2.5:3b"
+      "seconds": 14.015,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 6.512,
-      "model": "qwen2.5:3b"
+      "seconds": 13.762,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 13.299,
-      "model": "qwen2.5:3b"
+      "seconds": 7.118,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 7.686,
-      "model": "qwen2.5:3b"
+      "seconds": 16.6,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 13.987,
-      "model": "qwen2.5:3b"
+      "seconds": 7.569,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 7.142,
-      "model": "qwen2.5:3b"
+      "seconds": 7.955,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 16.918,
-      "model": "qwen2.5:3b"
+      "seconds": 8.542,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 14.3,
-      "model": "qwen2.5:3b"
+      "seconds": 14.846,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 8.06,
-      "model": "qwen2.5:3b"
+      "seconds": 16.108,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 8.223,
-      "model": "qwen2.5:3b"
+      "seconds": 14.406,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 18.011,
-      "model": "qwen2.5:3b"
+      "seconds": 15.28,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 11.487,
-      "model": "qwen2.5:3b"
+      "seconds": 19.202,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 24.148,
-      "model": "qwen2.5:3b"
+      "seconds": 9.252,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 9.008,
-      "model": "qwen2.5:3b"
+      "seconds": 9.126,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 26.858,
-      "model": "qwen2.5:3b"
+      "seconds": 19.264,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 9.749,
-      "model": "qwen2.5:3b"
+      "seconds": 8.157,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 10.869,
-      "model": "qwen2.5:3b"
+      "seconds": 10.288,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 16.207,
-      "model": "qwen2.5:3b"
+      "seconds": 17.079,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 17.256,
-      "model": "qwen2.5:3b"
+      "seconds": 10.278,
+      "model": "llama3.2:latest"
     },
     {
-      "seconds": 19.411,
-      "model": "qwen2.5:3b"
+      "seconds": 13.02,
+      "model": "llama3.2:latest"
     }
   ]
 }

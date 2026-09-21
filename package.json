@@ -1,25 +1,27 @@
 {
-  "name": "solo",
+  "name": "joblio",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Job applications on your own machine. No backend, no database, no account.",
+  "description": "Joblio - Local-first automated AI job application engine and tracker.",
   "engines": {
     "node": ">=20.19"
   },
   "scripts": {
     "start": "tsx src/server.ts",
+    "build": "npm run web:build",
+    "dev": "vite",
     "cli": "tsx src/cli.ts",
     "board": "tsx src/public-server.ts",
     "portal": "tsx src/portal.ts",
     "typecheck": "tsc -b",
     "fetch": "tsx src/cli.ts fetch",
+    "autofetch": "tsx src/cli.ts fetch",
     "draft": "tsx src/cli.ts draft --all",
     "send": "tsx src/cli.ts send --all",
     "doctor": "tsx src/cli.ts doctor",
     "web:dev": "vite",
-    "web:build": "tsc -b tsconfig.web.json && vite build",
-    "dev": "vite"
+    "web:build": "tsc -b tsconfig.web.json && vite build"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.115.0",
@@ -27,7 +29,7 @@
     "imapflow": "^1.6.5",
     "libphonenumber-js": "^1.13.10",
     "mammoth": "^1.12.0",
-    "nodemailer": "^9.0.4",
+    "nodemailer": "^9.1.1",
     "pdfjs-dist": "^6.2.108",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",

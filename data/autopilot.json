@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "autoDraft": true,
+  "minDraftScore": 60,
+  "autoSend": false,
+  "minSendScore": 80,
+  "maxDailySends": 15,
+  "todaySends": 0,
+  "lastResetDate": "2026-09-21",
+  "lastRunAt": "2026-09-21T04:55:58.945Z",
+  "lastAction": "Openings checked, all up to date",
+  "isBusy": true,
+  "queuedDraftsCount": 0,
+  "queuedSendsCount": 0
+}

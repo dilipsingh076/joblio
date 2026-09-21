@@ -1,3 +1,4 @@
+import "../env.js";
 import {
   answeredFacts,
   findExperienceMismatch,
@@ -201,17 +202,22 @@ function projectShortlist(cv: string, job: JobRecord, instructions?: string): st
 }
 
 function jobDescription(job: JobRecord): string {
-  return [
+  const lines = [
     job.company
       ? `Company: ${job.company}`
       : "Company: NOT GIVEN — do not invent one; address the hiring team.",
     `Role: ${job.role}`,
     job.location ? `Location: ${job.location}` : "",
     job.contactName ? `Contact person: ${job.contactName}` : "",
-    job.notes ? `Listing details: ${job.notes}` : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
+  ];
+  if (job.notes && job.notes !== job.raw) {
+    lines.push(`Listing notes: ${job.notes}`);
+  }
+  const jd = job.raw?.trim() || job.notes?.trim();
+  if (jd) {
+    lines.push(`\n## Job Description & Requirements:\n${jd}`);
+  }
+  return lines.filter(Boolean).join("\n");
 }
 
 /**
@@ -239,18 +245,17 @@ const REQUESTS: Record<
 > = {
   email: {
     instruction: (knowsAvailability) =>
-      `Write the application email for this opening. Between ${LENGTH_ASK.min} and ${LENGTH_ASK.max} ` +
-      `words — do not write fewer than ${LENGTH_ASK.min}. ` +
+      `Write a personalized, tailored job application email for this opening based directly on the Job Description & Requirements provided above. ` +
+      `Between ${LENGTH_ASK.min} and ${LENGTH_ASK.max} words — do not write fewer than ${LENGTH_ASK.min}. ` +
       "Plain text with real line breaks. " +
-      "Open by naming the role, give two or three concrete reasons drawn from the CV, " +
-      (knowsAvailability ? "state availability using the standing answers, " : "") +
-      "close with a single call to action, and mention that the CV is attached. " +
-      // No subject: it is built from the role and the candidate's name, which is
-      // both consistent and a few tokens cheaper than generating one.
+      "Open by naming the role, directly reference key requirements or technologies mentioned in the Job Description, and connect them with 2 or 3 concrete reasons and projects drawn from the candidate's CV. " +
+      (knowsAvailability ? "State availability using the standing answers. " : "") +
+      "Close with a professional call to action, and mention that the CV is attached. " +
+      "Do NOT output a subject line, title headers, or placeholders. Do NOT use canned fallback template phrases — write authentically from the JD. " +
       "Write the body only — no subject line.",
     schema: {
       type: "object",
-      properties: { emailBody: { type: "string", maxLength: 1600 } },
+      properties: { emailBody: { type: "string" } },
       required: ["emailBody"],
     },
     fields: ["emailBody"],
@@ -262,7 +267,7 @@ const REQUESTS: Record<
       "first name. Name the role, give one genuine reason from the CV, and offer the CV.",
     schema: {
       type: "object",
-      properties: { whatsappMessage: { type: "string", maxLength: 700 } },
+      properties: { whatsappMessage: { type: "string" } },
       required: ["whatsappMessage"],
     },
     fields: ["whatsappMessage"],
@@ -275,7 +280,7 @@ const REQUESTS: Record<
       "email and not a restatement of one. Draw on named projects from the CV.",
     schema: {
       type: "object",
-      properties: { coverLetter: { type: "string", maxLength: 2800 } },
+      properties: { coverLetter: { type: "string" } },
       required: ["coverLetter"],
     },
     fields: ["coverLetter"],
@@ -620,13 +625,13 @@ export async function draftWithOllama(
   const system = buildSystemPrompt(profile, {
     role: job.role,
     cv: profile.cv,
-    hasListingDetails: describesTheJob(job.notes),
+    hasListingDetails: describesTheJob(job.raw || job.notes),
   });
   const shortlist = projectShortlist(profile.cv, job, options.instructions);
   const writing: WritingContext = {
     role: job.role,
     cv: profile.cv,
-    hasListingDetails: describesTheJob(job.notes),
+    hasListingDetails: describesTheJob(job.raw || job.notes),
     company: job.company?.trim() || undefined,
   };
   lastEvalCount = 0;

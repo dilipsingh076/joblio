@@ -201,9 +201,9 @@ export function parsePost(html: string, hnUrl: string): HnOpening | undefined {
     source: "hn-who-is-hiring",
     status: "NEW",
     addedAt: new Date().toISOString(),
-    raw: firstLine.slice(0, 300),
+    raw: text.slice(0, 4000),
     remote,
-    excerpt: text.slice(0, 400),
+    excerpt: text.slice(0, 4000),
     hnUrl,
   };
 }

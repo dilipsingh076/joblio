@@ -1,3 +1,4 @@
+import "../env.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { loadProfile } from "../profile.js";
 import { join } from "node:path";
@@ -83,13 +84,21 @@ export async function writeDraft(job: JobRecord, draft: Draft): Promise<void> {
  * works). Set DRAFT_PROVIDER to pin one.
  */
 export async function resolveChain(options: DraftOptions = {}): Promise<Provider[]> {
-  const forced = options.templateOnly ? "template" : options.provider ?? envProvider();
-  if (forced) return [forced, "template"].filter((p, i, a) => a.indexOf(p) === i) as Provider[];
+  if (options.templateOnly) {
+    return ["template"];
+  }
+
+  const forced = options.provider ?? envProvider();
+  if (forced) {
+    return [forced];
+  }
 
   const chain: Provider[] = [];
   if (hasResolvableCredential() && !claudeDisabledReason()) chain.push("claude");
   if (await ollamaAvailable()) chain.push("ollama");
-  chain.push("template");
+
+  // Fallback to static template is strictly disabled: emails must be dynamically
+  // generated based on the actual job description.
   return chain;
 }
 
@@ -123,8 +132,8 @@ async function runProvider(
 }
 
 /**
- * Produce a draft for one job, walking the provider chain until one succeeds.
- * Templates are last and cannot fail, so this always returns something.
+ * Produce a draft for one job, walking the AI provider chain.
+ * Silently falling back to static boilerplate template data is prevented.
  */
 export async function draftJob(job: JobRecord, options: DraftOptions = {}): Promise<DraftResult> {
   const existing = await readDraft(job.id);
@@ -133,6 +142,12 @@ export async function draftJob(job: JobRecord, options: DraftOptions = {}): Prom
   }
 
   const chain = await resolveChain(options);
+  if (chain.length === 0) {
+    throw new Error(
+      "No AI drafting provider available (Ollama is not running and Claude is unconfigured). Fallback template data is disabled — please start Ollama or configure Claude to generate dynamic emails based on the job description.",
+    );
+  }
+
   const attempts: DraftResult["attempts"] = [];
 
   for (const provider of chain) {
@@ -152,8 +167,7 @@ export async function draftJob(job: JobRecord, options: DraftOptions = {}): Prom
     }
   }
 
-  // Unreachable in practice: the template provider does not throw.
   throw new Error(
-    `every provider failed: ${attempts.map((a) => `${a.provider} (${a.error})`).join("; ")}`,
+    `Failed to generate draft from job description: ${attempts.map((a) => `${a.provider} (${a.error})`).join("; ")}`,
   );
 }

@@ -28,7 +28,8 @@ export interface Job {
   sentAt?: string;
   repliedAt?: string;
   bouncedAt?: string;
-  appliedVia?: "mail" | "link" | "whatsapp";
+  followUpSentAt?: string;
+  appliedVia?: "email" | "mail" | "link" | "whatsapp";
   hasDraft?: boolean;
   fit?: {
     likelyMismatch: boolean;
@@ -277,6 +278,54 @@ export interface Started {
   summary: BatchSummary;
 }
 
+export interface AutoFetchStatus {
+  enabled: boolean;
+  intervalHours: number;
+  running: boolean;
+  lastRunAt: string | null;
+  lastAdded: number;
+  lastUpdated: number;
+  lastError: string | null;
+  nextRunAt: string | null;
+  totalRuns: number;
+}
+
+export interface AutopilotStatus {
+  enabled: boolean;
+  autoDraft: boolean;
+  minDraftScore: number;
+  autoSend: boolean;
+  minSendScore: number;
+  maxDailySends: number;
+  todaySends: number;
+  lastResetDate: string;
+  lastRunAt: string | null;
+  lastAction: string | null;
+  isBusy: boolean;
+  queuedDraftsCount: number;
+  queuedSendsCount: number;
+}
+
+export interface FormAnswers {
+  jobId: string;
+  company: string;
+  role: string;
+  whyJoin: string;
+  relevantExperience: string;
+  coverNote: string;
+  quickFacts: {
+    name: string;
+    email: string;
+    phone: string;
+    noticePeriod: string;
+    visaStatus: string;
+    salaryExpectation: string;
+    portfolioUrl?: string;
+    linkedinUrl?: string;
+    githubUrl?: string;
+  };
+}
+
 /** What a selection would really do once per-address dedupe and the already-sent rows are taken out. */
 export interface Preflight {
   selected: number;
@@ -380,6 +429,30 @@ export const api = {
    */
   markApplied: (id: string) =>
     post<{ job: Job; draft: Draft }>(`/api/jobs/${encodeURIComponent(id)}/applied`, {}),
+
+  sendEmail: (id: string, dryRun = false) =>
+    post<{ dryRun?: boolean; sent?: boolean; messageId?: string; preview?: string }>(
+      `/api/jobs/${encodeURIComponent(id)}/send`,
+      { dryRun },
+    ),
+
+  testSendEmail: (id: string) =>
+    post<{ success: boolean; messageId: string; sentTo: string }>(
+      `/api/jobs/${encodeURIComponent(id)}/test-send`,
+      {},
+    ),
+
+  testOllama: (prompt: string) =>
+    post<{ success: boolean; content?: string; error?: string; model?: string }>(
+      "/api/ollama/test",
+      { prompt },
+    ),
+
+  saveJob: (id: string, patch: Partial<Job>) =>
+    request<{ job: Job }>(`/api/jobs/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
   health: () => request<Health>("/api/health"),
   stats: () => request<Stats>("/api/stats"),
   // ── Setup ───────────────────────────────────────────────────────────────────
@@ -453,6 +526,9 @@ export const api = {
    */
   scanInbox: (sinceDays: number) => post<ScanResult>("/api/inbox/scan", { sinceDays }),
 
+  draftReply: (jobId: string, question: string) =>
+    post<{ subject: string; body: string }>("/api/reply/draft", { jobId, question }),
+
   followUps: () => request<FollowUps>("/api/followups"),
 
   /** `dryRun` is explicit at the call site for the same reason sending is. */
@@ -487,6 +563,36 @@ export const api = {
 
   fetchHn: (body: { save?: boolean; emailOnly?: boolean; remoteOnly?: boolean; match?: string }) =>
     post<{ openings: Listing[]; saved: { added?: number; updated?: number } | null }>("/api/sources/hn", body),
+
+  // ── Auto-Fetch Background Engine ───────────────────────────────────────────
+  getAutoFetch: () => request<AutoFetchStatus>("/api/autofetch"),
+  triggerAutoFetch: () =>
+    post<{ success: boolean; added: number; updated: number; totalFound: number; state: AutoFetchStatus }>(
+      "/api/autofetch/trigger",
+      {},
+    ),
+  updateAutoFetchConfig: (config: { enabled?: boolean; intervalHours?: number }) =>
+    post<AutoFetchStatus>("/api/autofetch/config", config),
+
+  // ── Autopilot Autonomous Co-Pilot ──────────────────────────────────────────
+  getAutopilot: () => request<AutopilotStatus>("/api/autopilot"),
+  triggerAutopilot: () =>
+    post<{ success: boolean; drafted: number; sent: number; state: AutopilotStatus }>(
+      "/api/autopilot/trigger",
+      {},
+    ),
+  updateAutopilotConfig: (config: Partial<AutopilotStatus>) =>
+    post<AutopilotStatus>("/api/autopilot/config", config),
+
+  // ── Single-Person Enhancements ─────────────────────────────────────────────
+  getFormAnswers: (jobId: string) =>
+    post<FormAnswers>(`/api/jobs/${encodeURIComponent(jobId)}/form-answers`, {}),
+
+  sendJobFollowUp: (jobId: string) =>
+    post<{ success: boolean; job: JobDetail; subject: string }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/followup/send`,
+      {},
+    ),
 
   // ── Write ───────────────────────────────────────────────────────────────────
   /**
