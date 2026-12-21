@@ -2,18 +2,23 @@ import "../env.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { loadProfile } from "../profile.js";
 import { join } from "node:path";
+import { DEFAULT_PROFILE_ID } from "../db.js";
 import { jobOutDir } from "../paths.js";
+import { assertProfileExists, readCompanyData } from "../profiles.js";
 import type { Draft, JobRecord } from "../types.js";
 import { claudeDisabledReason, draftWithClaude, hasResolvableCredential } from "./claude.js";
 import { available as ollamaAvailable, draftWithOllama, type DraftField } from "./ollama.js";
 import { draftFromTemplate } from "./template.js";
+import { draftFromFacts } from "./factual.js";
+import { draftCompanyPitch } from "./pitch.js";
+import { requiredSubject } from "../../shared/requirements.js";
 
 const DRAFT_FILE = "draft.json";
 const COVER_FILE = "cover.md";
 const EMAIL_FILE = "email.txt";
 const WHATSAPP_FILE = "whatsapp.txt";
 
-export type Provider = "claude" | "ollama" | "template";
+export type Provider = "claude" | "ollama" | "template" | "facts" | "pitch";
 
 export interface DraftOptions {
   /** Regenerate even if a draft is already on disk. */
@@ -37,6 +42,8 @@ export interface DraftOptions {
    * particular to the job being applied to.
    */
   instructions?: string;
+  /** Profile whose draft directory and facts are used. Defaults to `"me"`. */
+  profileId?: string;
 }
 
 /** Email plus WhatsApp unless email-only mode is on. */
@@ -49,9 +56,9 @@ export function emailOnly(env: NodeJS.ProcessEnv = process.env): boolean {
   return (env.EMAIL_ONLY ?? "1").trim() !== "0";
 }
 
-export async function readDraft(id: string): Promise<Draft | undefined> {
+export async function readDraft(id: string, profileId = DEFAULT_PROFILE_ID): Promise<Draft | undefined> {
   try {
-    const text = await readFile(join(jobOutDir(id), DRAFT_FILE), "utf8");
+    const text = await readFile(join(jobOutDir(id, profileId), DRAFT_FILE), "utf8");
     return JSON.parse(text) as Draft;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
@@ -59,8 +66,8 @@ export async function readDraft(id: string): Promise<Draft | undefined> {
   }
 }
 
-export async function writeDraft(job: JobRecord, draft: Draft): Promise<void> {
-  const dir = jobOutDir(job.id);
+export async function writeDraft(job: JobRecord, draft: Draft, profileId = DEFAULT_PROFILE_ID): Promise<void> {
+  const dir = jobOutDir(job.id, profileId);
   await mkdir(dir, { recursive: true });
   await Promise.all([
     writeFile(join(dir, DRAFT_FILE), `${JSON.stringify(draft, null, 2)}\n`, "utf8"),
@@ -86,6 +93,12 @@ export async function writeDraft(job: JobRecord, draft: Draft): Promise<void> {
 export async function resolveChain(options: DraftOptions = {}): Promise<Provider[]> {
   if (options.templateOnly) {
     return ["template"];
+  }
+
+  // Letters are built from the CV unless AI writing is asked for: in .env, or by
+  // giving instructions for one letter, which only a model can follow.
+  if (!options.provider && !options.instructions && process.env.LETTER_STYLE?.trim().toLowerCase() !== "ai") {
+    return ["facts"];
   }
 
   const forced = options.provider ?? envProvider();
@@ -120,6 +133,7 @@ async function runProvider(
   options: DraftOptions,
   existing: Draft | undefined,
 ): Promise<Draft> {
+  if (provider === "facts") return draftFromFacts(job, await loadProfile());
   if (provider === "claude") return draftWithClaude(job);
   if (provider === "ollama") {
     return draftWithOllama(job, {
@@ -136,9 +150,23 @@ async function runProvider(
  * Silently falling back to static boilerplate template data is prevented.
  */
 export async function draftJob(job: JobRecord, options: DraftOptions = {}): Promise<DraftResult> {
-  const existing = await readDraft(job.id);
+  const profileId = options.profileId ?? DEFAULT_PROFILE_ID;
+  const existing = await readDraft(job.id, profileId);
   if (!options.force && existing) {
     return { draft: existing, cached: true, attempts: [] };
+  }
+
+  // Company pitch letters are assembled strictly from company.json + facts.md,
+  // optionally personalized from verified quotes in the public post text (raw + role).
+  // Never read the personal CV, sender.json, or answers.md, and never call Claude/cloud models.
+  if (profileId !== DEFAULT_PROFILE_ID) {
+    const profileRecord = assertProfileExists(profileId);
+    if (profileRecord.type === "company") {
+      const { company, facts } = await readCompanyData(profileId);
+      const draft = await draftCompanyPitch(job, company, facts);
+      await writeDraft(job, draft, profileId);
+      return { draft, cached: false, attempts: [] };
+    }
   }
 
   const chain = await resolveChain(options);
@@ -156,7 +184,13 @@ export async function draftJob(job: JobRecord, options: DraftOptions = {}): Prom
       // Stamped here rather than inside each provider: they all quote the same profile, and one
       // of them forgetting would leave a letter whose source could not be identified later.
       const profile = await loadProfile();
-      const draft = { ...generated, resumeId: profile.resumeId, resumeLabel: profile.resumeLabel };
+      const draft = {
+        ...generated,
+        // A subject the post dictates wins, whoever wrote the letter.
+        subject: requiredSubject(job.raw ?? "", job.role, profile.sender.name) ?? generated.subject,
+        resumeId: profile.resumeId,
+        resumeLabel: profile.resumeLabel,
+      };
       await writeDraft(job, draft);
       return { draft, cached: false, attempts };
     } catch (error) {

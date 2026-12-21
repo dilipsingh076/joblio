@@ -113,6 +113,13 @@ const TOPICS: Topic[] = [
     ),
     label: /salary|compensation|package|expectation|remunerat/i,
   },
+  {
+    // Agreeing to a figure is the candidate's call, whatever answers.md says about salary.
+    name: "acceptance of a quoted pay figure",
+    claim:
+      /\b(?:comfortable|happy|fine|okay|agreeable|satisfied) with\b[^!?]*(?:compensation|salary|pay\b|package|\brate\b)|(?:USD|EUR|GBP|INR|[$€£₹])\s?\d[\d,.]*\s?(?:k\b)?\s*(?:\/|per )\s*(?:month|year|hour|annum)/i,
+    label: /(?!)/,
+  },
 ];
 
 /** Sentence-splitting good enough to quote the offending claim back. */
@@ -125,7 +132,8 @@ const TOPICS: Topic[] = [
  * shared a name, because inlining would have made one silently shadow the other.
  */
 function claimSentences(text: string): string[] {
-  return text.replace(/\s+/g, " ").match(/[^.!?]+[.!?]*/g) ?? [text];
+  // A full stop ends a sentence only before a space: "React.js" must not cut a claim in half.
+  return text.replace(/\s+/g, " ").match(/(?:[^.!?]|[.!?](?=[^\s.!?]))+[.!?]*/g) ?? [text];
 }
 
 export interface UnsupportedClaim {
@@ -281,6 +289,7 @@ const CLAIMS_ABILITY = [
   /\bI(?:'ve| have) (?:worked|built|used|developed|delivered|shipped|led)\b/i,
   /\b(?:proficient|experienced|skilled|versed|fluent|comfortable|familiar)\s+(?:in|with)\b/i,
   /\bhands[- ]on\b/i,
+  /\b(?:comfortable|familiar)\s+(?:working\s+)?(?:in|with)\b|\bfamiliarity with\b/i,
   /\bit involves\b|\bthis involves\b|\bas it involves\b/i,
   /\bexpertise in\b|\bbackground in\b/i,
   /**
@@ -417,4 +426,19 @@ export function findFabricatedSkills(letter: string, cv: string, company?: strin
   }
 
   return found;
+}
+
+/**
+ * The standing answers that belong in a letter for this job.
+ *
+ * "Willing to relocate to Dubai / UAE" licensed any relocation claim, so letters
+ * offered to move to Atlanta and to Europe. A UAE answer (and an AED salary) is
+ * only given to the model, and only licenses a claim, for a job located there.
+ */
+export function answersForJob(answers: string, jobText: string): string {
+  if (/\b(?:dubai|uae|abu dhabi|sharjah|united arab emirates)\b/i.test(jobText)) return answers;
+  return answers
+    .split("\n")
+    .filter((line) => !/^\s*[-*•][^:]*(?:dubai|uae|\baed\b)/i.test(line))
+    .join("\n");
 }

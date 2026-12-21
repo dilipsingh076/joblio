@@ -1,417 +1,634 @@
-import { useState, useEffect } from "react";
-import { api, type Job, type Health, type FollowUps } from "../api";
+import { useEffect, useMemo, useState } from "react";
+import { buildChatEntries } from "@shared/outreach-chats";
+import { api, type FollowUps, type Health, type Job, type OutreachContact } from "../api";
+import { AccountSelect, useAccount } from "../components/AccountSelect";
+import type { TabKey } from "../components/Header";
+import { ChatInbox } from "../components/ChatInbox";
 import { useToast } from "../components/Toast";
+import { Badge, Button, Card, Tabs, type BadgeTone } from "../primitives";
 
 interface InboxViewProps {
   jobs: Job[];
   health?: Health;
+  isCompany?: boolean;
+  companyName?: string;
   onRefresh: () => void;
+  onSelectJob?: (job: Job) => void;
+  onNavigate?: (tab: TabKey) => void;
 }
 
-export function InboxView({ jobs, health, onRefresh }: InboxViewProps) {
+type InboxTab = "replies" | "followups" | "bounces";
+
+
+function jobTitle(job: Pick<Job, "company" | "role">): string {
+  const company = job.company?.trim();
+  return company ? `${company} — ${job.role}` : job.role;
+}
+
+
+function formatDate(iso?: string): string {
+  if (!iso) return "Recently";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "Recently";
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function formatRelative(iso?: string): string {
+  if (!iso) return "Recent";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "Recent";
+  const diffMin = Math.floor((Date.now() - ms) / 60_000);
+  if (diffMin < 1) return "Just now";
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay === 1) return "Yesterday";
+  if (diffDay < 14) return `${diffDay}d ago`;
+  return formatDate(iso);
+}
+
+function formatDuration(totalSeconds: number): string {
+  if (totalSeconds < 60) return `${Math.max(1, Math.round(totalSeconds))}s`;
+  const mins = Math.ceil(totalSeconds / 60);
+  return `~${mins} min`;
+}
+
+export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, isCompany = false, companyName = "" }: InboxViewProps) {
+  const [account, setAccount] = useAccount(health?.smtpAccounts);
   const { toast } = useToast();
+
+  const [activeTab, setActiveTab] = useState<InboxTab>("replies");
+  const [bounceSearch, setBounceSearch] = useState("");
+
   const [scanning, setScanning] = useState(false);
   const [followUps, setFollowUps] = useState<FollowUps | null>(null);
+  const [outreachContacts, setOutreachContacts] = useState<OutreachContact[]>([]);
+  const [loadingFollowUps, setLoadingFollowUps] = useState(true);
   const [sendingFollowUps, setSendingFollowUps] = useState(false);
-  const [dryRunFollowUps, setDryRunFollowUps] = useState(false);
-
-  // Recruiter Reply Assistant state
-  const repliedJobs = jobs.filter((j) => j.status === "REPLIED");
-  const emailJobs = jobs.filter((j) => !!j.contactEmail);
-  const [selectedJobId, setSelectedJobId] = useState<string>(
-    repliedJobs[0]?.id || emailJobs[0]?.id || ""
+  const [dryRunFollowUps, setDryRunFollowUps] = useState(true);
+  const [confirmLiveSend, setConfirmLiveSend] = useState(false);
+  const [notifPermission, setNotifPermission] = useState<NotificationPermission | "unsupported">(() =>
+    typeof Notification === "undefined" ? "unsupported" : Notification.permission,
   );
-  const [question, setQuestion] = useState("");
-  const [replySubject, setReplySubject] = useState("");
-  const [replyBody, setReplyBody] = useState("");
-  const [draftingReply, setDraftingReply] = useState(false);
 
-  const bouncedJobs = jobs.filter((j) => !!j.bouncedAt);
+  // Composer / Reply Helper state
+
+
+
+
+  const bouncedJobs = useMemo(
+    () =>
+      jobs
+        .filter((j) => Boolean(j.bouncedAt))
+        .sort((a, b) => (Date.parse(b.bouncedAt ?? "") || 0) - (Date.parse(a.bouncedAt ?? "") || 0)),
+    [jobs],
+  );
+
+  const filteredBounces = useMemo(() => {
+    const q = bounceSearch.trim().toLowerCase();
+    if (!q) return bouncedJobs;
+    return bouncedJobs.filter((job) =>
+      [job.contactEmail, job.company, job.role].filter(Boolean).some((v) => v!.toLowerCase().includes(q)),
+    );
+  }, [bouncedJobs, bounceSearch]);
+
+
+  const jobsById = useMemo(() => new Map(jobs.map((j) => [j.id, j])), [jobs]);
+  const accountsById = useMemo(
+    () => new Map((health?.smtpAccounts ?? []).map((a) => [a.id, a.from])),
+    [health?.smtpAccounts],
+  );
+  const showMailboxBadge = (health?.smtpAccounts?.length ?? 0) > 1;
+  const waitDays = followUps?.waitDays ?? health?.followUpAfterDays ?? 7;
+
+  // Company follow-ups are worked out from the jobs already loaded, and sent from the company mailbox.
+  const companyFollowUps = useMemo<FollowUps>(() => {
+    const open = jobs.filter(
+      (j) => j.sentAt && j.contactEmail && !j.replyAt && !j.bouncedAt && !j.optedOutAt && !j.followUpSentAt,
+    );
+    const age = (j: Job) => Math.floor((Date.now() - Date.parse(j.sentAt!)) / 86_400_000);
+    const waiting = open.filter((j) => age(j) < waitDays).sort((a, b) => age(b) - age(a))[0];
+    return {
+      waitDays,
+      due: open
+        .filter((j) => age(j) >= waitDays)
+        .map((j) => ({ id: j.id, role: `${j.company} · ${j.role}`, address: j.contactEmail, daysWaiting: age(j) })),
+      next: waiting ? { role: `${waiting.company} · ${waiting.role}`, inDays: waitDays - age(waiting) } : null,
+    };
+  }, [jobs, waitDays]);
+
+  const signature = `Best regards,\nTeam ${companyName}`;
+  const followUpMessage = (job: Job) => ({
+    subject: `Re: ${job.role || job.company}`,
+    body: `Hi ${job.company} team,\n\nI am following up on our note about ${job.role || "your work"}. If it is useful, we would be glad to share how we can help.\n\n${signature}`,
+  });
 
   const loadFollowUps = async () => {
+    if (isCompany) {
+      setLoadingFollowUps(false);
+      return;
+    }
+    setLoadingFollowUps(true);
     try {
       const data = await api.followUps();
       setFollowUps(data);
     } catch {
-      // Ignored
+      // Keep the inbox usable even if follow-ups fails to load.
+    } finally {
+      setLoadingFollowUps(false);
+    }
+  };
+
+  const loadOutreach = async () => {
+    if (isCompany) {
+      setOutreachContacts([]);
+      return;
+    }
+    try {
+      const data = await api.outreach();
+      setOutreachContacts(data.contacts ?? []);
+    } catch {
+      // Keep the inbox usable even if outreach fails to load.
     }
   };
 
   useEffect(() => {
     void loadFollowUps();
-  }, []);
+    void loadOutreach();
+  }, [isCompany]);
 
-  // Sync default job id if not set
+
+
+
   useEffect(() => {
-    if (!selectedJobId && (repliedJobs[0] || emailJobs[0])) {
-      setSelectedJobId((repliedJobs[0] || emailJobs[0])!.id);
+    setConfirmLiveSend(false);
+  }, [dryRunFollowUps, account, activeTab]);
+
+
+  const inboxStatus: { label: string; tone: BadgeTone; dot: string } = (() => {
+    if (health?.inbox === false) {
+      return {
+        label: "Not configured",
+        tone: "amber-deep",
+        dot: "bg-amber-500",
+      };
     }
-  }, [repliedJobs, emailJobs, selectedJobId]);
+    if (health?.inboxLastScan?.error) {
+      return {
+        label: "Scan failed",
+        tone: "rose",
+        dot: "bg-rose-500",
+      };
+    }
+    return {
+      label: "IMAP connected",
+      tone: "emerald",
+      dot: "bg-emerald-500",
+    };
+  })();
+
+  const copyText = (value: string, label: string) => {
+    void navigator.clipboard.writeText(value);
+    toast(`${label} copied.`, "success");
+  };
 
   const handleScanInbox = async () => {
     setScanning(true);
     try {
-      const res = await api.scanInbox(30);
-      toast(`Scanned ${res.scanned} message envelopes! Found ${res.replies.length} replies, ${res.bounces.length} bounces.`, "success");
+      const res = await api.scanInbox();
+      toast(
+        `Scanned ${res.scanned} messages — found ${res.replies.length} replies and ${res.bounces.length} bounces.`,
+        "success",
+      );
       onRefresh();
       void loadFollowUps();
+      void loadOutreach();
     } catch (err) {
-      toast((err as Error).message || "Inbox scan failed", "error");
+      toast(err instanceof Error ? err.message : "Inbox scan failed.", "error");
     } finally {
       setScanning(false);
     }
   };
 
-  const handleDraftReply = async () => {
-    if (!selectedJobId) {
-      toast("Please select a job/application first", "error");
-      return;
-    }
-    if (!question.trim()) {
-      toast("Please paste or type the recruiter's question", "error");
-      return;
-    }
-
-    setDraftingReply(true);
-    try {
-      const res = await api.draftReply(selectedJobId, question.trim());
-      setReplySubject(res.subject);
-      setReplyBody(res.body);
-      toast("Reply drafted with Ollama using your standing profile answers!", "success");
-    } catch (err) {
-      toast((err as Error).message || "Failed to draft reply", "error");
-    } finally {
-      setDraftingReply(false);
-    }
-  };
-
   const handleSendFollowUps = async () => {
-    if (!followUps?.due || followUps.due.length === 0) return;
+    const dueCount = (isCompany ? companyFollowUps : followUps)?.due?.length ?? 0;
+    if (dueCount === 0) return;
+
+    if (!dryRunFollowUps && !confirmLiveSend) {
+      setConfirmLiveSend(true);
+      return;
+    }
+
     setSendingFollowUps(true);
+    setConfirmLiveSend(false);
     try {
-      await api.sendFollowUps(dryRunFollowUps);
-      toast(dryRunFollowUps ? "Follow-up dry run generated!" : "Sent follow-up nudges!", "success");
+      if (isCompany) {
+        const targets = (followUps ?? companyFollowUps).due.length ? companyFollowUps.due : [];
+        if (dryRunFollowUps) {
+          const first = jobsById.get(targets[0]?.id ?? "");
+          if (first) window.alert(`Preview (first of ${targets.length})\n\nSubject: ${followUpMessage(first).subject}\n\n${followUpMessage(first).body}`);
+          return;
+        }
+        let sent = 0;
+        for (const [index, item] of targets.entries()) {
+          const job = jobsById.get(item.id);
+          if (!job) continue;
+          if (index > 0) await new Promise((resolve) => setTimeout(resolve, delaySeconds * 1000));
+          await api.companyMessage({ jobId: job.id, kind: "followup", ...followUpMessage(job), confirm: true });
+          sent += 1;
+        }
+        toast(`Sent ${sent} follow-up email${sent === 1 ? "" : "s"}.`, "success");
+        onRefresh();
+        return;
+      }
+      await api.sendFollowUps(dryRunFollowUps, account);
+      toast(
+        dryRunFollowUps
+          ? `Started rehearsal for ${dueCount} follow-up${dueCount === 1 ? "" : "s"}.`
+          : `Queued ${dueCount} follow-up email${dueCount === 1 ? "" : "s"}.`,
+        "success",
+      );
       onRefresh();
       void loadFollowUps();
+      void loadOutreach();
     } catch (err) {
-      toast((err as Error).message || "Failed to send follow-ups", "error");
+      toast(err instanceof Error ? err.message : "Failed to send follow-ups.", "error");
     } finally {
       setSendingFollowUps(false);
     }
   };
 
-  const selectedJob = jobs.find((j) => j.id === selectedJobId);
+  const chatCount = useMemo(
+    () => buildChatEntries(jobs, isCompany ? undefined : outreachContacts, isCompany).length,
+    [jobs, outreachContacts, isCompany],
+  );
+
+  const dueFollowUps = (isCompany ? companyFollowUps : followUps)?.due ?? [];
+  const nextFollowUp = (isCompany ? companyFollowUps : followUps)?.next;
+  const selectedAccountLabel = accountsById.get(account) ?? "selected mailbox";
+  const delaySeconds = health?.defaultDelaySeconds ?? 20;
+  const estimatedFollowUpSeconds =
+    dueFollowUps.length * 2 + Math.max(0, dueFollowUps.length - 1) * delaySeconds;
 
   return (
-    <div className="space-y-6 animate-fade-in">
-      {/* Header & Scan Action */}
-      <div className="p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-5">
-        <div>
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <span className="text-xl">📬</span>
-            <h1 className="text-2xl font-black text-slate-900 tracking-tight">
-              Inbox & Recruiter Response Center
-            </h1>
-            <span className="px-3 py-1 rounded-full text-xs font-black bg-purple-50 text-purple-700 border border-purple-200 shadow-xs">
-              IMAP Connected
-            </span>
+    <div className="space-y-4 animate-fade-in">
+      {/* Header */}
+      <Card variant="elevated" radius="3xl" padding="none" className="p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="size-11 rounded-2xl bg-indigo-50 border border-indigo-200/80 text-indigo-600 flex items-center justify-center shrink-0">
+            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
+            </svg>
           </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Tracks email envelopes for replies, bounce notices, and drafts grounded recruiter responses with Ollama.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={handleScanInbox}
-          disabled={scanning}
-          className="px-5 py-2.5 rounded-2xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white text-xs font-black shadow-md shadow-purple-500/20 disabled:opacity-50 transition-all flex items-center gap-2 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
-        >
-          <svg className={`w-4 h-4 ${scanning ? "animate-spin" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-          </svg>
-          <span>{scanning ? "Reading Mailbox..." : "Scan Mailbox for Replies"}</span>
-        </button>
-      </div>
-
-      {/* AI Recruiter Reply Assistant Card */}
-      <div className="p-6 rounded-3xl bg-white border border-indigo-100 shadow-sm space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <span className="text-lg">🤖</span>
-              <h2 className="text-base font-black text-slate-900">
-                AI Recruiter Reply Assistant
-              </h2>
-              <span className="px-2.5 py-0.5 rounded-lg text-[10px] font-black bg-indigo-50 text-indigo-700 border border-indigo-200 uppercase tracking-wider">
-                Grounded on Answers.md
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 mt-1">
-              Got a screening question from a recruiter? Ollama ({health?.ollama?.model || "llama3.2:latest"}) drafts an exact reply citing your real notice period, visa status, and availability.
-            </p>
-          </div>
-
-          <div className="w-full sm:w-72">
-            <label className="block text-[11px] font-bold text-slate-600 mb-1">
-              Select Job / Opening:
-            </label>
-            <select
-              value={selectedJobId}
-              onChange={(e) => setSelectedJobId(e.target.value)}
-              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-slate-900 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-xs cursor-pointer"
-            >
-              {emailJobs.map((j) => (
-                <option key={j.id} value={j.id}>
-                  {j.company} — {j.role}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {/* Question Prompt Area */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between flex-wrap gap-2">
-            <label className="block text-xs font-bold text-slate-700">
-              Recruiter's Question or Inquiry:
-            </label>
-            <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
-              <span>Quick templates:</span>
-              <button
-                type="button"
-                onClick={() => setQuestion("What is your current notice period and when could you join?")}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium transition-colors border border-slate-200 cursor-pointer"
-              >
-                Notice Period
-              </button>
-              <button
-                type="button"
-                onClick={() => setQuestion("Are you open to relocation or remote work?")}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium transition-colors border border-slate-200 cursor-pointer"
-              >
-                Relocation / Remote
-              </button>
-              <button
-                type="button"
-                onClick={() => setQuestion("What are your salary expectations?")}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium transition-colors border border-slate-200 cursor-pointer"
-              >
-                Salary
-              </button>
-            </div>
-          </div>
-
-          <textarea
-            rows={2}
-            value={question}
-            onChange={(e) => setQuestion(e.target.value)}
-            placeholder="Paste recruiter's question here (e.g. 'Can you confirm your notice period and if you require sponsorship?')..."
-            className="w-full p-3.5 rounded-2xl border border-slate-200 bg-white text-slate-900 text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-500 font-sans resize-none shadow-xs"
-          />
-
-          <div className="flex justify-end">
-            <button
-              type="button"
-              onClick={handleDraftReply}
-              disabled={draftingReply || !question.trim()}
-              className="px-5 py-2.5 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-xs font-black shadow-md shadow-indigo-500/20 disabled:opacity-50 transition-all flex items-center gap-2 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
-            >
-              {draftingReply ? (
-                <>
-                  <svg className="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                  </svg>
-                  <span>Drafting with Ollama...</span>
-                </>
-              ) : (
-                <>
-                  <span>⚡</span>
-                  <span>Draft Grounded Reply</span>
-                </>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h1 className="text-2xl font-black text-slate-900 tracking-tight">Inbox</h1>
+              <Badge tone={inboxStatus.tone} size="pill-bold" bordered className="inline-flex items-center gap-1.5">
+                <span className={`size-1.5 rounded-full ${inboxStatus.dot}`} />
+                {inboxStatus.label}
+              </Badge>
+              {!isCompany && showMailboxBadge && (
+                <Badge tone="neutral" size="pill-bold" bordered>
+                  {health?.smtpAccounts?.length} mailboxes
+                </Badge>
               )}
-            </button>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5 truncate">
+              {isCompany
+                ? "Replies, bounces and follow-ups from the company mailbox."
+                : health?.inbox === false
+                ? "Add SMTP credentials in .env to check replies and bounces automatically."
+                : health?.inboxLastScan
+                  ? `Auto-checks every 30 min · Last checked ${formatRelative(health.inboxLastScan.at)}`
+                  : "Auto-checks every 30 minutes while Joblio is running."}
+            </p>
           </div>
         </div>
 
-        {/* Render Generated Response */}
-        {replyBody && (
-          <div className="mt-4 p-5 rounded-2xl bg-slate-50 border border-indigo-200 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-black text-indigo-700">
-                Generated Response Ready:
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(replyBody);
-                    toast("Reply body copied to clipboard!", "success");
-                  }}
-                  className="px-3 py-1 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 text-slate-700 transition-colors border border-slate-200 shadow-xs cursor-pointer"
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
+          {onNavigate && (
+            <Button
+              variant="neutral"
+              size="none"
+              onClick={() => onNavigate("pipeline")}
+              className="px-4 py-2.5 rounded-xl text-xs font-bold transition-colors"
+            >
+              Pipeline
+            </Button>
+          )}
+          <Button
+            variant="primary-solid"
+            size="none"
+            onClick={() => void handleScanInbox()}
+            disabled={scanning || (!isCompany && health?.inbox === false)}
+            className="px-4 py-2.5 rounded-xl text-xs font-black shadow-sm shadow-indigo-500/20 transition-all inline-flex items-center gap-2"
+          >
+            <svg className={`w-4 h-4 ${scanning ? "animate-spin" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+            </svg>
+            <span>{scanning ? "Scanning…" : "Scan mailbox"}</span>
+          </Button>
+        </div>
+      </Card>
+
+      {/* Error banner if last scan failed */}
+      {!isCompany && health?.inboxLastScan?.error && (
+        <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-xs text-rose-800">
+            <span className="font-black">Last mailbox scan failed:</span> {health.inboxLastScan.error}
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleScanInbox()}
+            disabled={scanning}
+            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-rose-100 border border-rose-300 text-rose-800 shrink-0 cursor-pointer"
+          >
+            Retry scan
+          </button>
+        </div>
+      )}
+
+      {/* Section Tabs + Shortcut hint */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Tabs.List tone="slate-compact">
+          {(
+            [
+              { key: "replies", label: "Chats", count: chatCount },
+              { key: "followups", label: "Follow-ups", count: dueFollowUps.length },
+              { key: "bounces", label: "Bounces", count: bouncedJobs.length },
+            ] as const
+          ).map((tab) => (
+            <Tabs.Tab
+              key={tab.key}
+              tone="slate-compact"
+              active={activeTab === tab.key}
+              onClick={() => setActiveTab(tab.key)}
+              className="whitespace-nowrap"
+              badge={
+                <Badge
+                  tone={activeTab === tab.key ? "indigo" : "slate-soft"}
+                  size="count"
                 >
-                  Copy Text
-                </button>
-                {selectedJob?.contactEmail && (
-                  <a
-                    href={`mailto:${encodeURIComponent(selectedJob.contactEmail)}?subject=${encodeURIComponent(replySubject)}&body=${encodeURIComponent(replyBody)}`}
-                    className="px-4 py-1.5 rounded-xl text-xs font-black bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-md shadow-emerald-500/20"
-                  >
-                    Open in Mail App ✉️
-                  </a>
-                )}
-              </div>
-            </div>
+                  {tab.count}
+                </Badge>
+              }
+            >
+              {tab.label}
+            </Tabs.Tab>
+          ))}
+        </Tabs.List>
 
+        {activeTab === "replies" && notifPermission === "default" && (
+          <Button
+            variant="outline-ghost"
+            size="xs-xl"
+            onClick={() => {
+              if (typeof Notification === "undefined") return;
+              void Notification.requestPermission().then((permission) => setNotifPermission(permission));
+            }}
+            className="bg-white transition-colors"
+          >
+            Turn on notifications
+          </Button>
+        )}
+      </div>
+
+      {activeTab === "replies" && (
+        <ChatInbox
+          jobs={jobs}
+          outreachContacts={isCompany ? undefined : outreachContacts}
+          isCompany={isCompany}
+          onRefresh={onRefresh}
+          onSelectJob={onSelectJob}
+        />
+      )}
+
+      {/* TAB 2: Follow-ups */}
+      {activeTab === "followups" && (
+        <section className="p-5 sm:p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm space-y-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div>
-              <span className="text-[11px] font-bold text-slate-500">Subject: </span>
-              <span className="text-xs font-bold text-slate-900">
-                {replySubject}
-              </span>
+              <h2 className="text-base font-black text-slate-900">
+                Follow-ups due after {waitDays} days silent
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Polite follow-up messages for applications with no reply or bounce yet.
+              </p>
             </div>
 
-            <div className="p-4 rounded-xl bg-white text-xs text-slate-800 whitespace-pre-wrap leading-relaxed border border-slate-200 font-sans shadow-xs">
-              {replyBody}
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Recruiter Replies Section */}
-      <div className="p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm space-y-4">
-        <h2 className="text-base font-black text-slate-900 flex items-center gap-2">
-          <span>Recruiter Replies Detected</span>
-          <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-emerald-50 text-emerald-700 border border-emerald-200">
-            {repliedJobs.length}
-          </span>
-        </h2>
-
-        {repliedJobs.length === 0 ? (
-          <div className="p-12 text-center rounded-3xl bg-slate-50 border border-slate-200 space-y-2 text-xs text-slate-500">
-            <p className="font-bold text-slate-900 text-base">No replies recorded yet</p>
-            <p>Click "Scan Mailbox for Replies" above to sync incoming replies from recruiters.</p>
-          </div>
-        ) : (
-          <div className="space-y-3.5">
-            {repliedJobs.map((job) => (
-              <div
-                key={job.id}
-                className="p-5 rounded-3xl border border-emerald-200 bg-emerald-50/40 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-              >
-                <div>
-                  <div className="font-extrabold text-sm text-slate-900">
-                    {job.company} · {job.role}
-                  </div>
-                  <div className="text-xs text-emerald-700 font-mono mt-0.5 font-bold">
-                    From: {job.contactEmail}
-                  </div>
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <span className="text-xs text-slate-500 font-mono">
-                    {job.repliedAt ? new Date(job.repliedAt).toLocaleDateString() : "Recently"}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedJobId(job.id);
-                      setQuestion("");
-                      toast(`Selected ${job.company} for reply drafting`, "info");
-                    }}
-                    className="px-4 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white shadow-md shadow-indigo-500/20 cursor-pointer"
-                  >
-                    Draft AI Reply
-                  </button>
-                </div>
+            {dueFollowUps.length > 0 && (
+              <div className="flex flex-wrap items-center gap-3">
+                {!isCompany && <AccountSelect accounts={health?.smtpAccounts} value={account} onChange={setAccount} />}
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={dryRunFollowUps}
+                    onChange={(e) => setDryRunFollowUps(e.target.checked)}
+                    className="rounded text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span>Dry run</span>
+                </label>
+                <Button
+                  variant="primary-solid"
+                  size="compact-black"
+                  onClick={() => void handleSendFollowUps()}
+                  disabled={sendingFollowUps || (!dryRunFollowUps && health?.sendingArmed === false)}
+                  className="shadow-sm shadow-indigo-500/20 transition-colors"
+                >
+                  {sendingFollowUps
+                    ? "Sending…"
+                    : dryRunFollowUps
+                      ? `Preview run (${dueFollowUps.length})`
+                      : `Send follow-ups (${dueFollowUps.length})`}
+                </Button>
               </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Follow-up Nudges Due */}
-      <div className="p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <h2 className="text-base font-black text-slate-900 flex items-center gap-2">
-              <span>Follow-up Nudges Due (&gt; 7 Days Silent)</span>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-amber-50 text-amber-700 border border-amber-200">
-                {followUps?.due?.length || 0}
-              </span>
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Polite follow-up letters sent after 7 days of silence from recruiters.
-            </p>
+            )}
           </div>
 
-          {followUps?.due && followUps.due.length > 0 && (
-            <div className="flex items-center gap-3">
-              <label className="flex items-center gap-1.5 text-xs text-slate-600 hover:text-slate-900 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={dryRunFollowUps}
-                  onChange={(e) => setDryRunFollowUps(e.target.checked)}
-                  className="rounded text-indigo-600 focus:ring-indigo-500"
-                />
-                <span className="font-semibold">Dry Run</span>
-              </label>
-              <button
-                type="button"
-                onClick={handleSendFollowUps}
-                disabled={sendingFollowUps}
-                className="px-5 py-2.5 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-white text-xs font-black shadow-md shadow-amber-500/20 disabled:opacity-50 transition-all flex items-center gap-2 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
-              >
-                {sendingFollowUps ? "Sending Nudges..." : `Send Follow-ups (${followUps.due.length})`}
-              </button>
+          {!dryRunFollowUps && health?.sendingArmed === false && dueFollowUps.length > 0 && (
+            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-900">
+              Live sending is currently turned off (<code className="font-mono">ALLOW_SEND=1</code> is not active in <code className="font-mono">.env</code>). Use <span className="font-bold">Dry run</span> to preview instead.
             </div>
           )}
-        </div>
 
-        {followUps?.due && followUps.due.length > 0 ? (
-          <div className="space-y-3.5">
-            {followUps.due.map((item) => (
-              <div
-                key={item.id}
-                className="p-5 rounded-3xl border border-amber-200 bg-amber-50/40 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-              >
-                <div>
-                  <div className="font-extrabold text-sm text-slate-900">
-                    {item.role}
+          {confirmLiveSend && !dryRunFollowUps && (
+            <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-amber-950">
+                Send <span className="font-black">{dueFollowUps.length}</span> real follow-up email{dueFollowUps.length === 1 ? "" : "s"} from{" "}
+                <span className="font-mono font-bold">{isCompany ? "the company mailbox" : selectedAccountLabel}</span> ({formatDuration(estimatedFollowUpSeconds)} paced at {delaySeconds}s gap)?
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmLiveSend(false)}
+                  className="px-3 py-1.5 rounded-xl text-xs font-bold bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSendFollowUps()}
+                  className="px-3.5 py-1.5 rounded-xl text-xs font-black bg-amber-600 hover:bg-amber-700 text-white cursor-pointer"
+                >
+                  Yes, send now
+                </button>
+              </div>
+            </div>
+          )}
+
+          {loadingFollowUps ? (
+            <div className="space-y-2.5 animate-pulse">
+              <div className="h-16 rounded-2xl bg-slate-100" />
+              <div className="h-16 rounded-2xl bg-slate-100" />
+            </div>
+          ) : dueFollowUps.length === 0 ? (
+            <div className="py-12 px-6 text-center rounded-2xl bg-slate-50 border border-dashed border-slate-200 space-y-1.5">
+              <p className="text-sm font-bold text-slate-900">You&apos;re all caught up</p>
+              <p className="text-xs text-slate-500">
+                {nextFollowUp
+                  ? `Next follow-up due: "${nextFollowUp.role}" in ${nextFollowUp.inDays} day${nextFollowUp.inDays === 1 ? "" : "s"}.`
+                  : `No applications have waited more than ${waitDays} days for a reply yet.`}
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {dueFollowUps.map((item) => {
+                const job = jobsById.get(item.id);
+                const sentFromLabel = job?.sentFrom ? accountsById.get(job.sentFrom) : undefined;
+                return (
+                  <div
+                    key={item.id}
+                    className="p-4 rounded-2xl border border-slate-200/80 bg-slate-50/50 hover:border-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-slate-900 truncate">{item.role}</div>
+                      <div className="flex items-center gap-2 flex-wrap mt-0.5 text-xs text-slate-500">
+                        {item.address && (
+                          <button
+                            type="button"
+                            onClick={() => copyText(item.address!, "Email address")}
+                            className="font-mono text-slate-700 hover:text-indigo-700 break-all cursor-pointer text-left"
+                            title="Click to copy"
+                          >
+                            {item.address}
+                          </button>
+                        )}
+                        {showMailboxBadge && sentFromLabel && (
+                          <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-600 font-mono text-[11px]">
+                            sent via {sentFromLabel}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Badge tone="amber-deep" size="pill-xs-bold" bordered>
+                        {item.daysWaiting}d waiting
+                      </Badge>
+                      {onSelectJob && job && (
+                        <Button
+                          variant="outline-clean"
+                          size="xs-xl"
+                          onClick={() => onSelectJob(job)}
+                        >
+                          Open job
+                        </Button>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-xs text-amber-800 font-mono mt-0.5 font-semibold">
-                    {item.address} · Waiting {item.daysWaiting} days with no reply
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* TAB 3: Bounces */}
+      {activeTab === "bounces" && (
+        <section className="p-5 sm:p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-black text-slate-900">Bounced email addresses</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Undeliverable addresses detected in your mailbox. Joblio permanently blocks these so they are never emailed again.
+              </p>
+            </div>
+            {bouncedJobs.length > 0 && (
+              <div className="flex items-center gap-2 flex-wrap">
+                {bouncedJobs.length > 3 && (
+                  <input
+                    type="search"
+                    value={bounceSearch}
+                    onChange={(e) => setBounceSearch(e.target.value)}
+                    placeholder="Filter bounces…"
+                    className="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-900 focus:bg-white focus:border-indigo-500 focus:outline-none"
+                  />
+                )}
+                <Button
+                  variant="neutral"
+                  size="xs-xl"
+                  onClick={() =>
+                    copyText(
+                      bouncedJobs.map((j) => j.contactEmail).filter(Boolean).join("\n"),
+                      `${bouncedJobs.length} bounced addresses`,
+                    )
+                  }
+                >
+                  Copy all
+                </Button>
+              </div>
+            )}
+          </div>
+
+          {bouncedJobs.length === 0 ? (
+            <div className="py-12 px-6 text-center rounded-2xl bg-slate-50 border border-dashed border-slate-200 space-y-1.5">
+              <p className="text-sm font-bold text-slate-900">No bounces recorded</p>
+              <p className="text-xs text-slate-500">
+                If any sent application bounces, it will show up here automatically after a mailbox scan.
+              </p>
+            </div>
+          ) : filteredBounces.length === 0 ? (
+            <div className="py-8 px-6 text-center rounded-2xl bg-slate-50 border border-dashed border-slate-200 text-xs text-slate-500">
+              No bounced addresses match &ldquo;{bounceSearch}&rdquo;.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {filteredBounces.map((job) => (
+                <div
+                  key={job.id}
+                  className="p-4 rounded-2xl border border-rose-200/80 bg-rose-50/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => job.contactEmail && copyText(job.contactEmail, "Email address")}
+                      className="text-xs font-mono font-bold text-rose-800 hover:text-rose-950 break-all cursor-pointer text-left"
+                      title="Click to copy"
+                    >
+                      {job.contactEmail}
+                    </button>
+                    <div className="text-xs text-slate-600 mt-0.5">{jobTitle(job)}</div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-white text-rose-700 border border-rose-200">
+                      Bounced {formatDate(job.bouncedAt)}
+                    </span>
+                    {onSelectJob && (
+                      <Button
+                        variant="outline-clean"
+                        size="xs-xl"
+                        onClick={() => onSelectJob(job)}
+                      >
+                        Open job
+                      </Button>
+                    )}
                   </div>
                 </div>
-                <span className="px-3.5 py-1.5 rounded-xl text-xs font-black bg-amber-100 text-amber-800 border border-amber-300">
-                  Ready for Nudge
-                </span>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <p className="text-xs text-slate-500">No applications currently due for a follow-up nudge.</p>
-        )}
-      </div>
-
-      {/* Bounces Log */}
-      {bouncedJobs.length > 0 && (
-        <div className="p-6 rounded-3xl bg-white border border-rose-200 shadow-sm space-y-3">
-          <h2 className="text-base font-black text-rose-700">
-            Bounced Email Addresses ({bouncedJobs.length})
-          </h2>
-          <p className="text-xs text-slate-500">
-            These addresses were identified as dead/undeliverable by your mailbox and will never be emailed again.
-          </p>
-          <div className="space-y-2">
-            {bouncedJobs.map((job) => (
-              <div key={job.id} className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs font-mono flex items-center justify-between text-rose-800">
-                <span>{job.contactEmail}</span>
-                <span className="font-bold">{job.company}</span>
-              </div>
-            ))}
-          </div>
-        </div>
+              ))}
+            </div>
+          )}
+        </section>
       )}
     </div>
   );
 }
-

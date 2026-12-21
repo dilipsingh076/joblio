@@ -1,0 +1,314 @@
+import { cooldownUntil } from "./batch.js";
+import { database, transaction } from "./db.js";
+import * as sentlog from "./sentlog.js";
+import * as suppression from "./suppression.js";
+import type { JobRecord } from "./types.js";
+
+/**
+ * The one answer to "may this email go out?".
+ *
+ * Each send path used to carry its own checks, and the Send button carried none,
+ * so it would email a bounced address or the same job twice.
+ */
+
+export function dayKey(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function dailyLimit(env = process.env, mailboxId = "1"): number {
+  const mailboxKey = mailboxId !== "1" && /^[2-5]$/.test(mailboxId) ? `SMTP${mailboxId}_DAILY_LIMIT` : undefined;
+  const rawVal =
+    mailboxKey && env[mailboxKey] !== undefined && env[mailboxKey]!.trim() !== ""
+      ? env[mailboxKey]
+      : (env.DAILY_SEND_LIMIT ?? env.OUTREACH_DAILY_LIMIT ?? 40);
+  const raw = Number(rawVal);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 40;
+}
+
+function legacySentAddressesToday(day: string): string[] {
+  return database()
+    .prepare("SELECT address, last_sent_at FROM sent_addresses")
+    .all()
+    .filter((row) => {
+      const ts = Date.parse(row.last_sent_at as string);
+      return Number.isFinite(ts) && dayKey(new Date(ts)) === day;
+    })
+    .map((row) => row.address as string);
+}
+
+function countMailboxUsage(mailboxId: string, day: string): number {
+  const db = database();
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM send_events
+       WHERE mailbox_id = ? AND day = ? AND status IN ('reserved', 'sent')`,
+    )
+    .get(mailboxId, day);
+  let used = Number(row?.n ?? 0);
+
+  // Account for legacy sends recorded only in `sent_addresses` (no `send_events` row) for mailbox 1.
+  if (mailboxId === "1") {
+    const trackedToday = new Set(
+      db
+        .prepare("SELECT address FROM send_events WHERE day = ? AND status IN ('reserved', 'sent')")
+        .all(day)
+        .map((r) => r.address as string),
+    );
+    for (const addr of legacySentAddressesToday(day)) {
+      if (!trackedToday.has(addr)) used++;
+    }
+  }
+  return used;
+}
+
+/**
+ * Addresses emailed today: per mailbox when `mailboxId` is supplied,
+ * otherwise across the personal ledger + tracked events.
+ */
+export async function sentToday(mailboxId?: string, now = new Date()): Promise<number> {
+  const day = dayKey(now);
+  if (mailboxId) return countMailboxUsage(mailboxId, day);
+  const todayStr = now.toDateString();
+  const fromLedger = (await sentlog.all()).filter((e) => new Date(e.lastSentAt).toDateString() === todayStr).length;
+  const fromEvents = Number(
+    database()
+      .prepare("SELECT COUNT(*) AS n FROM send_events WHERE day = ? AND status IN ('reserved', 'sent')")
+      .get(day)?.n ?? 0,
+  );
+  return Math.max(fromLedger, fromEvents);
+}
+
+export async function dailyLimitReason(mailboxId = "1", env = process.env, now = new Date()): Promise<string | undefined> {
+  const limit = dailyLimit(env, mailboxId);
+  const used = countMailboxUsage(mailboxId, dayKey(now));
+  if (used >= limit) {
+    return mailboxId === "1"
+      ? `today's limit of ${limit} emails is used up — send the rest tomorrow (DAILY_SEND_LIMIT in .env)`
+      : `today's limit of ${limit} emails for mailbox ${mailboxId} is used up — send the rest tomorrow`;
+  }
+  return undefined;
+}
+
+/** Most recent reserved or sent timestamp for an address across ALL profiles and mailboxes. */
+export function lastSendEventAt(address: string | undefined): string | undefined {
+  const normalized = (address ?? "").trim().toLowerCase();
+  if (!normalized) return undefined;
+  const row = database()
+    .prepare(
+      `SELECT MAX(COALESCE(sent_at, created_at)) AS last_at
+       FROM send_events
+       WHERE address = ? AND status IN ('reserved', 'sent')`,
+    )
+    .get(normalized);
+  const val = row?.last_at;
+  return typeof val === "string" && val ? val : undefined;
+}
+
+/**
+ * A reservation left 'reserved' longer than this is treated as possibly sent
+ * (process crashed mid-send): no longer "in progress", but still counted for
+ * cooldown and the daily limit.
+ */
+export const STALE_RESERVATION_MS = 15 * 60_000;
+
+export interface SendReservation {
+  id: number;
+  mailboxId: string;
+  profileId: string;
+  address: string;
+  jobId?: string;
+  day: string;
+}
+
+/**
+ * Atomically checks the shared suppression list, cross-profile in-flight/cooldown
+ * state, and per-mailbox daily limit inside a single SQLite `BEGIN IMMEDIATE`
+ * transaction, and reserves one send slot before the SMTP transport is called.
+ *
+ * Two concurrent sends can never exceed the mailbox's daily limit or email the
+ * same address twice.
+ */
+export function reserveSend(input: {
+  mailboxId: string;
+  profileId: string;
+  address: string;
+  jobId?: string;
+  limit?: number;
+  cooldownDays?: number;
+  skipCooldown?: boolean;
+  now?: Date;
+}): { ok: true; reservation: SendReservation } | { ok: false; reason: string } {
+  const address = input.address.trim().toLowerCase();
+  if (!address) return { ok: false, reason: "recipient address is empty" };
+  const mailboxId = input.mailboxId.trim();
+  if (!/^[1-5]$/.test(mailboxId)) {
+    return { ok: false, reason: `invalid mailbox id ${JSON.stringify(input.mailboxId)}` };
+  }
+  const now = input.now ?? new Date();
+  const nowIso = now.toISOString();
+  const nowMs = now.getTime();
+  const day = dayKey(now);
+  const rawCooldown = input.cooldownDays ?? Number(process.env.ADDRESS_COOLDOWN_DAYS ?? 7);
+  const cooldownDays = Number.isFinite(rawCooldown) && rawCooldown >= 0 ? rawCooldown : 7;
+  const limit = input.limit ?? dailyLimit(process.env, mailboxId);
+  const db = database();
+
+  return transaction(db, () => {
+    const suppressed = suppression.blockReason(address);
+    if (suppressed) return { ok: false as const, reason: suppressed };
+
+    // Always block while another send to this address is still in flight (even with skipCooldown).
+    // Reservations older than 15 minutes are treated as possibly sent instead of in progress.
+    const reservedRows = db
+      .prepare("SELECT created_at FROM send_events WHERE address = ? AND status = 'reserved'")
+      .all(address);
+    const hasInFlight = reservedRows.some((row) => {
+      const createdMs = typeof row.created_at === "string" ? Date.parse(row.created_at) : NaN;
+      return !Number.isFinite(createdMs) || nowMs - createdMs <= STALE_RESERVATION_MS;
+    });
+    if (hasInFlight) {
+      return { ok: false as const, reason: `a send to ${address} is already in progress` };
+    }
+
+    if (!input.skipCooldown && cooldownDays > 0) {
+      const ledgerRow = db
+        .prepare("SELECT last_sent_at FROM sent_addresses WHERE address = ?")
+        .get(address);
+      const eventRow = db
+        .prepare(
+          "SELECT MAX(COALESCE(sent_at, created_at)) AS last_at FROM send_events WHERE address = ? AND status IN ('sent', 'reserved')",
+        )
+        .get(address);
+      const candidates = [
+        typeof ledgerRow?.last_sent_at === "string" ? Date.parse(ledgerRow.last_sent_at) : NaN,
+        typeof eventRow?.last_at === "string" ? Date.parse(eventRow.last_at) : NaN,
+      ].filter(Number.isFinite);
+      const lastSent = candidates.length > 0 ? Math.max(...candidates) : undefined;
+      if (lastSent !== undefined) {
+        const freeAt = lastSent + cooldownDays * 86_400_000;
+        if (freeAt > nowMs) {
+          return {
+            ok: false as const,
+            reason: `you emailed ${address} recently — free again on ${new Date(freeAt).toISOString().slice(0, 10)}`,
+          };
+        }
+      }
+    }
+
+    const used = countMailboxUsage(mailboxId, day);
+    if (used >= limit) {
+      return {
+        ok: false as const,
+        reason:
+          mailboxId === "1"
+            ? `today's limit of ${limit} emails is used up — send the rest tomorrow (DAILY_SEND_LIMIT in .env)`
+            : `today's limit of ${limit} emails for mailbox ${mailboxId} is used up — send the rest tomorrow`,
+      };
+    }
+
+    const res = db
+      .prepare(
+        `INSERT INTO send_events (mailbox_id, profile_id, address, job_id, day, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'reserved', ?)`,
+      )
+      .run(mailboxId, input.profileId, address, input.jobId ?? null, day, nowIso);
+
+    return {
+      ok: true as const,
+      reservation: {
+        id: Number(res.lastInsertRowid),
+        mailboxId,
+        profileId: input.profileId,
+        address,
+        ...(input.jobId ? { jobId: input.jobId } : {}),
+        day,
+      },
+    };
+  });
+}
+
+/**
+ * Marks a reserved send as sent and updates the shared `sent_addresses` ledger
+ * atomically in a single SQLite transaction.
+ */
+export function commitReservation(id: number, sentAt = new Date().toISOString()): void {
+  const db = database();
+  transaction(db, () => {
+    const row = db
+      .prepare("SELECT address FROM send_events WHERE id = ? AND status = 'reserved'")
+      .get(id);
+    if (!row) return;
+    const address = row.address as string;
+    db.prepare("UPDATE send_events SET status = 'sent', sent_at = ? WHERE id = ? AND status = 'reserved'").run(
+      sentAt,
+      id,
+    );
+    db.prepare(
+      `INSERT INTO sent_addresses VALUES (?,?,1) ON CONFLICT(address) DO UPDATE SET
+         last_sent_at = max(last_sent_at, excluded.last_sent_at), count = count + 1`,
+    ).run(address, sentAt);
+  });
+}
+
+/** Releases a reserved send after an error so the failed attempt does not consume the limit. */
+export function releaseReservation(id: number, error?: string): void {
+  const detail = (error ?? "").slice(0, 500) || null;
+  database()
+    .prepare("UPDATE send_events SET status = 'failed', error = ? WHERE id = ? AND status = 'reserved'")
+    .run(detail, id);
+}
+
+const key = (address: string | undefined) => (address ?? "").trim().toLowerCase();
+const sameAddress = (job: JobRecord, jobs: JobRecord[]) =>
+  jobs.filter((other) => key(other.contactEmail) === key(job.contactEmail));
+
+/** Why a first application must not be sent, ignoring the daily limit. */
+export async function applicationBlock(job: JobRecord, jobs: JobRecord[]): Promise<string | undefined> {
+  if (!job.contactEmail) return undefined;
+  const suppressed = suppression.blockReason(job.contactEmail);
+  if (suppressed) return suppressed;
+  if (job.sentAt) return `you already applied to this job on ${job.sentAt.slice(0, 10)}`;
+  const bounced = sameAddress(job, jobs).find((other) => other.bouncedAt);
+  if (bounced) return `mail to ${job.contactEmail} bounced on ${bounced.bouncedAt!.slice(0, 10)}`;
+  const until = await cooldownUntil(jobs, job.contactEmail);
+  if (until) return `you emailed ${job.contactEmail} recently — free again on ${until.slice(0, 10)}`;
+  return undefined;
+}
+
+/** Why a follow-up must not be sent. A reply about any job from this person counts. */
+export function followUpBlock(job: JobRecord, jobs: JobRecord[]): string | undefined {
+  const suppressed = suppression.blockReason(job.contactEmail);
+  if (suppressed) return suppressed;
+  if (job.followUpSentAt) return "a follow-up has already gone out";
+  const others = sameAddress(job, jobs);
+  if (others.some((o) => o.repliedAt || o.status === "REPLIED")) return `${job.contactEmail} has already replied`;
+  if (others.some((o) => o.bouncedAt)) return `mail to ${job.contactEmail} bounced`;
+  return undefined;
+}
+
+const companyKey = (name: string | undefined) =>
+  (name ?? "").toLowerCase().replace(/\(.*?\)/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+
+/**
+ * Openings you have in effect applied to already: the address has had your mail,
+ * or you applied to another role at the same company. Returns why, per job id.
+ */
+export function appliedBefore(jobs: JobRecord[], emailed: string[]): Map<string, string> {
+  const addresses = new Set(emailed.map(key));
+  const companies = new Set<string>();
+  for (const job of jobs) {
+    if (!job.sentAt) continue;
+    if (job.contactEmail) addresses.add(key(job.contactEmail));
+    if (companyKey(job.company)) companies.add(companyKey(job.company));
+  }
+  const found = new Map<string, string>();
+  for (const job of jobs) {
+    if (job.sentAt || (job.status !== "NEW" && job.status !== "DRAFTED")) continue;
+    if (job.contactEmail && addresses.has(key(job.contactEmail))) found.set(job.id, `you already emailed ${job.contactEmail}`);
+    else if (companies.has(companyKey(job.company))) found.set(job.id, `you already applied to ${job.company}`);
+  }
+  return found;
+}

@@ -1,7 +1,4 @@
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { withFileLock, writeJsonAtomic } from "./atomic.js";
-import { dataDir } from "./paths.js";
+import { database } from "./db.js";
 
 /**
  * Every address this app has written to, kept apart from the job records.
@@ -22,14 +19,6 @@ import { dataDir } from "./paths.js";
  * not to pester the person.
  */
 
-/**
- * Resolved per call, not once at import.
- *
- * The ledger is the one file a test must never write to for real, and a constant here made that
- * impossible to arrange — see the note on `dataDir()`.
- */
-const logFile = (): string => join(dataDir(), "sent-addresses.json");
-
 export interface SentEntry {
   /** Lower-cased, so a recruiter is one recruiter regardless of how it was typed. */
   address: string;
@@ -44,37 +33,29 @@ function key(address: string): string {
 }
 
 async function read(): Promise<SentEntry[]> {
-  try {
-    const parsed: unknown = JSON.parse(await readFile(logFile(), "utf8"));
-    return Array.isArray(parsed) ? (parsed as SentEntry[]) : [];
-  } catch {
-    return [];
-  }
+  return database()
+    .prepare("SELECT address, last_sent_at, count FROM sent_addresses")
+    .all()
+    .map((row) => ({ address: row.address as string, lastSentAt: row.last_sent_at as string, count: Number(row.count) }));
 }
 
 /** Records a send. Called after the message is accepted, never before. */
 export async function record(address: string, at = new Date().toISOString()): Promise<void> {
   const id = key(address);
   if (!id) return;
-  await withFileLock(logFile(), async () => {
-    const entries = await read();
-    const existing = entries.find((e) => e.address === id);
-    if (existing) {
-      // Keep the later of the two: a backfill must not move a real send backwards.
-      if (Date.parse(at) > Date.parse(existing.lastSentAt)) existing.lastSentAt = at;
-      existing.count++;
-    } else {
-      entries.push({ address: id, lastSentAt: at, count: 1 });
-    }
-    await writeJsonAtomic(logFile(), entries);
-  });
+  // Keep the later time: a backfill must not move a real send backwards.
+  database()
+    .prepare(
+      `INSERT INTO sent_addresses VALUES (?,?,1) ON CONFLICT(address) DO UPDATE SET
+         last_sent_at = max(last_sent_at, excluded.last_sent_at), count = count + 1`,
+    )
+    .run(id, at);
 }
 
 /** When this address was last written to, if ever. */
 export async function lastSentTo(address: string): Promise<string | undefined> {
-  const id = key(address);
-  const entries = await read();
-  return entries.find((e) => e.address === id)?.lastSentAt;
+  const row = database().prepare("SELECT last_sent_at FROM sent_addresses WHERE address = ?").get(key(address));
+  return row?.last_sent_at as string | undefined;
 }
 
 /** The whole ledger, for the cooldown check and for showing what is on record. */
@@ -83,11 +64,8 @@ export async function all(): Promise<SentEntry[]> {
 }
 
 /**
- * Adds addresses the ledger missed.
- *
- * The ledger starts empty on an existing installation, so without this the guard would
- * have no memory of any application sent before it existed. Only ever adds, and never
- * moves a timestamp later, so running it twice is harmless.
+ * Adds addresses the ledger missed. Only ever adds, and never moves a timestamp,
+ * so running it twice is harmless.
  */
 export async function backfill(
   sends: Array<{ address: string | undefined; sentAt: string | undefined }>,
@@ -100,18 +78,10 @@ export async function backfill(
     if (!existing || Date.parse(send.sentAt) > Date.parse(existing)) wanted.set(id, send.sentAt);
   }
 
-  return withFileLock(logFile(), async () => {
-    const entries = await read();
-    const known = new Set(entries.map((e) => e.address));
-    let added = 0;
-    for (const [address, lastSentAt] of wanted) {
-      if (known.has(address)) continue;
-      entries.push({ address, lastSentAt, count: 1 });
-      added++;
-    }
-    if (added > 0) await writeJsonAtomic(logFile(), entries);
-    return added;
-  });
+  const insert = database().prepare("INSERT OR IGNORE INTO sent_addresses VALUES (?,?,1)");
+  let added = 0;
+  for (const [address, lastSentAt] of wanted) added += Number(insert.run(address, lastSentAt).changes);
+  return added;
 }
 
 /**
@@ -141,7 +111,7 @@ export async function repair(): Promise<{
   try {
     for (const name of await readdir(DATA_DIR)) {
       // The live store, its rotated backups, and any dated export kept by hand.
-      if (/^jobs.*\.(json|bak)$/i.test(name)) candidates.push(join(DATA_DIR, name));
+      if (/^jobs.*\.(json|bak|migrated)$/i.test(name)) candidates.push(join(DATA_DIR, name));
     }
   } catch {
     // No data directory: nothing to rebuild from.
@@ -150,6 +120,13 @@ export async function repair(): Promise<{
   // The shape backfill() takes: present-but-undefined rather than optional.
   const sends: Array<{ address: string | undefined; sentAt: string | undefined }> = [];
   const scanned: string[] = [];
+  for (const row of database()
+    .prepare(
+      "SELECT j.email, a.sent_at FROM applications a JOIN jobs j ON j.id = a.job_id WHERE a.sent_at IS NOT NULL",
+    )
+    .all()) {
+    sends.push({ address: row.email as string, sentAt: row.sent_at as string });
+  }
   for (const path of candidates) {
     try {
       const parsed: unknown = JSON.parse(await readFile(path, "utf8"));

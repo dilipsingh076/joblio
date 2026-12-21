@@ -1,15 +1,43 @@
 import "./env.js";
+import { type ChatTurn, draftFromInstruction, ReplyDraftError } from "./reply-draft.js";
+import { ReplyError, sendPersonalReply } from "./personal-reply.js";
+import { CompanyReplyError, sendCompanyMessage } from "./company-reply.js";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import dotenv from "dotenv";
 import * as batch from "./batch.js";
+import {
+  CompanySendError,
+  checkCompanySendBlock,
+  ensureCompanySendReady,
+  prepareCompanySend,
+  reserveAndSendCompany,
+} from "./company-send.js";
 import { hasResolvableCredential, MODEL } from "./draft/claude.js";
 import { defaultFields, draftJob, emailOnly, readDraft, writeDraft } from "./draft/index.js";
+import { PitchError, assertCompanyDraftAllowed } from "./draft/pitch.js";
+import { findPlaceholder } from "./placeholders.js";
 import { estimateSeconds, type DraftField } from "./draft/ollama.js";
 import { measuredSecondsPerDraft, recordDraftSeconds, secondsPerDraft } from "./draft/throughput.js";
 import { assessAll , rankAll } from "./fit.js";
 import * as followup from "./followup.js";
+import { insights } from "./insights.js";
+import { hasValidShape, knownDead } from "./emailcheck.js";
+import { applyKind, applyStage } from "./pipeline.js";
+import type { ReplyKind, Stage } from "./types.js";
+import { readRequirements } from "../shared/requirements.js";
+import {
+  appliedBefore,
+  applicationBlock,
+  commitReservation,
+  dailyLimit,
+  dailyLimitReason,
+  followUpBlock,
+  releaseReservation,
+  reserveSend,
+  sentToday,
+} from "./sendguard.js";
 import * as inbox from "./inbox.js";
 import * as hn from "./sources/hn.js";
 import { loadEmployers } from "./sources/ats.js";
@@ -31,11 +59,33 @@ import * as ollama from "./draft/ollama.js";
 import { jobId } from "./id.js";
 import { parseJobList } from "./ingest.js";
 import * as mail from "./mail.js";
+import { DEFAULT_PROFILE_ID } from "./db.js";
 import { ENV_FILE, ROOT } from "./paths.js";
 import { findPhone } from "./phone.js";
 import { fillSenderGaps, loadProfile, profileGaps, writeSender } from "./profile.js";
+import {
+  ProfileError,
+  companyRouteRefusal,
+  isCompanyProfile,
+  readCompanyData,
+  resolveProfileId,
+} from "./profiles.js";
+import { handleProfiles } from "./profiles-routes.js";
+import { LeadError, addCompanyLead, importCompanyLeadsCsv } from "./leads.js";
+import { matchCompanyLead } from "../shared/company-match.js";
+import {
+  classifyRelevance,
+  matchCompanyIndustries,
+  rankCompanyJobs,
+} from "../shared/relevance.js";
+import {
+  findCompanyUnsupportedClaims,
+  formatCompanyClaimErrors,
+  type CompanyClaimIssue,
+} from "../shared/company-claims.js";
 import * as sentlog from "./sentlog.js";
 import * as store from "./store.js";
+import * as suppression from "./suppression.js";
 import {
   renderTemplate,
   TEMPLATE_VARIABLES,
@@ -44,7 +94,7 @@ import {
 import { draftReply } from "./draft/reply.js";
 import { canGenerate, EXAMPLE_JOB, generateTemplate } from "./draft/templategen.js";
 import { isTemplateKey, readTemplates, writeTemplate } from "./templates.js";
-import { isStatus, type JobRecord } from "./types.js";
+import { effectiveJobKind, inferJobKind, isJobKind, isStatus, type JobKind, type JobRecord } from "./types.js";
 import * as whatsapp from "./whatsapp.js";
 import {
   getAutoFetchState,
@@ -53,6 +103,12 @@ import {
   updateAutoFetchConfig,
 } from "./sources/autofetch.js";
 import * as autopilot from "./autopilot.js";
+import { isPurgeEnabled, runPurge } from "./purge.js";
+import { runLinkCheck } from "./linkcheck.js";
+import { enrichInBackground } from "./company-enrich.js";
+import { handleLinkedIn } from "./linkedin/routes.js";
+import { handleOutreach } from "./outreach/routes.js";
+import { loadPreferences, savePreferences } from "./preferences.js";
 import { generateFormAnswers } from "./draft/formanswers.js";
 
 dotenv.config({ path: ENV_FILE, quiet: true });
@@ -68,9 +124,24 @@ dotenv.config({ path: ENV_FILE, quiet: true });
  * Batch failures. A "busy" refusal carries the running run's id so the client can
  * attach to it instead of just showing an error.
  */
-function sendBatchError(response: ServerResponse, error: unknown): void {
+function sendBatchError(
+  response: ServerResponse,
+  error: unknown,
+  profileId = DEFAULT_PROFILE_ID,
+): void {
   if (error instanceof batch.BatchBusyError) {
-    sendJson(response, 409, { error: error.message, runningId: error.runningId });
+    const visible = batch.getBatchForProfile(error.runningId, profileId);
+    if (visible) {
+      sendJson(response, 409, { error: error.message, runningId: error.runningId });
+    } else {
+      sendJson(response, 409, {
+        error: "another drafting or sending run is already in progress — please wait for it to finish",
+      });
+    }
+    return;
+  }
+  if (error instanceof CompanySendError) {
+    sendJson(response, error.status, { error: error.message });
     return;
   }
   const status = error instanceof batch.BatchError ? 400 : 500;
@@ -147,8 +218,12 @@ function str(value: unknown): string | undefined {
  * Streams batch progress as Server-Sent Events. Each message is a full snapshot,
  * so a client that reconnects is immediately correct without replaying history.
  */
-function streamBatch(id: string, response: ServerResponse): void {
-  const current = batch.getBatch(id);
+function streamBatch(
+  id: string,
+  response: ServerResponse,
+  profileId = DEFAULT_PROFILE_ID,
+): void {
+  const current = batch.getBatchForProfile(id, profileId);
   if (!current) {
     sendJson(response, 404, { error: `no running batch "${id}"` });
     return;
@@ -223,25 +298,75 @@ function sourceUrlOf(job: JobRecord): string | undefined {
   return found?.[1]?.replace(/[).,;]+$/, "");
 }
 
-/** Every job leaves this server with somewhere to read it, however it got in. */
-function withLinks(job: JobRecord): JobRecord & { sourceUrl?: string } {
-  return { ...job, sourceUrl: sourceUrlOf(job) };
+/** Every job leaves this server with somewhere to read it and its effective kind, however it got in. */
+function withLinks(job: JobRecord): JobRecord & { kind: JobKind; sourceUrl?: string } {
+  return { ...job, kind: effectiveJobKind(job), sourceUrl: sourceUrlOf(job) };
 }
 
-async function jobDetail(job: JobRecord) {
-  const draft = await readDraft(job.id);
+async function jobDetail(job: JobRecord, profileId = DEFAULT_PROFILE_ID) {
+  const draft = await readDraft(job.id, profileId);
+  const companyProfile = isCompanyProfile(profileId);
 
   let preview: string | undefined;
+  let previewHash: string | undefined;
   let sendable = false;
   let blockedReason: string | undefined;
+  let draftIssues: CompanyClaimIssue[] | undefined;
+  let mailboxId: string | undefined;
+  let mailboxFrom: string | undefined;
+  let mailboxLimit: number | undefined;
+  let mailboxSentToday: number | undefined;
   let whatsappLink: string | undefined;
   let whatsappMessage: string | undefined;
   let whatsappBlockedReason: string | undefined;
 
-  if (draft) {
+  if (companyProfile) {
+    const { company, facts } = await readCompanyData(profileId);
+    const mailbox = mail.companyMailboxStatus(company.mailboxId);
+    mailboxId = company.mailboxId || undefined;
+    mailboxFrom = mailbox.from;
+    if (mailbox.ok && mailbox.id) {
+      mailboxLimit = dailyLimit(process.env, mailbox.id);
+      mailboxSentToday = await sentToday(mailbox.id);
+    }
+
+    if (draft) {
+      const placeholder = findPlaceholder(draft.subject, draft.emailBody);
+      const issues = findCompanyUnsupportedClaims(
+        [draft.subject, draft.emailBody].filter(Boolean).join("\n\n"),
+        company,
+        facts,
+        job,
+      );
+      if (issues.length > 0) draftIssues = issues;
+
+      if (placeholder) {
+        blockedReason = `Draft contains an unfilled placeholder ${JSON.stringify(placeholder)}.`;
+      } else if (issues.length > 0) {
+        blockedReason = formatCompanyClaimErrors(issues);
+      } else {
+        try {
+          const message = await mail.prepareCompany(job, draft, company, facts);
+          preview = mail.renderPreview(message);
+          previewHash = mail.messageHash(message, profileId, job.id);
+          blockedReason = job.sentAt
+            ? undefined
+            : ((await applicationBlock(job, await store.load(profileId))) ??
+              (await dailyLimitReason(message.account)));
+          sendable = !blockedReason && !job.sentAt;
+        } catch (error) {
+          blockedReason = (error as Error).message;
+          sendable = false;
+        }
+      }
+    } else if (!mailbox.ok) {
+      blockedReason = mailbox.problem;
+    }
+  } else if (draft) {
     try {
       preview = mail.renderPreview(await mail.prepare(job, draft));
-      sendable = true;
+      blockedReason = job.sentAt ? undefined : await applicationBlock(job, await store.load(profileId));
+      sendable = !blockedReason && !job.sentAt;
     } catch (error) {
       blockedReason = (error as Error).message;
     }
@@ -259,8 +384,19 @@ async function jobDetail(job: JobRecord) {
     job: withLinks(job),
     draft: draft ?? null,
     preview,
+    ...(previewHash ? { previewHash } : {}),
     sendable,
     blockedReason,
+    ...(draftIssues ? { draftIssues } : {}),
+    ...(companyProfile
+      ? {
+          mailboxId: mailboxId ?? null,
+          mailboxFrom: mailboxFrom ?? null,
+          dailyLimit: mailboxLimit ?? 0,
+          sentToday: mailboxSentToday ?? 0,
+        }
+      : {}),
+    requirements: readRequirements(job.raw ?? ""),
     whatsappLink,
     whatsappMessage,
     whatsappBlockedReason,
@@ -338,7 +474,58 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     return;
   }
 
+  // Every API route resolves and validates ?profile=<id> (default "me"); unknown or invalid ids error.
+  let profileId = DEFAULT_PROFILE_ID;
+  let isCompany = false;
+  if (path.startsWith("/api/")) {
+    profileId = resolveProfileId(url.searchParams.get("profile"));
+    if (await handleProfiles(url, method, request, response, { sendJson, readJsonBody })) return;
+    isCompany = isCompanyProfile(profileId);
+    if (isCompany) {
+      const refusal = companyRouteRefusal(method, path);
+      if (refusal) {
+        sendJson(response, 403, { error: refusal });
+        return;
+      }
+    }
+  }
+
   if (path === "/api/health" && method === "GET") {
+    if (isCompany) {
+      const { company } = await readCompanyData(profileId);
+      const mailbox = mail.companyMailboxStatus(company.mailboxId);
+      const mailboxId = mailbox.ok && mailbox.id ? mailbox.id : undefined;
+      sendJson(response, 200, {
+        profileId,
+        profileType: "company",
+        model: MODEL,
+        claudeCredential: hasResolvableCredential(),
+        profileGaps: [],
+        mailboxId: company.mailboxId || "",
+        mailboxFrom: mailbox.from ?? null,
+        mailboxProblem: mailbox.ok ? null : (mailbox.problem ?? null),
+        dailyLimit: mailboxId ? dailyLimit(process.env, mailboxId) : 0,
+        sentToday: mailboxId ? await sentToday(mailboxId) : 0,
+        smtp: mailbox.ok && mailbox.from ? `${mailbox.from} (mailbox ${mailbox.id})` : null,
+        smtpAccounts:
+          mailbox.ok && mailbox.id && mailbox.from
+            ? [{ id: mailbox.id, from: mailbox.from, host: mailbox.host ?? "" }]
+            : [],
+        sendingArmed: Boolean(mailboxId && mail.sendingAllowed(process.env, mailboxId)),
+        whatsappApi: false,
+        defaultDelaySeconds: mail.sendDelaySeconds(),
+        ollama: await ollama.status(),
+        emailOnly: emailOnly(),
+        draftFields: defaultFields(),
+        secondsPerDraft: await secondsPerDraft(defaultFields()),
+        secondsPerDraftMeasured: (await measuredSecondsPerDraft()) !== undefined,
+        inbox: mailbox.ok && inbox.companyInboxAvailable(company.mailboxId),
+        inboxLastScan: inbox.lastScan(profileId) ?? null,
+        followUpAfterDays: followup.waitDays(),
+        addressCooldownDays: batch.addressCooldownDays(),
+      });
+      return;
+    }
     const profile = await loadProfile();
     let smtp: string | undefined;
     try {
@@ -352,6 +539,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       claudeCredential: hasResolvableCredential(),
       profileGaps: profileGaps(profile),
       smtp: smtp ?? null,
+      smtpAccounts: mail.smtpAccounts(),
       sendingArmed: mail.sendingAllowed(),
       whatsappApi: whatsapp.apiSendingAvailable(),
       defaultDelaySeconds: mail.sendDelaySeconds(),
@@ -363,6 +551,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       // an estimate that has never been checked against this machine deserves to be read as a guess.
       secondsPerDraftMeasured: (await measuredSecondsPerDraft()) !== undefined,
       inbox: inbox.available(),
+      inboxLastScan: inbox.lastScan(),
       followUpAfterDays: followup.waitDays(),
       addressCooldownDays: batch.addressCooldownDays(),
     });
@@ -370,55 +559,222 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
 
   if (path === "/api/jobs" && method === "GET") {
-    const jobs = await store.load();
+    const jobs = await store.load(profileId);
+    const companyData = isCompany ? await readCompanyData(profileId) : undefined;
     /**
      * Scored and ordered, not merely gated.
      *
-     * The list used to arrive in the order it was saved, which on 207 openings means the best match
-     * can sit at position 190. The gate stays — it is still what stops an out-of-field role being
-     * drafted — but the ordering is what makes a long list workable.
+     * Person profiles score against the CV (shared/match.ts). Company profiles score
+     * solely against company.json and facts.md (shared/company-match.ts), omitting
+     * `fit` altogether when there is nothing to score against.
      */
-    const fits = await rankAll(jobs);
-    // Whether a draft file exists, rather than what the status says. The two drift:
-    // a run killed mid-write left two jobs marked DRAFTED with nothing on disk, and
-    // "Draft the undrafted" — which keyed off the status — would never have picked
-    // them up again while a send skipped them for having no draft. Reading 55 draft
-    // files costs about a millisecond, so the truth is cheap.
-    const drafted = await Promise.all(jobs.map(async (job) => Boolean(await readDraft(job.id))));
+    const fits: Awaited<ReturnType<typeof rankAll>> = isCompany ? new Map() : await rankAll(jobs);
+    const applied = appliedBefore(jobs, (await sentlog.all()).map((e) => e.address));
+    const drafted = await Promise.all(jobs.map(async (job) => Boolean(await readDraft(job.id, profileId))));
+    const blocked = isCompany
+      ? await Promise.all(
+          jobs.map(async (job, index) => {
+            if (!drafted[index] || !companyData) return undefined;
+            const draft = await readDraft(job.id, profileId);
+            if (!draft) return undefined;
+            const placeholder = findPlaceholder(draft.subject, draft.emailBody);
+            if (placeholder) {
+              return `Pitch contains an unfilled placeholder ${JSON.stringify(placeholder)}.`;
+            }
+            const issues = findCompanyUnsupportedClaims(
+              [draft.subject, draft.emailBody].filter(Boolean).join("\n\n"),
+              companyData.company,
+              companyData.facts,
+              job,
+            );
+            return issues.length > 0 ? formatCompanyClaimErrors(issues) : undefined;
+          }),
+        )
+      : await Promise.all(
+          jobs.map(async (job) => {
+            if (job.status !== "DRAFTED" || !job.contactEmail) return undefined;
+            const draft = await readDraft(job.id, profileId);
+            if (!draft) return undefined;
+            return mail.prepare(job, draft).then(() => undefined, (error: Error) => error.message);
+          }),
+        );
+    const rows = jobs.map((job, index) => {
+      const fit = companyData
+        ? matchCompanyLead(job, companyData.company, companyData.facts)
+        : fits.get(job.id);
+      const relevance = companyData
+        ? (() => {
+            const rel = classifyRelevance(job);
+            return {
+              ...rel,
+              companyIndustries: matchCompanyIndustries(rel.industries, companyData.company.industries),
+            };
+          })()
+        : undefined;
+      return {
+        ...withLinks(job),
+        ...(fit ? { fit } : {}),
+        ...(relevance ? { relevance } : {}),
+        hasDraft: drafted[index],
+        blockedReason: blocked[index],
+        appliedBefore: applied.get(job.id),
+        deadAddress: job.contactEmail && !job.sentAt ? knownDead(job.contactEmail) : undefined,
+        stale: job.status === "NEW" && Date.now() - Date.parse(job.addedAt) > 60 * 86_400_000,
+      };
+    });
     sendJson(response, 200, {
-      jobs: jobs
-        .map((job, index) => ({ ...withLinks(job), fit: fits.get(job.id), hasDraft: drafted[index] }))
-        // Best fit first; an equal score keeps the order it was found in.
-        .sort((a, b) => (b.fit?.score ?? 0) - (a.fit?.score ?? 0)),
+      jobs: isCompany
+        ? // Company profile: rank industry matches first, then higher match score.
+          rankCompanyJobs(rows)
+        : // Best fit first; unscored rows stay after scored ones and keep discovery order.
+          rows.sort((a, b) => (b.fit?.score ?? -1) - (a.fit?.score ?? -1)),
     });
     return;
   }
 
   // Dashboard numbers.
+  if (path === "/api/insights" && method === "GET") {
+    const jobs = await store.load(profileId);
+    const scores = isCompany
+      ? new Map<string, number>()
+      : new Map([...(await rankAll(jobs))].map(([id, fit]) => [id, fit.score]));
+    sendJson(response, 200, insights(jobs, scores));
+    return;
+  }
+
   if (path === "/api/stats" && method === "GET") {
-    const jobs = await store.load();
+    const jobs = await store.load(profileId);
     const byStatus: Record<string, number> = {};
     for (const job of jobs) byStatus[job.status] = (byStatus[job.status] ?? 0) + 1;
-    const drafted = await Promise.all(jobs.map((job) => readDraft(job.id)));
+    const drafted = await Promise.all(jobs.map((job) => readDraft(job.id, profileId)));
     sendJson(response, 200, {
       total: jobs.length,
       byStatus,
-      withEmail: jobs.filter((job) => job.contactEmail).length,
+      // Same rule as the Jobs list: unapplied openings older than 60 days are hidden.
+      withEmail: jobs.filter((job) => job.contactEmail && !(job.status === "NEW" && Date.now() - Date.parse(job.addedAt) > 60 * 86_400_000)).length,
       withPhone: jobs.filter((job) => job.contactPhone).length,
       withNeither: jobs.filter((job) => !job.contactEmail && !job.contactPhone).length,
       drafted: drafted.filter(Boolean).length,
       emailSent: jobs.filter((job) => job.sentAt).length,
       whatsappSent: jobs.filter((job) => job.whatsappSentAt).length,
       withErrors: jobs.filter((job) => job.lastError).length,
-      likelyMismatch: [...(await assessAll(jobs)).values()].filter((f) => f.likelyMismatch).length,
-      batches: (await batch.listBatches()).length,
+      likelyMismatch: isCompany ? 0 : [...(await assessAll(jobs)).values()].filter((f) => f.likelyMismatch).length,
+      batches: (await batch.listBatches(profileId)).length,
     });
+    return;
+  }
+
+  // Shared suppression list (applies to `me` and every company profile).
+  if (path === "/api/suppression" && method === "GET") {
+    sendJson(response, 200, { entries: suppression.list() });
+    return;
+  }
+
+  if (path === "/api/suppression" && method === "POST") {
+    const body = await readJsonBody(request);
+    const address = typeof body.address === "string" ? body.address : "";
+    const reason = typeof body.reason === "string" ? body.reason : undefined;
+    try {
+      const result = suppression.add({ address, reason, source: "manual", profileId });
+      sendJson(response, result.added ? 201 : 200, result);
+    } catch (error) {
+      sendJson(response, 400, { error: (error as Error).message });
+    }
+    return;
+  }
+
+  // One confirmed follow-up or reply from the company mailbox.
+  if (path === "/api/company/message" && method === "POST") {
+    if (!isCompany) {
+      sendJson(response, 403, { error: "Only company profiles use this route." });
+      return;
+    }
+    const body = await readJsonBody(request);
+    try {
+      const result = await sendCompanyMessage({
+        profileId,
+        jobId: str(body.jobId) ?? "",
+        kind: body.kind === "reply" ? "reply" : "followup",
+        subject: str(body.subject) ?? "",
+        body: str(body.body) ?? "",
+        confirm: body.confirm === true,
+      });
+      sendJson(response, 200, result);
+    } catch (error) {
+      const status = error instanceof CompanyReplyError ? error.status : 400;
+      sendJson(response, status, { error: (error as Error).message });
+    }
+    return;
+  }
+
+  // Company lead manual add (profile-owned, invisible to `me`).
+  if (path === "/api/leads" && method === "POST") {
+    const body = await readJsonBody(request);
+    try {
+      const result = await addCompanyLead(profileId, body);
+      sendJson(response, result.merged ? 200 : 201, result);
+    } catch (error) {
+      if (error instanceof LeadError || error instanceof ProfileError) {
+        sendJson(response, error.status, { error: error.message });
+        return;
+      }
+      sendJson(response, 400, { error: (error as Error).message });
+    }
+    return;
+  }
+
+  // Company lead CSV import with preview before saving (dryRun by default).
+  if (path === "/api/leads/import" && method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readJsonBody(request);
+    } catch (error) {
+      const message = (error as Error).message;
+      sendJson(response, /too large/i.test(message) ? 413 : 400, { error: message });
+      return;
+    }
+    const csv = typeof body.csv === "string" ? body.csv : "";
+    const defaultSource = typeof body.defaultSource === "string" ? body.defaultSource : undefined;
+    const save = body.save === true || body.dryRun === false;
+    try {
+      const result = await importCompanyLeadsCsv(profileId, { csv, defaultSource, save });
+      sendJson(response, 200, result);
+    } catch (error) {
+      if (error instanceof LeadError || error instanceof ProfileError) {
+        sendJson(response, error.status, { error: error.message });
+        return;
+      }
+      sendJson(response, 400, { error: (error as Error).message });
+    }
     return;
   }
 
   // Manual entry.
   if (path === "/api/jobs" && method === "POST") {
     const body = await readJsonBody(request);
+    if (isCompany) {
+      try {
+        const result = await addCompanyLead(profileId, {
+          company: body.company,
+          contactName: body.contactName,
+          contactEmail: body.contactEmail,
+          country: body.country ?? body.location,
+          website: body.website ?? body.applyUrl,
+          source: body.source,
+          note: body.note ?? body.notes,
+          raw: body.raw ?? body.postText ?? body.requirement,
+        });
+        sendJson(response, 200, { job: result.job, merged: result.merged, phoneWarning: null });
+      } catch (error) {
+        if (error instanceof LeadError || error instanceof ProfileError) {
+          sendJson(response, error.status, { error: error.message });
+          return;
+        }
+        sendJson(response, 400, { error: (error as Error).message });
+      }
+      return;
+    }
+
     const company = typeof body.company === "string" ? body.company.trim() : "";
     const role = typeof body.role === "string" ? body.role.trim() : "";
     if (!company && !role) {
@@ -433,12 +789,13 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       return;
     }
 
-    const existing = new Set((await store.load()).map((job) => job.id));
+    const existing = new Set((await store.load(profileId)).map((job) => job.id));
     let id = jobId(company, role || "role");
     for (let n = 2; existing.has(id); n++) id = `${jobId(company, role || "role")}-${n}`;
 
     const record: JobRecord = {
       id,
+      kind: isJobKind(body.kind) && body.kind !== "lead" ? body.kind : "job",
       company,
       role: role || "Unspecified Role",
       contactEmail: str(body.contactEmail),
@@ -451,7 +808,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       status: "NEW",
       addedAt: new Date().toISOString(),
     };
-    await store.upsertMany([record]);
+    await store.upsertMany([record], { evenIfDeleted: true }, profileId);
     sendJson(response, 200, { job: record, phoneWarning: phone?.suspicious ?? null });
     return;
   }
@@ -625,6 +982,10 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     sendJson(response, 200, { removed: await alerts.clearAlerts(), ...(await alerts.alertStatus()) });
     return;
   }
+
+  // LinkedIn through your own session: status, search, invites, messages. See src/linkedin/.
+  if (await handleLinkedIn(path, method, request, response, { sendJson, readJsonBody })) return;
+  if (await handleOutreach(url, method, request, response, { sendJson, readJsonBody })) return;
 
   /**
    * The CV, uploaded from the UI.
@@ -852,9 +1213,9 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       ? body.keys.filter((v): v is string => typeof v === "string")
       : [];
     try {
-      const profile = await loadProfile();
+      const cv = isCompany ? undefined : (await loadProfile()).cv || undefined;
       const result = await registry.fetchSources(keys, {
-        cv: profile.cv || undefined,
+        cv,
         emailOnly: body.emailOnly === true,
         remoteOnly: body.remoteOnly === true,
         match: typeof body.match === "string" ? body.match : undefined,
@@ -864,32 +1225,54 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         consent: body.consent === true,
       });
 
-      // Out-of-field roles are never saved silently: 13 of the first 40
-      // applications went to roles like housekeeping and nursing.
-      const savable = result.listings.filter((l) => body.includeUnrelated === true || !l.unrelated);
+      // Clearly off-field roles are never saved; report how many were skipped.
+      const { savable, skippedOffField } = registry.partitionRelevantListings(result.listings, {
+        includeCvMismatch: body.includeUnrelated === true,
+      });
+      const tagged = savable.map((l) => {
+        const notes = [l.remote ? "remote" : "", `via ${l.sourceName}: ${l.sourceUrl}`]
+          .filter(Boolean)
+          .join("; ");
+        return {
+          listing: l,
+          notes,
+          kind: inferJobKind({ role: l.role, notes, text: l.excerpt }),
+        };
+      });
+      const companySavable = tagged;
 
       if (body.save !== true) {
-        sendJson(response, 200, { ...result, savable: savable.length, saved: null });
+        sendJson(response, 200, {
+          ...result,
+          skippedOffField,
+          listings: result.listings.map((l) => ({
+            ...l,
+            kind: inferJobKind({ role: l.role, text: l.excerpt }),
+          })),
+          savable: companySavable.length,
+          saved: null,
+        });
         return;
       }
-      const records: JobRecord[] = savable.map((l) => ({
-        id: l.id,
+      const records: JobRecord[] = companySavable.map(({ listing: l, notes, kind }) => ({
+        id: isCompany ? `${profileId}-${l.id}`.slice(0, 110) : l.id,
+        kind,
+        ...(isCompany ? { ownerProfileId: profileId } : {}),
         company: l.company,
         role: l.role,
         contactEmail: l.contactEmail,
         location: l.location,
         applyUrl: l.applyUrl,
         sourceUrl: l.sourceUrl,
-        notes: [l.remote ? "remote" : "", `via ${l.sourceName}: ${l.sourceUrl}`]
-          .filter(Boolean)
-          .join("; "),
-        raw: l.excerpt.slice(0, 300),
+        notes,
+        raw: (l.excerpt || l.role).slice(0, 4000),
         source: l.sourceKey,
         status: "NEW",
         addedAt: new Date().toISOString(),
       }));
-      const saved = await store.upsertMany(records);
-      sendJson(response, 200, { ...result, savable: savable.length, saved });
+      const saved = await store.upsertMany(records, {}, profileId);
+      if (saved.added > 0) enrichInBackground();
+      sendJson(response, 200, { ...result, skippedOffField, savable: companySavable.length, saved });
     } catch (error) {
       sendJson(response, 502, { error: (error as Error).message });
     }
@@ -915,6 +1298,20 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     const body = await readJsonBody(request);
     const updated = updateAutoFetchConfig(body);
     sendJson(response, 200, updated);
+    return;
+  }
+
+  // Where you can work: the match score checks every job against this.
+  if (path === "/api/preferences" && method === "GET") {
+    sendJson(response, 200, await loadPreferences());
+    return;
+  }
+
+  if (path === "/api/preferences" && method === "PUT") {
+    const body = await readJsonBody(request);
+    const saved = await savePreferences(body);
+    if (saved.fetchAt) updateAutoFetchConfig({ fetchAt: saved.fetchAt });
+    sendJson(response, 200, saved);
     return;
   }
 
@@ -985,19 +1382,31 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         remoteOnly: body.remoteOnly === true,
         match: typeof body.match === "string" ? body.match : undefined,
       });
+      const relevantOpenings = result.openings.filter(
+        (opening) => classifyRelevance({ role: opening.role, company: opening.company, raw: opening.raw, excerpt: opening.excerpt }).relevant,
+      );
+      const skippedOffField = result.openings.length - relevantOpenings.length;
       if (body.save !== true) {
-        sendJson(response, 200, { ...result, saved: null });
+        sendJson(response, 200, { ...result, openings: relevantOpenings, skippedOffField, saved: null });
         return;
       }
       // Strip the preview-only fields before they reach the store.
-      const records: JobRecord[] = result.openings.map(({ remote, excerpt, hnUrl, ...rest }) => ({
-        ...(rest as JobRecord),
-        raw: rest.raw || excerpt,
-        sourceUrl: hnUrl,
-        notes: [rest.notes, `via HN: ${hnUrl}`].filter(Boolean).join("; "),
-      }));
-      const saved = await store.upsertMany(records);
-      sendJson(response, 200, { ...result, saved });
+      const taggedRecords: JobRecord[] = relevantOpenings.map(({ remote, excerpt, hnUrl, ...rest }) => {
+        const notes = [rest.notes, `via HN: ${hnUrl}`].filter(Boolean).join("; ");
+        const kind = inferJobKind({ role: rest.role, notes, text: excerpt });
+        return {
+          ...(rest as JobRecord),
+          id: isCompany ? `${profileId}-${rest.id}`.slice(0, 110) : rest.id!,
+          kind,
+          ...(isCompany ? { ownerProfileId: profileId } : {}),
+          raw: rest.raw || excerpt,
+          sourceUrl: hnUrl,
+          notes,
+        };
+      });
+      const records = taggedRecords;
+      const saved = await store.upsertMany(records, {}, profileId);
+      sendJson(response, 200, { ...result, openings: relevantOpenings, skippedOffField, saved });
     } catch (error) {
       const status = error instanceof hn.SourceError ? 502 : 500;
       sendJson(response, status, { error: (error as Error).message });
@@ -1011,6 +1420,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     try {
       const result = await inbox.scan({
         sinceDays: typeof body.sinceDays === "number" ? body.sinceDays : undefined,
+        profileId,
       });
       sendJson(response, 200, result);
     } catch (error) {
@@ -1020,7 +1430,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     return;
   }
 
-  // One message body, fetched only because the user asked to answer that message.
+  // One message body, fetched only because the user asked to read or answer that message.
   if (path === "/api/inbox/message" && method === "POST") {
     const body = await readJsonBody(request);
     const uid = Number(body.uid);
@@ -1029,9 +1439,64 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       return;
     }
     try {
-      sendJson(response, 200, await inbox.fetchMessageBody(uid));
+      const result = await inbox.fetchMessageBody(uid, str(body.folder), profileId, {
+        jobId: str(body.jobId),
+      });
+      sendJson(response, 200, result);
     } catch (error) {
-      sendJson(response, 400, { error: (error as Error).message });
+      const status = error instanceof inbox.InboxError ? error.status : 400;
+      sendJson(response, status, { error: (error as Error).message });
+    }
+    return;
+  }
+
+  // Both sides of one conversation, for the chat view (job or sent outreach contact).
+  if (path === "/api/inbox/thread" && method === "POST") {
+    const body = await readJsonBody(request);
+    try {
+      sendJson(response, 200, await inbox.resolveThreadRequest(body, profileId));
+    } catch (error) {
+      const status = error instanceof inbox.InboxError ? error.status : 502;
+      sendJson(response, status, { error: (error as Error).message });
+    }
+    return;
+  }
+
+  if (path === "/api/inbox/draft" && method === "POST") {
+    const body = await readJsonBody(request);
+    try {
+      const result = await draftFromInstruction(
+        {
+          jobId: str(body.jobId) ?? "",
+          instruction: str(body.instruction) ?? "",
+          incoming: str(body.incoming) ?? "",
+          currentDraft: str(body.currentDraft),
+          history: Array.isArray(body.history) ? (body.history as ChatTurn[]) : [],
+          mode: body.mode === "rephrase" ? "rephrase" : "reply",
+        },
+        profileId,
+      );
+      sendJson(response, 200, result);
+    } catch (error) {
+      const status = error instanceof ReplyDraftError ? error.status : 502;
+      sendJson(response, status, { error: (error as Error).message });
+    }
+    return;
+  }
+
+  if (path === "/api/inbox/reply" && method === "POST") {
+    const body = await readJsonBody(request);
+    try {
+      const result = await sendPersonalReply({
+        jobId: str(body.jobId) ?? "",
+        subject: str(body.subject) ?? "",
+        body: str(body.body) ?? "",
+        confirm: body.confirm === true,
+      });
+      sendJson(response, 200, result);
+    } catch (error) {
+      const status = error instanceof ReplyError ? error.status : 400;
+      sendJson(response, status, { error: (error as Error).message });
     }
     return;
   }
@@ -1044,6 +1509,11 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     const job = await store.get(jobId);
     if (!job) {
       sendJson(response, 404, { error: `no job with id "${jobId}"` });
+      return;
+    }
+    const suppressed = suppression.blockReason(job.contactEmail);
+    if (suppressed) {
+      sendJson(response, 409, { error: suppressed });
       return;
     }
     try {
@@ -1072,12 +1542,13 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     try {
       const started = await batch.startFollowUpBatch({
         dryRun: body.dryRun !== false,
+        account: str(body.account),
         delaySeconds:
           typeof body.delaySeconds === "number" && body.delaySeconds >= 0 ? body.delaySeconds : undefined,
       });
       sendJson(response, 200, { batch: started, summary: batch.summarize(started) });
     } catch (error) {
-      sendBatchError(response, error);
+      sendBatchError(response, error, profileId);
     }
     return;
   }
@@ -1086,20 +1557,62 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   if (path === "/api/send" && method === "POST") {
     const body = await readJsonBody(request);
     const targets = Array.isArray(body.targets) ? body.targets : [];
+
+    if (isCompany) {
+      const cleaned = targets.flatMap((entry: unknown) => {
+        if (typeof entry !== "object" || entry === null) return [];
+        const { jobId: id, channels, previewHash } = entry as {
+          jobId?: unknown;
+          channels?: unknown;
+          previewHash?: unknown;
+        };
+        if (typeof id !== "string" || !id.trim()) return [];
+        if (Array.isArray(channels) && !channels.includes("email")) return [];
+        const hash = str(previewHash);
+        return [{ jobId: id, ...(hash ? { previewHash: hash } : {}) }];
+      });
+
+      try {
+        const started = await batch.startCompanySendBatch({
+          profileId,
+          targets: cleaned,
+          dryRun: body.dryRun !== false,
+          confirm: body.confirm === true,
+          delaySeconds:
+            typeof body.delaySeconds === "number" && body.delaySeconds >= 0
+              ? body.delaySeconds
+              : undefined,
+          oneEmailPerAddress: body.oneEmailPerAddress !== false,
+        });
+        sendJson(response, 200, { batch: started, summary: batch.summarize(started) });
+      } catch (error) {
+        sendBatchError(response, error, profileId);
+      }
+      return;
+    }
+
     const cleaned = targets.flatMap((entry: unknown) => {
       if (typeof entry !== "object" || entry === null) return [];
-      const { jobId: id, channels } = entry as { jobId?: unknown; channels?: unknown };
+      const { jobId: id, channels, previewHash } = entry as {
+        jobId?: unknown;
+        channels?: unknown;
+        previewHash?: unknown;
+      };
       if (typeof id !== "string" || !Array.isArray(channels)) return [];
       const valid = channels.filter(
         (c): c is "email" | "whatsapp" => c === "email" || c === "whatsapp",
       );
-      return valid.length > 0 ? [{ jobId: id, channels: valid }] : [];
+      const hash = str(previewHash);
+      return valid.length > 0
+        ? [{ jobId: id, channels: valid, ...(hash ? { previewHash: hash } : {}) }]
+        : [];
     });
 
     try {
       const started = await batch.startSendBatch({
         targets: cleaned,
         dryRun: body.dryRun !== false,
+        account: str(body.account),
         delaySeconds:
           typeof body.delaySeconds === "number" && body.delaySeconds >= 0
             ? body.delaySeconds
@@ -1111,7 +1624,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       });
       sendJson(response, 200, { batch: started, summary: batch.summarize(started) });
     } catch (error) {
-      sendBatchError(response, error);
+      sendBatchError(response, error, profileId);
     }
     return;
   }
@@ -1120,19 +1633,22 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   if (path === "/api/draft" && method === "POST") {
     const body = await readJsonBody(request);
     const ids = Array.isArray(body.jobIds) ? body.jobIds.filter((v): v is string => typeof v === "string") : [];
-    const fields = Array.isArray(body.fields)
-      ? body.fields.filter((f): f is DraftField => f === "email" || f === "whatsapp" || f === "cover")
-      : undefined;
+    const fields = isCompany
+      ? undefined
+      : Array.isArray(body.fields)
+        ? body.fields.filter((f): f is DraftField => f === "email" || f === "whatsapp" || f === "cover")
+        : undefined;
     try {
       const started = await batch.startDraftBatch({
         jobIds: ids,
         fields: fields && fields.length > 0 ? fields : undefined,
         force: body.force === true,
-        scope: body.scope === "sendable" ? "sendable" : "all",
+        scope: !isCompany && body.scope === "sendable" ? "sendable" : "all",
+        profileId,
       });
       sendJson(response, 200, { batch: started, summary: batch.summarize(started) });
     } catch (error) {
-      sendBatchError(response, error);
+      sendBatchError(response, error, profileId);
     }
     return;
   }
@@ -1172,7 +1688,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
 
   if (path === "/api/batches" && method === "GET") {
-    const batches = await batch.listBatches();
+    const batches = await batch.listBatches(profileId);
     sendJson(response, 200, {
       batches: batches.map((entry) => ({ ...entry, summary: batch.summarize(entry) })),
     });
@@ -1185,15 +1701,24 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     const action = batchMatch[2];
 
     if (action === "/stream" && method === "GET") {
-      streamBatch(id, response);
+      streamBatch(id, response, profileId);
       return;
     }
     if (action === "/cancel" && method === "POST") {
-      sendJson(response, 200, { cancelled: batch.cancel(id) });
+      const found =
+        batch.getBatchForProfile(id, profileId) ??
+        (await batch.listBatches(profileId)).find((b) => b.id === id);
+      if (!found) {
+        sendJson(response, 404, { error: `no batch "${id}"` });
+        return;
+      }
+      sendJson(response, 200, { cancelled: batch.cancel(id, profileId) });
       return;
     }
     if (!action && method === "GET") {
-      const found = batch.getBatch(id) ?? (await batch.listBatches()).find((b) => b.id === id);
+      const found =
+        batch.getBatchForProfile(id, profileId) ??
+        (await batch.listBatches(profileId)).find((b) => b.id === id);
       if (!found) {
         sendJson(response, 404, { error: `no batch "${id}"` });
         return;
@@ -1216,12 +1741,37 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       format: body.format === "csv" ? "csv" : "auto",
     });
 
+    const tagged = isCompany
+      ? records.map((record) => ({
+          ...record,
+          id: `lead-${profileId}-${record.id}`.slice(0, 110),
+          kind: "lead" as const,
+          ownerProfileId: profileId,
+        }))
+      : records;
+
     if (body.dryRun !== false) {
-      sendJson(response, 200, { dryRun: true, layout, warnings, records });
+      sendJson(response, 200, { dryRun: true, layout, warnings, records: tagged });
       return;
     }
-    const { added, updated } = await store.upsertMany(records);
-    sendJson(response, 200 , { dryRun: false, layout, warnings, records, added, updated });
+    const { added, updated } = await store.upsertMany(tagged, {}, profileId);
+    sendJson(response, 200 , { dryRun: false, layout, warnings, records: tagged, added, updated });
+    return;
+  }
+
+  // Delete several jobs at once. Deleted jobs are remembered, so the daily fetch does not re-add them.
+  if (path === "/api/jobs/delete" && method === "POST") {
+    const body = await readJsonBody(request);
+    const ids = Array.isArray(body.ids) ? body.ids.filter((id): id is string => typeof id === "string") : [];
+    if (!ids.length) {
+      sendJson(response, 400, { error: "ids must be a non-empty list of job ids" });
+      return;
+    }
+    if (ids.length > 5000) {
+      sendJson(response, 400, { error: "at most 5000 jobs at a time" });
+      return;
+    }
+    sendJson(response, 200, { removed: await store.remove(ids, {}, profileId) });
     return;
   }
 
@@ -1229,19 +1779,19 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   if (jobMatch) {
     const id = decodeURIComponent(jobMatch[1]!);
     const action = jobMatch[2];
-    const job = await store.get(id);
+    const job = await store.get(id, profileId);
     if (!job) {
       sendJson(response, 404, { error: `no job with id "${id}"` });
       return;
     }
 
     if (!action && method === "GET") {
-      sendJson(response, 200, await jobDetail(job));
+      sendJson(response, 200, await jobDetail(job, profileId));
       return;
     }
 
     if (!action && method === "DELETE") {
-      sendJson(response, 200, { removed: await store.remove([job.id]) });
+      sendJson(response, 200, { removed: await store.remove([job.id], {}, profileId) });
       return;
     }
 
@@ -1253,7 +1803,25 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       for (const field of ["company", "role", "contactName", "location", "notes"] as const) {
         if (field in body) patch[field] = str(body[field]) ?? "";
       }
-      if ("contactEmail" in body) patch.contactEmail = str(body.contactEmail);
+      if ("contactEmail" in body) {
+        const rawEmail = str(body.contactEmail);
+        if (!rawEmail) {
+          patch.contactEmail = undefined;
+        } else {
+          let safe: string;
+          try {
+            safe = mail.assertSafeAddress(rawEmail, "recipient email").toLowerCase();
+          } catch (error) {
+            sendJson(response, 400, { error: (error as Error).message });
+            return;
+          }
+          if (!hasValidShape(safe)) {
+            sendJson(response, 400, { error: `not a valid email address: ${rawEmail}` });
+            return;
+          }
+          patch.contactEmail = safe;
+        }
+      }
       if ("applyUrl" in body) patch.applyUrl = str(body.applyUrl);
 
       if ("contactPhone" in body) {
@@ -1270,13 +1838,24 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         }
       }
 
-      if (patch.company === "" && (patch.role ?? job.role) === "") {
+      if (
+        !isCompany &&
+        patch.company === "" &&
+        (patch.role ?? job.role) === ""
+      ) {
         sendJson(response, 400, { error: "a company or a role is required" });
         return;
       }
+      if (
+        isCompany &&
+        isJobKind(body.kind) &&
+        (body.kind !== "lead" || job.ownerProfileId === profileId)
+      ) {
+        patch.kind = body.kind;
+      }
 
-      const updated = await store.update(job.id, patch);
-      sendJson(response, 200, await jobDetail(updated));
+      const updated = await store.update(job.id, patch, profileId);
+      sendJson(response, 200, await jobDetail(updated, profileId));
       return;
     }
 
@@ -1289,7 +1868,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
      */
     if (action === "/draft" && method === "PUT") {
       const body = await readJsonBody(request);
-      const existing = await readDraft(job.id);
+      const existing = await readDraft(job.id, profileId);
       if (!existing) {
         sendJson(response, 400, { error: "there is no letter to edit yet — write one first" });
         return;
@@ -1299,15 +1878,34 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         sendJson(response, 400, { error: "a letter cannot be empty" });
         return;
       }
+      const nextSubject =
+        typeof body.subject === "string" && body.subject.trim()
+          ? body.subject.trim()
+          : existing.subject;
+      if (isCompany) {
+        const { company, facts } = await readCompanyData(profileId);
+        try {
+          assertCompanyDraftAllowed({ subject: nextSubject, emailBody }, company, facts, job);
+        } catch (error) {
+          if (error instanceof PitchError) {
+            sendJson(response, error.status, {
+              error: error.message,
+              ...(error.claims ? { claims: error.claims } : {}),
+            });
+            return;
+          }
+          throw error;
+        }
+      }
       await writeDraft(job, {
         ...existing,
-        subject: typeof body.subject === "string" && body.subject.trim() ? body.subject.trim() : existing.subject,
+        subject: nextSubject,
         emailBody,
         coverLetter: typeof body.coverLetter === "string" ? body.coverLetter : existing.coverLetter,
         // The model still wrote it; a person changed it afterwards, and both are worth knowing.
         editedAt: new Date().toISOString(),
-      });
-      sendJson(response, 200, await jobDetail((await store.get(job.id))!));
+      }, profileId);
+      sendJson(response, 200, await jobDetail((await store.get(job.id, profileId))!, profileId));
       return;
     }
 
@@ -1316,20 +1914,54 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       // Timed like the batch path: a letter written one at a time from the form route is the same
       // generation, and leaving it out would bias the measurement toward whatever batches happened to run.
       const draftStartedAt = Date.now();
-      const result = await draftJob(job, {
-        force: body.force === true,
-        templateOnly: body.templateOnly === true,
-        // What the user asked for about this particular letter, if anything.
-        instructions: typeof body.instructions === "string" ? body.instructions : undefined,
-      });
-      if (!result.cached) await recordDraftSeconds((Date.now() - draftStartedAt) / 1000);
-      if (job.status === "NEW") await store.update(job.id, { status: "DRAFTED" });
-      const fresh = (await store.get(job.id))!;
+      let result;
+      try {
+        result = await draftJob(job, {
+          force: body.force === true,
+          templateOnly: isCompany ? false : body.templateOnly === true,
+          // What the user asked for about this particular letter, if anything (never used for company pitches).
+          instructions: !isCompany && typeof body.instructions === "string" ? body.instructions : undefined,
+          profileId,
+        });
+      } catch (error) {
+        if (error instanceof PitchError) {
+          sendJson(response, error.status, {
+            error: error.message,
+            ...(error.missing ? { missing: error.missing } : {}),
+            ...(error.claims ? { claims: error.claims } : {}),
+          });
+          return;
+        }
+        throw error;
+      }
+      if (!isCompany && !result.cached) await recordDraftSeconds((Date.now() - draftStartedAt) / 1000);
+      if (job.status === "NEW") await store.update(job.id, { status: "DRAFTED" }, profileId);
+      const fresh = (await store.get(job.id, profileId))!;
       sendJson(response, 200, {
-        ...(await jobDetail(fresh)),
+        ...(await jobDetail(fresh, profileId)),
         cached: result.cached,
         attempts: result.attempts,
       });
+      return;
+    }
+
+    // Correcting what a reply was, and where the application stands.
+    if (action === "/pipeline" && method === "POST") {
+      const body = await readJsonBody(request);
+      let next: JobRecord = job;
+      const change = (patch: Partial<JobRecord>) => (next = { ...next, ...patch });
+      if (["interview", "question", "rejection", "automatic", "other"].includes(body.replyKind as string)) {
+        change({ ...applyKind(next, body.replyKind as ReplyKind), replyKindByUser: true });
+      }
+      if (["", "interview", "offer", "rejected"].includes(body.stage as string)) {
+        change(applyStage(next, (body.stage || undefined) as Stage | undefined));
+      }
+      if (typeof body.nextAction === "string") change({ nextAction: body.nextAction.trim().slice(0, 200) || undefined });
+      if (typeof body.nextActionAt === "string") {
+        change({ nextActionAt: /^\d{4}-\d{2}-\d{2}$/.test(body.nextActionAt) ? body.nextActionAt : undefined });
+      }
+      // Fields that were cleared are undefined here, which removes them on save.
+      sendJson(response, 200, { job: withLinks(await store.update(job.id, next, profileId)) });
       return;
     }
 
@@ -1340,7 +1972,13 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         sendJson(response, 400, { error: `invalid status: ${String(next)}` });
         return;
       }
-      sendJson(response, 200, { job: await store.update(job.id, { status: next }) });
+      const patch: Partial<JobRecord> = { status: next };
+      if (next === "SENT" && !job.sentAt) {
+        patch.sentAt = new Date().toISOString();
+        patch.appliedVia = job.contactEmail ? "mail" : "link";
+        if (!isCompany && job.contactEmail) await sentlog.record(job.contactEmail, patch.sentAt);
+      }
+      sendJson(response, 200, { job: withLinks(await store.update(job.id, patch, profileId)) });
       return;
     }
 
@@ -1355,7 +1993,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
      * because there is nobody to follow up with.
      */
     if (action === "/applied" && method === "POST") {
-      const draft = await readDraft(job.id);
+      const draft = await readDraft(job.id, profileId);
       if (!draft) {
         sendJson(response, 400, { error: "no draft yet — write the letter first" });
         return;
@@ -1371,23 +2009,87 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         sentAt: new Date().toISOString(),
         appliedVia: "link",
         lastError: undefined,
-      });
-      sendJson(response, 200, { job: updated, draft });
+      }, profileId);
+      sendJson(response, 200, { job: withLinks(updated), draft });
       return;
     }
 
     if (action === "/send" && method === "POST") {
       const body = await readJsonBody(request);
       const dryRun = body.dryRun !== false;
+
+      if (isCompany) {
+        const prep = await prepareCompanySend(job, profileId);
+        if (!prep.ok) {
+          if (prep.reason !== "no draft yet — draft a pitch letter first") {
+            await store.update(job.id, { lastError: prep.reason }, profileId);
+          }
+          sendJson(response, prep.status, { error: prep.reason });
+          return;
+        }
+        const { prepared } = prep;
+        const { message, previewHash, dailyLimit: limit, sentToday: usedToday } = prepared;
+
+        if (dryRun) {
+          sendJson(response, 200, {
+            dryRun: true,
+            preview: mail.renderPreview(message),
+            previewHash,
+            account: message.account,
+            from: message.from,
+            to: message.to,
+            dailyLimit: limit,
+            sentToday: usedToday,
+          });
+          return;
+        }
+
+        if (body.confirm !== true || body.previewHash !== previewHash) {
+          sendJson(response, 400, {
+            error: "Preview the exact message before sending (confirm: true and matching previewHash required).",
+          });
+          return;
+        }
+
+        try {
+          await ensureCompanySendReady(message.account, profileId);
+        } catch (error) {
+          const status = error instanceof CompanySendError ? error.status : 409;
+          sendJson(response, status, { error: (error as Error).message });
+          return;
+        }
+
+        const freshJob = (await store.get(job.id, profileId)) ?? job;
+        const block = await checkCompanySendBlock(freshJob, message, profileId, {
+          allJobs: await store.load(profileId),
+        });
+        if (block) {
+          sendJson(response, 409, { error: block.reason });
+          return;
+        }
+
+        try {
+          const sent = await reserveAndSendCompany(prepared, {
+            expectedPreviewHash: previewHash,
+          });
+          sendJson(response, 200, { dryRun: false, messageId: sent.messageId, job: withLinks(sent.job) });
+        } catch (error) {
+          const status = error instanceof CompanySendError ? error.status : 502;
+          sendJson(response, status, { error: (error as Error).message });
+        }
+        return;
+      }
+
       const draft = await readDraft(job.id);
       if (!draft) {
         sendJson(response, 400, { error: "no draft yet — generate one first" });
         return;
       }
 
+      const account = str(body.account) ?? "1";
       let message: mail.PreparedMessage;
       try {
-        message = await mail.prepare(job, draft);
+        message = await mail.prepare(job, draft, account);
       } catch (error) {
         const reason = (error as Error).message;
         await store.update(job.id, { lastError: reason });
@@ -1401,26 +2103,45 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       }
 
       // A disarmed gate is a precondition failure here, not an upstream error.
-      if (!mail.sendingAllowed()) {
+      if (!mail.sendingAllowed(process.env, account)) {
         sendJson(response, 403, {
-          error: "ALLOW_SEND is not set to 1 in .env — refusing to send",
+          error: "sending from that account is off — check ALLOW_SEND and its SMTP settings in .env",
         });
+        return;
+      }
+
+      const block = (await applicationBlock(job, await store.load())) ?? (await dailyLimitReason(account));
+      if (block) {
+        sendJson(response, 409, { error: block });
+        return;
+      }
+
+      const reservation = reserveSend({
+        mailboxId: message.account,
+        profileId: DEFAULT_PROFILE_ID,
+        address: message.to,
+        jobId: job.id,
+      });
+      if (!reservation.ok) {
+        sendJson(response, 409, { error: reservation.reason });
         return;
       }
 
       try {
         const messageId = await mail.send(message);
         const sentAt = new Date().toISOString();
-        await sentlog.record(message.to, sentAt);
+        commitReservation(reservation.reservation.id, sentAt);
         const updated = await store.update(job.id, {
           status: "SENT",
           sentAt,
           appliedVia: "mail",
+          sentFrom: account,
           lastError: undefined,
         });
-        sendJson(response, 200, { dryRun: false, messageId, job: updated });
+        sendJson(response, 200, { dryRun: false, messageId, job: withLinks(updated) });
       } catch (error) {
         const reason = (error as Error).message;
+        releaseReservation(reservation.reservation.id, reason);
         await store.update(job.id, { lastError: reason });
         sendJson(response, 502, { error: reason });
       }
@@ -1439,8 +2160,14 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         sendJson(response, 400, { error: "No email address found in profile or SMTP settings" });
         return;
       }
+      const suppressed = suppression.blockReason(ownEmail);
+      if (suppressed) {
+        sendJson(response, 409, { error: suppressed });
+        return;
+      }
       try {
-        const message = await mail.prepare(job, draft);
+        const account = str((await readJsonBody(request)).account) ?? "1";
+        const message = await mail.prepare(job, draft, account);
         message.to = ownEmail;
         message.subject = `[TEST APPLICATION] ${message.subject}`;
         const messageId = await mail.send(message);
@@ -1470,6 +2197,15 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         sendJson(response, 400, { error: "This was submitted as a link application with no email recipient" });
         return;
       }
+      const account = str((await readJsonBody(request)).account) ?? job.sentFrom ?? "1";
+      const held =
+        (await inbox.ensureFresh().then(() => undefined, (e: Error) => `could not check for replies first: ${e.message}`)) ??
+        followUpBlock((await store.get(job.id))!, await store.load()) ??
+        (await dailyLimitReason(account));
+      if (held) {
+        sendJson(response, 409, { error: held });
+        return;
+      }
       const daysWaiting = job.sentAt ? Math.floor((Date.now() - Date.parse(job.sentAt)) / 86_400_000) : 0;
       try {
         const nudge = await followup.compose(job, daysWaiting);
@@ -1480,17 +2216,32 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
           generatedBy: "template" as const,
           generatedAt: new Date().toISOString(),
         };
-        const message = await mail.prepare(job, nudgeDraft);
+        const message = await mail.prepare(job, nudgeDraft, account);
 
-        if (!mail.sendingAllowed()) {
+        if (!mail.sendingAllowed(process.env, account)) {
           sendJson(response, 403, { error: "Sending is disarmed (ALLOW_SEND is not 1)" });
           return;
         }
 
-        await mail.send(message);
-        if (job.contactEmail) {
-          await sentlog.record(job.contactEmail);
+        const reservation = reserveSend({
+          mailboxId: message.account,
+          profileId: DEFAULT_PROFILE_ID,
+          address: message.to,
+          jobId: job.id,
+          skipCooldown: true,
+        });
+        if (!reservation.ok) {
+          sendJson(response, 409, { error: reservation.reason });
+          return;
         }
+
+        try {
+          await mail.send(message);
+        } catch (error) {
+          releaseReservation(reservation.reservation.id, (error as Error).message);
+          throw error;
+        }
+        commitReservation(reservation.reservation.id);
         const updated = await store.update(job.id, {
           followUpSentAt: new Date().toISOString(),
         });
@@ -1532,11 +2283,16 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         const updated = await store.update(job.id, {
           whatsappSentAt: new Date().toISOString(),
         });
-        sendJson(response, 200, { mode: "opened", job: updated });
+        sendJson(response, 200, { mode: "opened", job: withLinks(updated) });
         return;
       }
 
       if (body.mode === "api") {
+        const suppressed = suppression.blockReason(job.contactEmail);
+        if (suppressed) {
+          sendJson(response, 409, { error: suppressed });
+          return;
+        }
         if (!mail.sendingAllowed()) {
           sendJson(response, 403, {
             error: "ALLOW_SEND is not set to 1 in .env — refusing to send",
@@ -1549,7 +2305,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
             whatsappSentAt: new Date().toISOString(),
             lastError: undefined,
           });
-          sendJson(response, 200, { mode: "api", sid, job: updated });
+          sendJson(response, 200, { mode: "api", sid, job: withLinks(updated) });
         } catch (error) {
           const reason = (error as Error).message;
           await store.update(job.id, { lastError: reason });
@@ -1576,6 +2332,11 @@ const server = createServer((request, response) => {
     return;
   }
   handle(request, response).catch((error: unknown) => {
+    if (error instanceof ProfileError || error instanceof LeadError || error instanceof PitchError) {
+      if (!response.headersSent) sendJson(response, error.status, { error: error.message });
+      else response.end();
+      return;
+    }
     const message = error instanceof Error ? error.message : String(error);
     // Log it. A 500 that only ever appears in the browser's network tab is a
     // failure you cannot debug — the concurrent-write bug hid here for exactly
@@ -1623,6 +2384,66 @@ server.listen(PORT, HOST, () => {
     console.log("    Drafting and applying by link still work — only sending is disabled.");
   }
   startAutoFetchScheduler();
+  // Delete jobs older than 120d and unapplied jobs older than 60d (JOB_PURGE=0 turns this off).
+  if (isPurgeEnabled()) {
+    const purgeOldJobs = () =>
+      void runPurge()
+        .then((result) => {
+          if (result.skipped) {
+            console.log(`[purge] skipped (${result.skipped})`);
+          } else {
+            console.log(
+              `[purge] deleted ${result.deleted} (${result.deletedOver120} >120d, ${result.deletedStale60} >60d unapplied), kept ${result.kept}`,
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          console.error(`[purge] failed: ${message}`);
+        });
+    purgeOldJobs();
+    setInterval(purgeOldJobs, 24 * 60 * 60_000).unref();
+  }
+  // Daily check of apply links (LINK_CHECK=0 turns this off).
+  if (process.env.LINK_CHECK?.trim() !== "0") {
+    let linkCheckRunning = false;
+    const checkLinks = async () => {
+      if (linkCheckRunning) {
+        console.log("[link-check] skipped (already running)");
+        return;
+      }
+      if (batch.runningBatch()) {
+        console.log("[link-check] skipped (batch_running)");
+        return;
+      }
+      linkCheckRunning = true;
+      try {
+        const result = await runLinkCheck({ apply: true });
+        console.log(
+          `[link-check] checked ${result.checked}, removed ${result.removed}, strikes ${result.struck}`,
+        );
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`[link-check] failed: ${message}`);
+      } finally {
+        linkCheckRunning = false;
+      }
+    };
+    setTimeout(() => void checkLinks(), 5 * 60_000).unref();
+    setInterval(() => void checkLinks(), 24 * 60 * 60_000).unref();
+  }
+  // Replies and bounces: shortly after start, then every half hour. Read-only.
+  const checkReplies = () =>
+    void inbox
+      .scanConfiguredProfiles({
+        onError: (profileId, error) => console.warn(`[inbox:${profileId}] ${error.message}`),
+      })
+      .catch((error: Error) => console.warn(`[inbox] ${error.message}`));
+  setTimeout(checkReplies, 15_000).unref();
+  setInterval(checkReplies, 30 * 60_000).unref();
+  // Catches jobs saved by any path (alerts, imports, retries of companies that had no site yet).
+  setTimeout(enrichInBackground, 2 * 60_000).unref();
+  setInterval(enrichInBackground, 6 * 60 * 60_000).unref();
   void autopilot.startAutopilotScheduler();
   console.log("Ctrl-C to stop.");
 

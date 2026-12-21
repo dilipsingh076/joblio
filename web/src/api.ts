@@ -5,19 +5,197 @@
  * the tracker; this half of the program draws it.
  */
 
+export interface ThreadMessage {
+  id: string;
+  direction: "out" | "in";
+  from: string;
+  to: string;
+  date: string;
+  subject: string;
+  text: string;
+  automatic: boolean;
+}
+
+export interface OutreachContact {
+  email: string;
+  name?: string;
+  company?: string;
+  status: "pending" | "sent" | "failed" | "skipped" | "replied" | "bounced";
+  detail?: string;
+  sentAt?: string;
+}
+
+export interface OutreachState {
+  contacts: OutreachContact[];
+  message: { subject: string; body: string };
+  attachCv: boolean;
+  running: { total: number; done: number } | null;
+  sendingArmed: boolean;
+  delaySeconds: number;
+  dailyLimit: number;
+  sentToday: number;
+}
+
 export type Status = "NEW" | "DRAFTED" | "SENT" | "REPLIED" | "REJECTED" | "GHOSTED";
+
+export type JobKind = "job" | "contract" | "project" | "lead";
+
+export interface LeadInput {
+  company?: string;
+  contactName?: string;
+  email?: string;
+  country?: string;
+  website?: string;
+  source?: string;
+  note?: string;
+  raw?: string;
+}
+
+export interface LeadPreviewItem {
+  company: string;
+  contactName: string;
+  email: string;
+  country: string;
+  website: string;
+  source: string;
+  note: string;
+  raw?: string;
+  action: "new" | "duplicate";
+  existingId?: string;
+  mergedFields: string[];
+}
+
+export interface LeadImportResult {
+  dryRun: boolean;
+  totalRows: number;
+  newCount: number;
+  duplicateInFile: number;
+  duplicateExisting: number;
+  added: number;
+  merged: number;
+  invalidEmails: Array<{ row: number; value: string }>;
+  invalidWebsites: Array<{ row: number; value: string }>;
+  skippedEmpty: number;
+  items: LeadPreviewItem[];
+}
+
+export type ProfileType = "person" | "company";
+
+export interface ProfileRecord {
+  id: string;
+  type: ProfileType;
+  name: string;
+  createdAt: string;
+}
+
+export interface CompanyProject {
+  name: string;
+  description: string;
+  tech?: string;
+  url?: string;
+}
+
+export interface CompanyConfig {
+  name: string;
+  website: string;
+  linkedin?: string;
+  /** @deprecated Unused — company mail sends strictly as the company, never a person. */
+  senderName?: string;
+  senderEmail: string;
+  mailboxId: string;
+  address: string;
+  services: string[];
+  industries: string[];
+  tech: string[];
+  teamSize: string;
+  projects: CompanyProject[];
+  targetCountries: string[];
+}
+
+export interface ProfileDetail {
+  profile: ProfileRecord;
+  company?: CompanyConfig;
+  facts?: string;
+}
+
+const PROFILE_STORAGE_KEY = "joblio-profile";
+
+export function getActiveProfile(): string {
+  try {
+    return localStorage.getItem(PROFILE_STORAGE_KEY)?.trim() || "me";
+  } catch {
+    return "me";
+  }
+}
+
+export function setActiveProfile(id: string): void {
+  const next = id.trim() || "me";
+  try {
+    localStorage.setItem(PROFILE_STORAGE_KEY, next);
+  } catch {
+    // Ignore storage failures (e.g. private browsing).
+  }
+}
+
+export function withProfile(path: string, profileId = getActiveProfile()): string {
+  if (!profileId || profileId === "me") return path;
+  if (path === "/api/profiles" || path.startsWith("/api/profiles/")) return path;
+  const sep = path.includes("?") ? "&" : "?";
+  return `${path}${sep}profile=${encodeURIComponent(profileId)}`;
+}
 
 /** How an opening can actually be applied to — one decision, read everywhere. */
 export type Route = "mail" | "form" | "none";
 
+export type ReplyKind = "interview" | "question" | "rejection" | "automatic" | "other";
+
+export interface InsightRow {
+  label: string;
+  sent: number;
+  replied: number;
+  positive: number;
+  bounced: number;
+}
+
+export interface Insights {
+  total: InsightRow;
+  bySource: InsightRow[];
+  byRole: InsightRow[];
+  byMatch: InsightRow[];
+}
+
 export interface Job {
+  /** Why this counts as already applied to, though never sent itself. */
+  appliedBefore?: string;
+  /** The address cannot receive mail. */
+  deadAddress?: string;
+  replyAt?: string;
+  replyText?: string;
+  replySubject?: string;
+  replyUid?: number;
+  replyFolder?: string;
+  replyFrom?: string;
+  bounceUid?: number;
+  bounceFolder?: string;
+  optedOutAt?: string;
+  replyKind?: ReplyKind;
+  stage?: "interview" | "offer" | "rejected";
+  nextAction?: string;
+  nextActionAt?: string;
   id: string;
+  kind?: JobKind;
+  ownerProfileId?: string;
   company: string;
   role: string;
   contactEmail?: string;
   contactPhone?: string;
+  contactName?: string;
   location?: string;
   applyUrl?: string;
+  companyUrl?: string;
+  careersUrl?: string;
+  companyContactUrl?: string;
+  contactEmailSource?: "company-site";
   /** Where the listing can be read on the site it came from. Always present, derived when not stored. */
   sourceUrl?: string;
   notes?: string;
@@ -30,16 +208,54 @@ export interface Job {
   bouncedAt?: string;
   followUpSentAt?: string;
   appliedVia?: "email" | "mail" | "link" | "whatsapp";
+  /** SMTP account id the application went from. */
+  sentFrom?: string;
   hasDraft?: boolean;
+  /** Why the written letter cannot be sent as it stands. */
+  blockedReason?: string;
+  /** Unapplied and older than 60 days. */
+  stale?: boolean;
+  /** Deterministic service/industry classification (present on company profiles). */
+  relevance?: {
+    relevant: boolean;
+    services: string[];
+    industries: string[];
+    companyIndustries: string[];
+    reason: string;
+  };
   fit?: {
     likelyMismatch: boolean;
     overlap: string[];
     domain: string;
-    /** How well this matches your CV, weighting a word by how rare it is in that CV. */
+    /** Match with your CV, 0–99: role, skills the listing names, and whether you can work there. */
     score: number;
-    /** The words that earned the score, most distinctive first — so the ranking is arguable. */
+    /** The CV skills the listing asks for. */
     matched: string[];
+    /** Skills the listing names that your CV does not. */
+    missing?: string[];
+    /** Plain-language reasons for the score, strongest first. */
+    reasons?: string[];
+    /** Whether the location works for you: true yes, false no, null unclear. */
+    location?: { ok: boolean | null; note: string };
+    /** The old word-overlap score, kept for comparison. */
+    raw?: number;
   };
+}
+
+export interface WorkPreferences {
+  /** The country you live and can work in, e.g. "India". */
+  country?: string;
+  cities?: string[];
+  /** Remote roles are welcome. */
+  remote?: boolean;
+  /** Willing to move for an on-site role. */
+  relocate?: boolean;
+  /** Daily fetch time, HH:MM. */
+  fetchAt?: string;
+  /** False until you have saved these once. */
+  confirmed?: boolean;
+  sponsorship?: boolean;
+  languages?: string[];
 }
 
 export interface Draft {
@@ -60,18 +276,55 @@ export interface Draft {
   resumeLabel?: string;
 }
 
+export interface DraftClaimIssue {
+  kind: "technology" | "years" | "team_size" | "clients" | "results" | "private_note";
+  detail: string;
+  sentence: string;
+}
+
 export interface JobDetail {
   job: Job;
   draft: Draft | null;
   /** The rendered message, headers and all. Only meaningful for the mail route. */
   preview?: string;
+  /** Hash of the exact previewed company message required for live sending. */
+  previewHash?: string;
   sendable: boolean;
   blockedReason?: string;
+  /** Claim guard issues found on a company pitch draft, if any. */
+  draftIssues?: DraftClaimIssue[];
+  mailboxId?: string | null;
+  mailboxFrom?: string | null;
+  dailyLimit?: number;
+  sentToday?: number;
+  /** What the post asks applicants to do, quoted from it. */
+  requirements?: string[];
+}
+
+export interface SuppressionEntry {
+  address: string;
+  reason: string;
+  source: string;
+  profileId?: string;
+  addedAt: string;
+}
+
+export interface SmtpAccount {
+  id: string;
+  from: string;
+  host: string;
+  problem?: string;
 }
 
 export interface Health {
   smtp?: string;
+  smtpAccounts?: SmtpAccount[];
   sendingArmed?: boolean;
+  mailboxId?: string;
+  mailboxFrom?: string | null;
+  mailboxProblem?: string | null;
+  dailyLimit?: number;
+  sentToday?: number;
   profileGaps?: string[];
   ollama?: { reachable: boolean; host?: string; model?: string; models?: string[]; modelPresent?: boolean };
   emailOnly?: boolean;
@@ -81,6 +334,8 @@ export interface Health {
   secondsPerDraftMeasured?: boolean;
   defaultDelaySeconds?: number;
   inbox?: boolean;
+  inboxLastScan?: { at: string; error?: string };
+  followUpAfterDays?: number;
   addressCooldownDays?: number;
 }
 
@@ -184,6 +439,9 @@ export interface InboxMatch {
   from: string;
   date: string;
   uid: number;
+  folder?: string;
+  text?: string;
+  replyKind?: ReplyKind;
 }
 
 export interface ScanResult {
@@ -235,6 +493,7 @@ export interface FetchResult {
   notes: string[];
   perSource: Array<{ key: string; label: string; found: number; kept: number; error?: string }>;
   duplicates: number;
+  skippedOffField?: number;
   savable: number;
   saved: { added?: number; updated?: number } | null;
 }
@@ -248,12 +507,20 @@ export interface BatchItem {
   status: ItemStatus;
   detail?: string;
   link?: string;
+  to?: string;
+  from?: string;
+  subject?: string;
+  body?: string;
+  account?: string;
+  previewHash?: string;
+  wouldSend?: boolean;
   finishedAt?: string;
 }
 
 export interface Batch {
   id: string;
   kind: "draft" | "send";
+  profileId?: string;
   createdAt: string;
   finishedAt?: string;
   status: "running" | "done" | "cancelled";
@@ -281,10 +548,13 @@ export interface Started {
 export interface AutoFetchStatus {
   enabled: boolean;
   intervalHours: number;
+  /** Daily fetch time, HH:MM, when intervalHours is 0. */
+  fetchAt?: string;
   running: boolean;
   lastRunAt: string | null;
   lastAdded: number;
   lastUpdated: number;
+  lastSkippedOffField?: number;
   lastError: string | null;
   nextRunAt: string | null;
   totalRuns: number;
@@ -352,10 +622,10 @@ export function routeOf(job: Job): Route {
 
 export class ApiError extends Error {}
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, profileId?: string): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(path, {
+    response = await fetch(withProfile(path, profileId), {
       ...init,
       headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
     });
@@ -374,12 +644,41 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
-const post = <T>(path: string, body: unknown): Promise<T> =>
-  request<T>(path, { method: "POST", body: JSON.stringify(body) });
+const post = <T>(path: string, body: unknown, profileId?: string): Promise<T> =>
+  request<T>(path, { method: "POST", body: JSON.stringify(body) }, profileId);
 
 export const api = {
-  jobs: () => request<{ jobs: Job[] } | Job[]>("/api/jobs"),
+  // ── Profiles ────────────────────────────────────────────────────────────────
+  profiles: () => request<{ profiles: ProfileRecord[] }>("/api/profiles"),
+  getProfile: (id: string) => request<ProfileDetail>(`/api/profiles/${encodeURIComponent(id)}`),
+  createCompanyProfile: (payload: {
+    id?: string;
+    name: string;
+    company?: Partial<CompanyConfig>;
+    facts?: string;
+  }) =>
+    request<{ profile: ProfileRecord; company: CompanyConfig; facts: string }>("/api/profiles", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateCompanyProfile: (
+    id: string,
+    payload: { name?: string; company?: Partial<CompanyConfig>; facts?: string },
+  ) =>
+    request<{ profile: ProfileRecord; company: CompanyConfig; facts: string }>(
+      `/api/profiles/${encodeURIComponent(id)}`,
+      { method: "PUT", body: JSON.stringify(payload) },
+    ),
+
+  jobs: (profileId?: string) =>
+    request<{ jobs: Job[] } | Job[]>("/api/jobs", undefined, profileId),
   job: (id: string) => request<JobDetail>(`/api/jobs/${encodeURIComponent(id)}`),
+
+  addLead: (lead: LeadInput) =>
+    post<{ job: Job; merged: boolean }>("/api/leads", lead),
+
+  importLeadsCsv: (payload: { csv: string; defaultSource?: string; save?: boolean }) =>
+    post<LeadImportResult>("/api/leads/import", payload),
 
   /**
    * One letter, on demand.
@@ -430,16 +729,39 @@ export const api = {
   markApplied: (id: string) =>
     post<{ job: Job; draft: Draft }>(`/api/jobs/${encodeURIComponent(id)}/applied`, {}),
 
-  sendEmail: (id: string, dryRun = false) =>
-    post<{ dryRun?: boolean; sent?: boolean; messageId?: string; preview?: string }>(
-      `/api/jobs/${encodeURIComponent(id)}/send`,
-      { dryRun },
-    ),
+  sendEmail: (
+    id: string,
+    dryRun = false,
+    account?: string,
+    options?: { confirm?: boolean; previewHash?: string },
+  ) =>
+    post<{
+      dryRun?: boolean;
+      sent?: boolean;
+      messageId?: string;
+      preview?: string;
+      previewHash?: string;
+      account?: string;
+      from?: string;
+      to?: string;
+      dailyLimit?: number;
+      sentToday?: number;
+    }>(`/api/jobs/${encodeURIComponent(id)}/send`, {
+      dryRun,
+      account,
+      ...(options?.confirm !== undefined ? { confirm: options.confirm } : {}),
+      ...(options?.previewHash !== undefined ? { previewHash: options.previewHash } : {}),
+    }),
 
-  testSendEmail: (id: string) =>
+  suppression: () => request<{ entries: SuppressionEntry[] }>("/api/suppression"),
+
+  addSuppression: (address: string, reason?: string) =>
+    post<{ entry: SuppressionEntry; added: boolean }>("/api/suppression", { address, reason }),
+
+  testSendEmail: (id: string, account?: string) =>
     post<{ success: boolean; messageId: string; sentTo: string }>(
       `/api/jobs/${encodeURIComponent(id)}/test-send`,
-      {},
+      { account },
     ),
 
   testOllama: (prompt: string) =>
@@ -448,12 +770,21 @@ export const api = {
       { prompt },
     ),
 
+  /** Deletes a job. It is remembered, so the daily fetch will not add it again. */
+  deleteJob: (id: string) =>
+    request<{ removed: number }>(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deleteJobs: (ids: string[]) => post<{ removed: number }>("/api/jobs/delete", { ids }),
+
   saveJob: (id: string, patch: Partial<Job>) =>
-    request<{ job: Job }>(`/api/jobs/${encodeURIComponent(id)}`, {
+    request<JobDetail>(`/api/jobs/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
   health: () => request<Health>("/api/health"),
+  insights: () => request<Insights>("/api/insights"),
+  setPipeline: (id: string, change: { replyKind?: ReplyKind; stage?: string; nextAction?: string; nextActionAt?: string }) =>
+    post<{ job: Job }>(`/api/jobs/${encodeURIComponent(id)}/pipeline`, change),
+  batches: () => request<{ batches: Array<Batch & { summary: BatchSummary }> }>("/api/batches"),
   stats: () => request<Stats>("/api/stats"),
   // ── Setup ───────────────────────────────────────────────────────────────────
   answers: () => request<AnswerState>("/api/answers"),
@@ -476,7 +807,7 @@ export const api = {
   addResume: async (file: File, label?: string): Promise<AddedResume> => {
     const query = new URLSearchParams({ filename: file.name });
     if (label) query.set("label", label);
-    const response = await fetch("/api/resumes?" + query.toString(), {
+    const response = await fetch(withProfile("/api/resumes?" + query.toString()), {
       method: "POST",
       headers: { "content-type": "application/octet-stream" },
       body: file,
@@ -524,7 +855,20 @@ export const api = {
    * A POST rather than a GET because it opens a mailbox connection, and that must never happen
    * because a page was loaded, prefetched or refreshed.
    */
-  scanInbox: (sinceDays: number) => post<ScanResult>("/api/inbox/scan", { sinceDays }),
+  scanInbox: (sinceDays?: number, profileId?: string) =>
+    post<ScanResult>("/api/inbox/scan", { sinceDays }, profileId),
+  companyMessage: (input: { jobId: string; kind: "followup" | "reply"; subject: string; body: string; confirm: true }) =>
+    post<{ to: string }>("/api/company/message", input),
+  outreach: () => request<OutreachState>("/api/outreach"),
+  inboxThread: (jobId: string) => post<{ messages: ThreadMessage[] }>("/api/inbox/thread", { jobId }),
+  outreachThread: (outreachEmail: string) =>
+    post<{ messages: ThreadMessage[] }>("/api/inbox/thread", { outreachEmail }),
+  draftThreadReply: (input: { jobId: string; instruction: string; incoming: string; mode: "reply" | "rephrase"; history: Pick<ThreadMessage, "direction" | "text" | "automatic">[] }) =>
+    post<{ body: string }>("/api/inbox/draft", input),
+  sendReply: (input: { jobId: string; subject: string; body: string; confirm: true }) =>
+    post<{ to: string }>("/api/inbox/reply", input),
+  inboxMessage: (uid: number, folder: string | undefined, jobId: string) =>
+    post<{ subject: string; text: string }>("/api/inbox/message", { uid, folder, jobId }),
 
   draftReply: (jobId: string, question: string) =>
     post<{ subject: string; body: string }>("/api/reply/draft", { jobId, question }),
@@ -532,7 +876,7 @@ export const api = {
   followUps: () => request<FollowUps>("/api/followups"),
 
   /** `dryRun` is explicit at the call site for the same reason sending is. */
-  sendFollowUps: (dryRun: boolean) => post<Started>("/api/followups/send", { dryRun }),
+  sendFollowUps: (dryRun: boolean, account?: string) => post<Started>("/api/followups/send", { dryRun, account }),
 
   // ── Who the letters are from ────────────────────────────────────────────────
   sender: () => request<Sender>("/api/sender"),
@@ -562,16 +906,22 @@ export const api = {
   }) => post<FetchResult>("/api/sources/fetch", body),
 
   fetchHn: (body: { save?: boolean; emailOnly?: boolean; remoteOnly?: boolean; match?: string }) =>
-    post<{ openings: Listing[]; saved: { added?: number; updated?: number } | null }>("/api/sources/hn", body),
+    post<{ openings: Listing[]; skippedOffField?: number; saved: { added?: number; updated?: number } | null }>("/api/sources/hn", body),
+
+  readAlerts: () =>
+    post<{ messages: number; skippedSenders: number; found: number; added: number; total: number }>(
+      "/api/sources/alerts",
+      { consent: true },
+    ),
 
   // ── Auto-Fetch Background Engine ───────────────────────────────────────────
   getAutoFetch: () => request<AutoFetchStatus>("/api/autofetch"),
   triggerAutoFetch: () =>
-    post<{ success: boolean; added: number; updated: number; totalFound: number; state: AutoFetchStatus }>(
+    post<{ success: boolean; added: number; updated: number; totalFound: number; skippedOffField?: number; state: AutoFetchStatus }>(
       "/api/autofetch/trigger",
       {},
     ),
-  updateAutoFetchConfig: (config: { enabled?: boolean; intervalHours?: number }) =>
+  updateAutoFetchConfig: (config: { enabled?: boolean; intervalHours?: number; fetchAt?: string }) =>
     post<AutoFetchStatus>("/api/autofetch/config", config),
 
   // ── Autopilot Autonomous Co-Pilot ──────────────────────────────────────────
@@ -583,6 +933,11 @@ export const api = {
     ),
   updateAutopilotConfig: (config: Partial<AutopilotStatus>) =>
     post<AutopilotStatus>("/api/autopilot/config", config),
+
+  /** Where you can work; every match score is checked against it. */
+  preferences: () => request<WorkPreferences>("/api/preferences"),
+  savePreferences: (patch: Partial<WorkPreferences>) =>
+    request<WorkPreferences>("/api/preferences", { method: "PUT", body: JSON.stringify(patch) }),
 
   // ── Single-Person Enhancements ─────────────────────────────────────────────
   getFormAnswers: (jobId: string) =>
@@ -616,8 +971,10 @@ export const api = {
    * for real should be impossible to reach by leaving a field out.
    */
   send: (body: {
-    targets: Array<{ jobId: string; channels: Array<"email" | "whatsapp"> }>;
+    targets: Array<{ jobId: string; channels: Array<"email" | "whatsapp">; previewHash?: string }>;
     dryRun: boolean;
+    confirm?: boolean;
+    account?: string;
     delaySeconds?: number;
     allowMismatch?: string[];
   }) => post<Started>("/api/send", body),
@@ -639,7 +996,7 @@ export function streamBatch(
   onSnapshot: (snapshot: Started) => void,
   onClosed?: () => void,
 ): () => void {
-  const source = new EventSource(`/api/batches/${encodeURIComponent(id)}/stream`);
+  const source = new EventSource(withProfile(`/api/batches/${encodeURIComponent(id)}/stream`));
 
   source.onmessage = (event: MessageEvent<string>) => {
     try {
@@ -689,6 +1046,37 @@ export type Relevance = "strong" | "some" | "none";
 
 export function relevanceOf(job: Job): Relevance {
   const score = job.fit?.score ?? 0;
-  if (score >= 3) return "strong";
-  return score > 0 ? "some" : "none";
+  if (score >= GOOD_MATCH) return "strong";
+  return score >= 35 ? "some" : "none";
 }
+
+/** A match worth applying to; the server scores 0–99. */
+export const GOOD_MATCH = 60;
+/** A strong match. */
+export const STRONG_MATCH = 70;
+
+/** The match percentage. The server already scores 0–99; this only clamps it. */
+export function normalizeFitScore(score?: number): number {
+  return Math.max(0, Math.min(99, Math.round(score ?? 0)));
+}
+
+/** Maximum jobs allowed in one bulk draft batch (enforced by server too). */
+export const MAX_DRAFT_BATCH_SIZE = 50;
+
+/** Openings older than this are usually filled; they stay under All jobs but leave the to-do list. */
+export const STALE_DAYS = 21;
+
+export function isStale(job: Job): boolean {
+  return !!job.addedAt && Date.now() - Date.parse(job.addedAt) > STALE_DAYS * 24 * 3600_000;
+}
+
+/** A job worth applying to: a good match, in your field, somewhere you can work, and recent. */
+export function isGoodMatch(job: Job): boolean {
+  return (
+    (job.fit?.score ?? 0) >= GOOD_MATCH &&
+    !job.fit?.likelyMismatch &&
+    job.fit?.location?.ok !== false &&
+    !isStale(job)
+  );
+}
+

@@ -1,107 +1,350 @@
-import { useState, useEffect } from "react";
-import { api, type Job, type Health, type Stats, type CvStatus, type AutopilotStatus } from "../api";
+import { InsightsReport } from "../components/InsightsReport";
+import { useState, useEffect, useMemo, useRef } from "react";
+import { matchesCompanyServices, rankCompanyJobs } from "@shared/relevance";
+import {
+  api,
+  MAX_DRAFT_BATCH_SIZE,
+  normalizeFitScore,
+  isGoodMatch,
+  isStale,
+  GOOD_MATCH,
+  STRONG_MATCH,
+  type Job,
+  type Health,
+  type Stats,
+  type CvStatus,
+  type AutopilotStatus,
+  type AutoFetchStatus,
+} from "../api";
 import type { TabKey } from "../components/Header";
 import { useToast } from "../components/Toast";
+import { Onboarding } from "../components/Onboarding";
+import { WorkPreferences } from "../components/WorkPreferences";
+import {
+  BulkDraftProgress,
+  isDraftableJob,
+  useBulkDraft,
+} from "../components/BulkDraftControls";
+import { Badge, Button, Checkbox, CheckChip, Input, Select, Tabs } from "../primitives";
 
 interface DashboardViewProps {
   jobs: Job[];
   health?: Health;
   stats?: Stats;
   cv?: CvStatus;
+  isCompany?: boolean;
+  bulkSendRunning?: boolean;
+  bulkSendFinishedSeq?: number;
+  onOpenBulkSend?: (jobIds: string[]) => void;
   onNavigate: (tab: TabKey) => void;
-  onSelectJob: (job: Job) => void;
+  onSelectJob: (job: Job, queue?: Job[]) => void;
+  onReviewQueue?: (queue: Job[]) => void;
+  onOpenNoEmailDrafts?: () => void;
   onRefresh?: () => void;
 }
 
+type TriageTab =
+  | "fit-to-apply"
+  | "email-leads"
+  | "direct-apply"
+  | "ready-to-send"
+  | "sent"
+  | "replied"
+  | "all";
+
 export function DashboardView({
   jobs,
-  health,
+  health: _health,
+  stats: _stats,
   cv,
+  isCompany = false,
+  bulkSendRunning = false,
+  bulkSendFinishedSeq = 0,
+  onOpenBulkSend,
   onNavigate,
   onSelectJob,
+  onReviewQueue,
+  onOpenNoEmailDrafts,
   onRefresh,
 }: DashboardViewProps) {
   const { toast } = useToast();
-  const [draftingOneId, setDraftingOneId] = useState<string | null>(null);
-  const [batchDrafting, setBatchDrafting] = useState(false);
-  const [batchSending, setBatchSending] = useState(false);
-  const [fetchingLeads, setFetchingLeads] = useState(false);
-  const [autopilot, setAutopilot] = useState<AutopilotStatus | null>(null);
-  const [runningAutopilot, setRunningAutopilot] = useState(false);
-  const [followUpsDue, setFollowUpsDue] = useState<number>(0);
+
+  // Active view tab & filters
+  const [activeTab, setActiveTab] = useState<TriageTab>("fit-to-apply");
+  const [search, setSearch] = useState("");
+  const [sortBy, setSortBy] = useState<"fit" | "newest" | "company">("newest");
+  const [minFitFilter, setMinFitFilter] = useState<number>(0);
+  const [hasEmailOnly, setHasEmailOnly] = useState<boolean>(isCompany);
+  const [visibleLimit, setVisibleLimit] = useState<number>(15);
 
   useEffect(() => {
-    async function loadCoPilot() {
+    setHasEmailOnly(isCompany);
+  }, [isCompany]);
+
+  // Loading & action states
+  const [fetchingLeads, setFetchingLeads] = useState(false);
+  const [draftingOneId, setDraftingOneId] = useState<string | null>(null);
+  const [batchDrafting, setBatchDrafting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [redraft, setRedraft] = useState(false);
+  const bulkDraft = useBulkDraft(onRefresh);
+  const lastBulkSendFinishedRef = useRef(bulkSendFinishedSeq);
+  useEffect(() => {
+    if (bulkSendFinishedSeq !== lastBulkSendFinishedRef.current) {
+      lastBulkSendFinishedRef.current = bulkSendFinishedSeq;
+      setSelectedIds(new Set());
+    }
+  }, [bulkSendFinishedSeq]);
+
+  // Background autopilot / autofetch state
+  const [autopilot, setAutopilot] = useState<AutopilotStatus | null>(null);
+  const [, setAutoFetch] = useState<AutoFetchStatus | null>(null);
+
+  useEffect(() => {
+    if (isCompany) {
+      setAutopilot(null);
+      setAutoFetch(null);
+      return;
+    }
+    async function loadBackgroundState() {
       try {
-        const ap = await api.getAutopilot();
-        setAutopilot(ap);
-        const fu = await api.followUps();
-        setFollowUpsDue(fu.due.length);
+        const [ap, af] = await Promise.all([
+          api.getAutopilot().catch(() => null),
+          api.getAutoFetch().catch(() => null),
+        ]);
+        if (ap) setAutopilot(ap);
+        if (af) setAutoFetch(af);
       } catch {
         // Silently tolerate if offline
       }
     }
-    void loadCoPilot();
-  }, []);
+    void loadBackgroundState();
+  }, [isCompany]);
 
-  const handleToggleAutopilot = async () => {
-    if (!autopilot) return;
-    try {
-      const updated = await api.updateAutopilotConfig({ enabled: !autopilot.enabled });
-      setAutopilot(updated);
-      toast(updated.enabled ? "Autopilot activated!" : "Autopilot paused.", "info");
-    } catch (err) {
-      toast((err as Error).message || "Failed to update autopilot", "error");
+  // Categorized Jobs
+  const allNewJobs = useMemo(() => jobs.filter((j) => j.status === "NEW" && !j.hasDraft), [jobs]);
+
+  // Jobs that fit the CV and still need an application: a good match, somewhere you can work.
+  const fitJobsToApply = useMemo(
+    () =>
+      isCompany
+        ? rankCompanyJobs(allNewJobs.filter(matchesCompanyServices))
+        : allNewJobs.filter(isGoodMatch).sort((a, b) => (b.fit?.score || 0) - (a.fit?.score || 0)),
+    [allNewJobs, isCompany],
+  );
+
+  const isNewToday = (job: Job) => !!job.addedAt && Date.now() - Date.parse(job.addedAt) < 24 * 3600_000;
+  const newTodayCount = useMemo(() => fitJobsToApply.filter(isNewToday).length, [fitJobsToApply]);
+
+  // Any score, but only jobs you could take: in your field, somewhere you can work, still recent.
+  // The full unfiltered list lives on the Find Jobs tab.
+  const worthALook = useMemo(
+    () =>
+      isCompany
+        ? allNewJobs.filter(matchesCompanyServices)
+        : allNewJobs.filter((j) => !j.fit?.likelyMismatch && j.fit?.location?.ok !== false && !isStale(j)),
+    [allNewJobs, isCompany],
+  );
+  const newEmailJobs = useMemo(() => worthALook.filter((j) => !!j.contactEmail), [worthALook]);
+  const newDirectApplyJobs = useMemo(
+    () => worthALook.filter((j) => !j.contactEmail && !!j.applyUrl),
+    [worthALook],
+  );
+
+
+
+  const draftedJobs = useMemo(
+    () =>
+      jobs
+        .filter((j) => j.status === "DRAFTED")
+        .sort((a, b) => (b.fit?.score || 0) - (a.fit?.score || 0)),
+    [jobs],
+  );
+
+  const readyDraftedQueue = useMemo(
+    () => draftedJobs.filter((j) => Boolean(j.contactEmail) && !j.blockedReason && !j.sentAt),
+    [draftedJobs],
+  );
+
+  const sentJobs = useMemo(
+    () =>
+      jobs
+        .filter((j) => j.sentAt || j.status === "SENT")
+        .sort((a, b) => Date.parse(b.sentAt || b.addedAt || "0") - Date.parse(a.sentAt || a.addedAt || "0")),
+    [jobs],
+  );
+
+  const repliedJobs = useMemo(
+    () =>
+      jobs
+        .filter((j) => j.status === "REPLIED")
+        .sort((a, b) => Date.parse(b.repliedAt || b.addedAt || "0") - Date.parse(a.repliedAt || a.addedAt || "0")),
+    [jobs],
+  );
+
+  // Filtered list based on active tab & search (before Has email toggle)
+  const tabFilteredJobs = useMemo(() => {
+    let list: Job[] = [];
+
+    if (activeTab === "fit-to-apply") {
+      list = isCompany
+        ? fitJobsToApply
+        : fitJobsToApply.filter((j) => normalizeFitScore(j.fit?.score) >= minFitFilter);
+    } else if (activeTab === "email-leads") {
+      list = newEmailJobs;
+    } else if (activeTab === "direct-apply") {
+      list = newDirectApplyJobs;
+    } else if (activeTab === "ready-to-send") {
+      list = draftedJobs;
+    } else if (activeTab === "sent") {
+      list = sentJobs;
+    } else if (activeTab === "replied") {
+      list = repliedJobs;
+    } else if (activeTab === "all") {
+      list = jobs;
     }
+
+    if (search.trim()) {
+      const q = search.toLowerCase();
+      list = list.filter(
+        (j) =>
+          j.role.toLowerCase().includes(q) ||
+          j.company.toLowerCase().includes(q) ||
+          (j.location && j.location.toLowerCase().includes(q)) ||
+          (j.contactEmail && j.contactEmail.toLowerCase().includes(q)) ||
+          (j.fit?.matched && j.fit.matched.some((m) => m.toLowerCase().includes(q))) ||
+          (j.raw && j.raw.toLowerCase().includes(q)) ||
+          (j.notes && j.notes.toLowerCase().includes(q)),
+      );
+    }
+
+    return list.sort((a, b) => {
+      if (sortBy === "fit") {
+        return (b.fit?.score || 0) - (a.fit?.score || 0);
+      }
+      if (sortBy === "newest") {
+        // Newest day first; within a day, the best match first.
+        return (
+          (b.addedAt ?? "").slice(0, 10).localeCompare((a.addedAt ?? "").slice(0, 10)) ||
+          (b.fit?.score || 0) - (a.fit?.score || 0)
+        );
+      }
+      if (sortBy === "company") {
+        return a.company.localeCompare(b.company);
+      }
+      return 0;
+    });
+  }, [
+    activeTab,
+    fitJobsToApply,
+    newEmailJobs,
+    newDirectApplyJobs,
+    draftedJobs,
+    sentJobs,
+    repliedJobs,
+    jobs,
+    minFitFilter,
+    search,
+    sortBy,
+  ]);
+
+  const tabEmailCount = useMemo(
+    () => tabFilteredJobs.filter((j) => Boolean(j.contactEmail)).length,
+    [tabFilteredJobs],
+  );
+
+  const displayedJobs = useMemo(
+    () =>
+      hasEmailOnly && activeTab !== "direct-apply"
+        ? tabFilteredJobs.filter((j) => Boolean(j.contactEmail))
+        : tabFilteredJobs,
+    [tabFilteredJobs, hasEmailOnly, activeTab],
+  );
+
+  const shownJobs = useMemo(() => displayedJobs.slice(0, visibleLimit), [displayedJobs, visibleLimit]);
+  const shownDraftable = useMemo(() => shownJobs.filter(isDraftableJob), [shownJobs]);
+  const draftableWithEmail = useMemo(
+    () => displayedJobs.filter((j) => isDraftableJob(j) && Boolean(j.contactEmail)),
+    [displayedJobs],
+  );
+  const selectableShownIds = useMemo(
+    () => shownDraftable.slice(0, MAX_DRAFT_BATCH_SIZE).map((j) => j.id),
+    [shownDraftable],
+  );
+  const jobsById = useMemo(() => new Map(jobs.map((j) => [j.id, j])), [jobs]);
+  const selectedDraftableIds = useMemo(
+    () =>
+      [...selectedIds].filter((id) => {
+        const job = jobsById.get(id);
+        return job !== undefined && isDraftableJob(job);
+      }),
+    [selectedIds, jobsById],
+  );
+  const selectedAlreadyDraftedCount = useMemo(
+    () =>
+      selectedDraftableIds.filter((id) => {
+        const job = jobsById.get(id);
+        return job !== undefined && (job.hasDraft || job.status === "DRAFTED");
+      }).length,
+    [selectedDraftableIds, jobsById],
+  );
+  const selectedSendableIds = useMemo(
+    () =>
+      [...selectedIds].filter((id) => {
+        const job = jobsById.get(id);
+        return job !== undefined && job.status === "DRAFTED" && !job.sentAt;
+      }),
+    [selectedIds, jobsById],
+  );
+  const allShownSelected =
+    selectableShownIds.length > 0 && selectableShownIds.every((id) => selectedIds.has(id));
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   };
 
-  const handleToggleAutoDraft = async () => {
-    if (!autopilot) return;
-    try {
-      const updated = await api.updateAutopilotConfig({ autoDraft: !autopilot.autoDraft });
-      setAutopilot(updated);
-      toast(updated.autoDraft ? "Auto-Drafting enabled (≥60% fit)!" : "Auto-Drafting paused.", "info");
-    } catch (err) {
-      toast((err as Error).message || "Failed to update auto-draft", "error");
-    }
-  };
-
-  const handleToggleAutoSend = async () => {
-    if (!autopilot) return;
-    if (!autopilot.autoSend && !confirm("Enable Hands-Free Auto-Sending for high-fit leads (≥80%)? Emails will be sent automatically with human-spaced intervals within your daily limit.")) {
+  const toggleSelectAllShown = () => {
+    if (allShownSelected) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of selectableShownIds) next.delete(id);
+        return next;
+      });
       return;
     }
-    try {
-      const updated = await api.updateAutopilotConfig({ autoSend: !autopilot.autoSend });
-      setAutopilot(updated);
-      toast(updated.autoSend ? "Safe Auto-Sending enabled!" : "Auto-Sending paused (Manual approval mode).", "info");
-    } catch (err) {
-      toast((err as Error).message || "Failed to update auto-send", "error");
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of selectableShownIds) next.add(id);
+      return next;
+    });
+    if (shownDraftable.length > MAX_DRAFT_BATCH_SIZE) {
+      toast(`Selected the first ${MAX_DRAFT_BATCH_SIZE} shown jobs (bulk draft limit).`, "info");
     }
   };
 
-  const handleTriggerAutopilotNow = async () => {
-    setRunningAutopilot(true);
-    try {
-      const res = await api.triggerAutopilot();
-      setAutopilot(res.state);
-      toast(`Autopilot run complete: Drafted ${res.drafted}, Sent ${res.sent}`, "success");
-      onRefresh?.();
-    } catch (err) {
-      toast((err as Error).message || "Autopilot run failed", "error");
-    } finally {
-      setRunningAutopilot(false);
+  const selectAllWithEmail = () => {
+    if (draftableWithEmail.length === 0) {
+      toast("No draftable jobs with email in this list.", "info");
+      return;
+    }
+    const next = new Set(draftableWithEmail.slice(0, MAX_DRAFT_BATCH_SIZE).map((j) => j.id));
+    setSelectedIds(next);
+    if (draftableWithEmail.length > MAX_DRAFT_BATCH_SIZE) {
+      toast(`Selected the first ${MAX_DRAFT_BATCH_SIZE} of ${draftableWithEmail.length} jobs with email (bulk draft limit).`, "info");
     }
   };
 
-  const emailJobs = jobs.filter((j) => !!j.contactEmail);
-  const draftedJobs = jobs.filter((j) => j.status === "DRAFTED" && !!j.contactEmail);
-  const pendingDraftJobs = jobs.filter((j) => j.status === "NEW" && !!j.contactEmail);
-  const sentJobs = jobs.filter((j) => j.status === "SENT");
-  const repliedJobs = jobs.filter((j) => j.status === "REPLIED");
+  const handleBulkDraftSelected = async () => {
+    const started = await bulkDraft.startDraft(selectedDraftableIds, { force: redraft });
+    if (started) setSelectedIds(new Set());
+  };
 
-  const topOpportunities = emailJobs.slice(0, 6);
-
+  // Format added date tag
   const formatAddedDate = (addedAt?: string): string => {
     if (!addedAt) return "";
     const date = new Date(addedAt);
@@ -126,57 +369,12 @@ export function DashboardView({
     return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
   };
 
-  // 1-Click Action: Batch Draft all pending with Ollama
-  const handleBatchDraft = async () => {
-    if (pendingDraftJobs.length === 0) {
-      toast("All direct email leads already have drafts generated!", "info");
-      return;
-    }
-    setBatchDrafting(true);
-    try {
-      await api.draft({
-        jobIds: pendingDraftJobs.map((j) => j.id),
-        force: true,
-      });
-      toast(`Started batch Ollama drafting for ${pendingDraftJobs.length} openings!`, "success");
-      onRefresh?.();
-    } catch (err) {
-      toast((err as Error).message || "Batch draft failed", "error");
-    } finally {
-      setBatchDrafting(false);
-    }
-  };
-
-  // 1-Click Action: Batch Send ready applications
-  const handleBatchSend = async () => {
-    if (draftedJobs.length === 0) {
-      toast("No drafted applications ready to send. Draft some first!", "info");
-      return;
-    }
-    if (!confirm(`Deliver ${draftedJobs.length} drafted applications via Gmail SMTP with attached CV?`)) {
-      return;
-    }
-    setBatchSending(true);
-    try {
-      await api.send({
-        dryRun: !health?.sendingArmed,
-        targets: draftedJobs.map((j) => ({ jobId: j.id, channels: ["email"] })),
-      });
-      toast(health?.sendingArmed ? `Dispatched ${draftedJobs.length} applications via SMTP!` : "Started dry run dispatch!", "success");
-      onRefresh?.();
-    } catch (err) {
-      toast((err as Error).message || "Batch send failed", "error");
-    } finally {
-      setBatchSending(false);
-    }
-  };
-
-  // 1-Click Action: Fetch new email jobs
+  // 1-Click Action: Fetch Fresh Jobs from Sources
   const handleFetchLeads = async () => {
     setFetchingLeads(true);
     try {
-      const res = await api.fetchSources({ keys: [], emailOnly: true, save: true });
-      toast(`Fetched ${res.saved?.added || 0} new recruiter openings!`, "success");
+      const { added } = await api.triggerAutoFetch();
+      toast(added > 0 ? `${added} new jobs found.` : "No new jobs right now.", "success");
       onRefresh?.();
     } catch (err) {
       toast((err as Error).message || "Failed to fetch leads", "error");
@@ -185,18 +383,62 @@ export function DashboardView({
     }
   };
 
-  // Quick single draft
+  // 1-Click Action: Draft Top 5 Fit Jobs
+  const handleDraftTopFit = async () => {
+    const targets = fitJobsToApply.slice(0, 5);
+    if (targets.length === 0) {
+      toast("No unapplied fit jobs found to draft!", "info");
+      return;
+    }
+    setBatchDrafting(true);
+    try {
+      await api.draft({
+        jobIds: targets.map((j) => j.id),
+        force: true,
+      });
+      toast(`Started generating AI applications for top ${targets.length} matching jobs!`, "success");
+      onRefresh?.();
+    } catch (err) {
+      toast((err as Error).message || "Drafting failed", "error");
+    } finally {
+      setBatchDrafting(false);
+    }
+  };
+
+  // Quick Single Draft
   const handleQuickDraft = async (e: React.MouseEvent, job: Job) => {
     e.stopPropagation();
     setDraftingOneId(job.id);
     try {
       await api.draftOne(job.id, { force: true });
-      toast(`Drafted cover letter for ${job.company} with Ollama!`, "success");
+      toast(isCompany ? `Pitch drafted for ${job.company}. It is in Drafts.` : `Generated tailored application for ${job.company} with Ollama!`, "success");
       onRefresh?.();
     } catch (err) {
-      toast((err as Error).message || "Drafting failed", "error");
+      toast((err as Error).message || "Draft generation failed", "error");
     } finally {
       setDraftingOneId(null);
+    }
+  };
+
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const handleDelete = async (e: React.MouseEvent, job: Job) => {
+    e.stopPropagation();
+    if (!confirm(`Delete "${job.role}" at ${job.company}? Its draft is deleted too, and the next fetch won't add it back.`)) return;
+    setDeletingId(job.id);
+    try {
+      await api.deleteJob(job.id);
+      toast(`Deleted ${job.company}`, "success");
+      setSelectedIds((prev) => {
+        if (!prev.has(job.id)) return prev;
+        const next = new Set(prev);
+        next.delete(job.id);
+        return next;
+      });
+      onRefresh?.();
+    } catch (err) {
+      toast((err as Error).message || "Could not delete", "error");
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -206,571 +448,761 @@ export function DashboardView({
     toast(`Copied ${email} to clipboard!`, "success");
   };
 
+  const handleMarkApplied = async (e: React.MouseEvent, job: Job) => {
+    e.stopPropagation();
+    try {
+      await api.setStatus(job.id, "SENT");
+      toast(`Marked ${job.company} (${job.role}) as Applied!`, "success");
+      onRefresh?.();
+    } catch (err) {
+      toast((err as Error).message || "Failed to update status", "error");
+    }
+  };
+
+  const handleOpenApplyLink = (e: React.MouseEvent, url: string) => {
+    e.stopPropagation();
+    window.open(url, "_blank", "noopener,noreferrer");
+  };
+
+  // Toggle Background Auto-Fetch / Autopilot
+  const handleToggleAutopilot = async () => {
+    if (!autopilot) return;
+    try {
+      const updated = await api.updateAutopilotConfig(
+        autopilot.enabled && autopilot.autoDraft ? { autoDraft: false } : { enabled: true, autoDraft: true },
+      );
+      setAutopilot(updated);
+      toast(
+        updated.autoDraft
+          ? "Letters will be written automatically. Nothing is sent by itself."
+          : "Automatic writing is off.",
+        "info",
+      );
+    } catch (err) {
+      toast((err as Error).message || "Failed to update autopilot", "error");
+    }
+  };
+
+  // First run (personal profile): without a CV there is nothing to match, so ask for one before anything else.
+  if (!isCompany && cv && cv.count === 0 && !cv.hasText) return <Onboarding onDone={onRefresh} />;
+
   return (
-    <div className="space-y-8 animate-fade-in pb-12">
-      {/* Autonomous Single-Person Career Co-Pilot Widget */}
-      <div className="p-6 sm:p-7 rounded-3xl bg-gradient-to-br from-indigo-950 via-slate-900 to-slate-950 text-white shadow-2xl border border-indigo-500/30 relative overflow-hidden">
-        <div className="absolute top-0 right-0 w-80 h-80 bg-indigo-500/15 rounded-full blur-3xl pointer-events-none" />
-        <div className="absolute bottom-0 left-1/4 w-72 h-72 bg-purple-500/10 rounded-full blur-3xl pointer-events-none" />
-
-        <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-          {/* Left Column: Status & Pitch */}
-          <div className="space-y-2 max-w-2xl">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <span className="px-3 py-1 rounded-xl text-xs font-black uppercase tracking-wider bg-indigo-500/30 text-indigo-200 border border-indigo-400/40 flex items-center gap-1.5 shadow-xs">
-                <span className={`size-2 rounded-full ${autopilot?.enabled ? "bg-emerald-400 animate-pulse" : "bg-slate-400"}`} />
-                <span>🤖 Autopilot Co-Pilot: {autopilot?.enabled ? "Active" : "Paused"}</span>
-              </span>
-              {autopilot?.lastAction && (
-                <span className="text-xs text-slate-300 font-mono">
-                  {autopilot.lastAction}
-                </span>
-              )}
-            </div>
-
-            <h2 className="text-xl sm:text-2xl font-black text-white tracking-tight">
-              Personal Autonomous Job Hunting Engine
-            </h2>
-            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed font-medium">
-              Continuously discovers matching leads, automatically drafts personalized pitches from your verified CV facts, and applies with safety rate-limiting to safeguard your sender reputation.
-            </p>
-          </div>
-
-          {/* Right Column: Quota & Action */}
-          <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3 shrink-0">
-            {/* Daily Send Quota Progress */}
-            <div className="bg-white/10 backdrop-blur-md px-4 py-3 rounded-2xl border border-white/15 text-xs space-y-1.5 min-w-[170px]">
-              <div className="flex items-center justify-between font-bold">
-                <span className="text-slate-300">Daily Quota</span>
-                <span className="text-white font-mono">{autopilot?.todaySends ?? 0} / {autopilot?.maxDailySends ?? 15} sent</span>
-              </div>
-              <div className="w-full h-1.5 bg-white/20 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-gradient-to-r from-emerald-400 to-teal-400 transition-all duration-500"
-                  style={{ width: `${Math.min(100, (((autopilot?.todaySends ?? 0) / (autopilot?.maxDailySends ?? 15)) * 100))}%` }}
-                />
-              </div>
-            </div>
-
-            {/* Run Cycle Button */}
-            <button
-              type="button"
-              onClick={handleTriggerAutopilotNow}
-              disabled={runningAutopilot}
-              className="px-5 py-3 rounded-2xl bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-400 hover:to-purple-500 text-white text-xs font-black shadow-lg shadow-indigo-500/30 hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50"
-            >
-              <span className={runningAutopilot ? "animate-spin" : ""}>⚡</span>
-              <span>{runningAutopilot ? "Evaluating Leads..." : "Run Autopilot Now"}</span>
-            </button>
-          </div>
+    <div className="space-y-6 animate-fade-in pb-16 max-w-[1600px] mx-auto">
+      {!isCompany && <WorkPreferences compact onSaved={onRefresh} />}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">
+            {isCompany ? "Company pipeline" : "Your job search"}
+          </h1>
+          <p className="text-sm text-slate-600 mt-1">
+            {isCompany ? (
+              <>
+                {jobs.length} tracked {jobs.length === 1 ? "record" : "records"} ·{" "}
+                <button type="button" onClick={() => onNavigate("profile")} className="text-indigo-700 hover:underline cursor-pointer">
+                  Edit company profile &amp; facts
+                </button>
+              </>
+            ) : (
+              <>
+                {newTodayCount} new good {newTodayCount === 1 ? "match" : "matches"} in the last day · CV:{" "}
+                <button type="button" onClick={() => onNavigate("profile")} className="text-indigo-700 hover:underline cursor-pointer">
+                  {cv?.resumeLabel || "none yet"}
+                </button>
+              </>
+            )}
+          </p>
         </div>
-
-        {/* Feature Switches Row */}
-        <div className="mt-6 pt-5 border-t border-white/10 grid grid-cols-1 sm:grid-cols-3 gap-3">
-          {/* Switch 1: Master Autopilot */}
-          <button
-            type="button"
-            onClick={handleToggleAutopilot}
-            className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer flex items-center justify-between ${
-              autopilot?.enabled
-                ? "bg-indigo-500/20 border-indigo-400/40 text-white"
-                : "bg-white/5 border-white/10 text-slate-400"
-            }`}
-          >
-            <div>
-              <div className="font-extrabold text-xs">Autonomous Pipeline</div>
-              <div className="text-[11px] text-slate-300 mt-0.5">
-                {autopilot?.enabled ? "Background worker active" : "Pipeline paused"}
-              </div>
-            </div>
-            <span className={`size-3 rounded-full ${autopilot?.enabled ? "bg-emerald-400" : "bg-slate-500"}`} />
-          </button>
-
-          {/* Switch 2: Auto-Draft */}
-          <button
-            type="button"
-            onClick={handleToggleAutoDraft}
-            className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer flex items-center justify-between ${
-              autopilot?.autoDraft
-                ? "bg-purple-500/20 border-purple-400/40 text-white"
-                : "bg-white/5 border-white/10 text-slate-400"
-            }`}
-          >
-            <div>
-              <div className="font-extrabold text-xs">Auto-Draft Matches</div>
-              <div className="text-[11px] text-slate-300 mt-0.5">
-                Drafts roles with fit score ≥ {autopilot?.minDraftScore ?? 60}%
-              </div>
-            </div>
-            <span className={`size-3 rounded-full ${autopilot?.autoDraft ? "bg-purple-400" : "bg-slate-500"}`} />
-          </button>
-
-          {/* Switch 3: Auto-Send Guardrail */}
-          <button
-            type="button"
-            onClick={handleToggleAutoSend}
-            className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer flex items-center justify-between ${
-              autopilot?.autoSend
-                ? "bg-emerald-500/20 border-emerald-400/40 text-white"
-                : "bg-white/5 border-white/10 text-slate-400"
-            }`}
-          >
-            <div>
-              <div className="font-extrabold text-xs">Auto-Apply High Fit</div>
-              <div className="text-[11px] text-slate-300 mt-0.5">
-                {autopilot?.autoSend ? `Sending fit ≥ ${autopilot.minSendScore}%` : "Manual approval required"}
-              </div>
-            </div>
-            <span className={`size-3 rounded-full ${autopilot?.autoSend ? "bg-emerald-400" : "bg-slate-500"}`} />
-          </button>
-        </div>
-
-        {/* Follow-up Banner inside Co-Pilot Card if due */}
-        {followUpsDue > 0 && (
-          <div className="mt-4 p-3.5 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <span>⏳</span>
-              <span className="text-xs font-bold text-amber-200">
-                {followUpsDue} applied role(s) awaiting recruiter reply for &gt; 5 days
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => onNavigate("jobs")}
-              className="px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black transition-all cursor-pointer shadow-xs"
+        {!isCompany && (
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2 text-sm text-slate-600 cursor-pointer" title="Writes letters for good matches while the app is open. It never sends.">
+              <input type="checkbox" checked={!!(autopilot?.enabled && autopilot.autoDraft)} onChange={handleToggleAutopilot} />
+              Write letters automatically
+            </label>
+            <Button
+              variant="primary"
+              size="md"
+              onClick={handleFetchLeads}
+              disabled={fetchingLeads}
             >
-              Review Follow-Ups →
-            </button>
+              {fetchingLeads ? "Fetching…" : "Fetch new jobs"}
+            </Button>
+            <Button
+              variant="outline-clean"
+              size="md"
+              onClick={handleDraftTopFit}
+              disabled={batchDrafting || fitJobsToApply.length === 0}
+            >
+              {batchDrafting ? "Writing…" : `Write top ${Math.min(5, fitJobsToApply.length)} letters`}
+            </Button>
           </div>
         )}
       </div>
 
-      {/* Visual Product Flow Pipeline Banner - Light Luxury Canvas */}
-      <div className="p-6 sm:p-8 rounded-3xl bg-white border border-indigo-100/90 shadow-xl shadow-indigo-100/30 text-slate-900 relative overflow-hidden">
-        <div className="absolute top-0 right-0 -mt-16 -mr-16 w-96 h-96 bg-indigo-100/60 rounded-full blur-3xl pointer-events-none" />
-        <div className="absolute bottom-0 left-1/3 w-80 h-80 bg-purple-100/50 rounded-full blur-3xl pointer-events-none" />
+      <InsightsReport version={`${sentJobs.length}-${repliedJobs.length}`} />
 
-        <div className="relative z-10 space-y-6">
-          {/* Header Row */}
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2 mb-1.5 flex-wrap">
-                <span className="px-2.5 py-0.5 rounded-md text-[11px] font-extrabold uppercase tracking-wider bg-indigo-50 text-indigo-700 border border-indigo-200">
-                  Auto-Apply Pipeline
-                </span>
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                  <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  {health?.sendingArmed ? "Live SMTP Armed" : "Dry Run Safe"}
-                </span>
-              </div>
-              <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-slate-900">
-                Direct Recruiter Application Engine
-              </h1>
-              <p className="text-xs sm:text-sm text-slate-600 max-w-2xl mt-1 font-medium">
-                From profile setup to direct Gmail delivery with attached PDF CV and local Ollama (<span className="text-indigo-600 font-mono font-bold">{health?.ollama?.model || "llama3.2:latest"}</span>).
-              </p>
-            </div>
-
-            {/* Quick Action Dock */}
-            <div className="flex items-center gap-2.5 flex-wrap shrink-0">
-              <button
-                type="button"
-                onClick={handleBatchDraft}
-                disabled={batchDrafting || pendingDraftJobs.length === 0}
-                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-black shadow-lg shadow-purple-500/25 hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50 transition-all flex items-center gap-2 cursor-pointer"
-                title="Draft personalized cold emails for all pending recruiter leads"
-              >
-                <span className={batchDrafting ? "animate-spin" : ""}>⚡</span>
-                <span>{batchDrafting ? "Drafting with Ollama..." : `Auto-Draft All (${pendingDraftJobs.length})`}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleBatchSend}
-                disabled={batchSending || draftedJobs.length === 0}
-                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-black shadow-lg shadow-emerald-500/25 hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50 transition-all flex items-center gap-2 cursor-pointer"
-                title="Send all drafted applications via authenticated Gmail SMTP"
-              >
-                <span className={batchSending ? "animate-pulse" : ""}>🚀</span>
-                <span>{batchSending ? "Sending via SMTP..." : `Deliver Drafts (${draftedJobs.length})`}</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Interactive 4-Step Pipeline Flow Ribbon */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2">
-            {/* Step 1: Profile & CV */}
-            <div
-              onClick={() => onNavigate("profile")}
-              className="p-4 rounded-2xl bg-slate-50/80 border border-slate-200/80 hover:border-indigo-400 hover:bg-white hover:shadow-md transition-all cursor-pointer group relative overflow-hidden"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-black uppercase tracking-wider text-indigo-600">
-                  Step 1
-                </span>
-                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                  {cv?.hasAttachment ? "CV Attached" : "Setup CV"}
-                </span>
-              </div>
-              <div className="mt-2.5 flex items-center gap-3">
-                <div className="size-9 rounded-xl bg-indigo-100 text-indigo-600 flex items-center justify-center text-base group-hover:scale-110 transition-transform">
-                  📄
-                </div>
-                <div className="min-w-0">
-                  <h4 className="text-sm font-black text-slate-900 truncate group-hover:text-indigo-600 transition-colors">
-                    Profile & CV
-                  </h4>
-                  <p className="text-xs text-slate-500 truncate">
-                    {cv?.resumeLabel || "Full Stack Web Developer"}
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* Step 2: Openings */}
-            <div
-              onClick={() => onNavigate("jobs")}
-              className="p-4 rounded-2xl bg-slate-50/80 border border-slate-200/80 hover:border-emerald-400 hover:bg-white hover:shadow-md transition-all cursor-pointer group relative overflow-hidden"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-black uppercase tracking-wider text-emerald-700">
-                  Step 2
-                </span>
-                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                  {emailJobs.length} Direct Leads
-                </span>
-              </div>
-              <div className="mt-2.5 flex items-center gap-3">
-                <div className="size-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center text-base group-hover:scale-110 transition-transform">
-                  ✉️
-                </div>
-                <div className="min-w-0">
-                  <h4 className="text-sm font-black text-slate-900 truncate group-hover:text-emerald-700 transition-colors">
-                    Source Leads
-                  </h4>
-                  <p className="text-xs text-slate-500 truncate">
-                    Recruiter emails ready
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* Step 3: Ollama Drafting */}
-            <div
-              onClick={() => onNavigate("drafts")}
-              className="p-4 rounded-2xl bg-slate-50/80 border border-slate-200/80 hover:border-purple-400 hover:bg-white hover:shadow-md transition-all cursor-pointer group relative overflow-hidden"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-black uppercase tracking-wider text-purple-700">
-                  Step 3
-                </span>
-                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-purple-50 text-purple-700 border border-purple-200">
-                  {draftedJobs.length} Ready
-                </span>
-              </div>
-              <div className="mt-2.5 flex items-center gap-3">
-                <div className="size-9 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center text-base group-hover:scale-110 transition-transform">
-                  ⚡
-                </div>
-                <div className="min-w-0">
-                  <h4 className="text-sm font-black text-slate-900 truncate group-hover:text-purple-700 transition-colors">
-                    Ollama Drafts
-                  </h4>
-                  <p className="text-xs text-slate-500 truncate">
-                    {pendingDraftJobs.length} awaiting AI draft
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* Step 4: SMTP Send & Inbox */}
-            <div
-              onClick={() => onNavigate("inbox")}
-              className="p-4 rounded-2xl bg-slate-50/80 border border-slate-200/80 hover:border-amber-400 hover:bg-white hover:shadow-md transition-all cursor-pointer group relative overflow-hidden"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-black uppercase tracking-wider text-amber-700">
-                  Step 4
-                </span>
-                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
-                  {sentJobs.length} Sent · {repliedJobs.length} Replies
-                </span>
-              </div>
-              <div className="mt-2.5 flex items-center gap-3">
-                <div className="size-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center text-base group-hover:scale-110 transition-transform">
-                  🚀
-                </div>
-                <div className="min-w-0">
-                  <h4 className="text-sm font-black text-slate-900 truncate group-hover:text-amber-700 transition-colors">
-                    Dispatch & Track
-                  </h4>
-                  <p className="text-xs text-slate-500 truncate">
-                    Inbox & replies live
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* KPI Stats Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* KPI 1: Auto-Apply Ready */}
-        <div
-          onClick={() => onNavigate("jobs")}
-          className="p-5 rounded-2xl bg-white border border-slate-200/80 hover:border-emerald-400 shadow-sm hover:shadow-md transition-all cursor-pointer group relative overflow-hidden"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Direct Email Jobs</span>
-            <div className="size-10 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center text-base shadow-xs group-hover:scale-110 transition-transform">
-              ✉️
-            </div>
-          </div>
-          <div className="text-3xl font-black text-slate-900 mt-2 tracking-tight">
-            {emailJobs.length}
-          </div>
-          <div className="mt-1.5 flex items-center gap-1.5 text-xs text-emerald-600 font-bold">
-            <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
-            100% Auto-Applicable
-          </div>
-        </div>
-
-        {/* KPI 2: Drafted by Ollama */}
-        <div
-          onClick={() => onNavigate("drafts")}
-          className="p-5 rounded-2xl bg-white border border-slate-200/80 hover:border-purple-400 shadow-sm hover:shadow-md transition-all cursor-pointer group relative overflow-hidden"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Drafted with AI</span>
-            <div className="size-10 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center text-base shadow-xs group-hover:scale-110 transition-transform">
-              ⚡
-            </div>
-          </div>
-          <div className="text-3xl font-black text-slate-900 mt-2 tracking-tight">
-            {draftedJobs.length}
-          </div>
-          <div className="mt-1.5 flex items-center gap-1.5 text-xs text-purple-600 font-bold">
-            <span className="size-1.5 rounded-full bg-purple-500" />
-            {pendingDraftJobs.length} pending generation
-          </div>
-        </div>
-
-        {/* KPI 3: Sent Applications */}
-        <div
-          onClick={() => onNavigate("jobs")}
-          className="p-5 rounded-2xl bg-white border border-slate-200/80 hover:border-indigo-400 shadow-sm hover:shadow-md transition-all cursor-pointer group relative overflow-hidden"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Applications Sent</span>
-            <div className="size-10 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center text-base shadow-xs group-hover:scale-110 transition-transform">
-              🚀
-            </div>
-          </div>
-          <div className="text-3xl font-black text-slate-900 mt-2 tracking-tight">
-            {sentJobs.length}
-          </div>
-          <div className="mt-1.5 flex items-center gap-1.5 text-xs text-indigo-600 font-bold">
-            <span className="size-1.5 rounded-full bg-indigo-500" />
-            Delivered via Gmail SMTP
-          </div>
-        </div>
-
-        {/* KPI 4: Recruiter Replies */}
-        <div
-          onClick={() => onNavigate("inbox")}
-          className="p-5 rounded-2xl bg-white border border-slate-200/80 hover:border-amber-400 shadow-sm hover:shadow-md transition-all cursor-pointer group relative overflow-hidden"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Recruiter Replies</span>
-            <div className="size-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center text-base shadow-xs group-hover:scale-110 transition-transform">
-              📬
-            </div>
-          </div>
-          <div className="text-3xl font-black text-slate-900 mt-2 tracking-tight">
-            {repliedJobs.length}
-          </div>
-          <div className="mt-1.5 flex items-center gap-1.5 text-xs text-amber-600 font-bold">
-            <span className="size-1.5 rounded-full bg-amber-500 animate-pulse" />
-            Responses monitored
-          </div>
-        </div>
-      </div>
-
-      {/* Top Auto-Apply Opportunities Section */}
-      <div className="p-6 sm:p-7 rounded-3xl bg-white border border-slate-200/80 shadow-sm space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+      {/* ─────────────────────────────────────────────────────────────────────────
+          3. JOBS LISTING SECTION: WHERE YOU NEED TO APPLY
+          ───────────────────────────────────────────────────────────────────────── */}
+      <div className="rounded-3xl bg-white border border-slate-200/90 shadow-sm p-6 sm:p-7 space-y-5">
+        {/* Section Header with Tabs & Search */}
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-2 border-b border-slate-100">
           <div>
             <div className="flex items-center gap-2">
-              <span className="text-lg">🎯</span>
-              <h2 className="text-lg font-black text-slate-900">
-                High-Fit Auto-Apply Openings
+              <span className="text-lg">
+                {activeTab === "fit-to-apply" && "🎯"}
+                {activeTab === "email-leads" && "✉️"}
+                {activeTab === "direct-apply" && "🌐"}
+                {activeTab === "ready-to-send" && "⚡"}
+                {activeTab === "sent" && "🚀"}
+                {activeTab === "replied" && "📬"}
+                {activeTab === "all" && "📋"}
+              </span>
+              <h2 className="text-xl font-black text-slate-900 tracking-tight">
+                {activeTab === "fit-to-apply" && (isCompany ? "Jobs matching our services" : "Jobs Where You Need to Apply (Best Fit to CV)")}
+                {activeTab === "email-leads" && "Direct Recruiter Email Leads (Cold Outreach)"}
+                {activeTab === "direct-apply" && "Direct Apply Opportunities (Website Applications)"}
+                {activeTab === "ready-to-send" && "Your drafts"}
+                {activeTab === "sent" && "Already Applied Jobs"}
+                {activeTab === "replied" && "Recruiter Responses"}
+                {activeTab === "all" && "All Tracked Job Leads"}
               </h2>
             </div>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Ranked by semantic match against your CV. Take action directly or open to customize.
+            <p className="text-xs text-slate-500 mt-0.5 font-medium">
+              {isCompany
+                ? "Matched to the company's services, industry matches first. Click any job for details."
+                : "Ranked by compatibility with your CV. Click any job to inspect details or customize your pitch."}
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleFetchLeads}
-              disabled={fetchingLeads}
-              className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold border border-slate-200 transition-all flex items-center gap-1.5 cursor-pointer"
+          {/* View Tab Buttons */}
+          <Tabs.List tone="slate-soft">
+            <Tabs.Tab
+              tone="slate-soft"
+              size="sm"
+              active={activeTab === "fit-to-apply"}
+              onClick={() => setActiveTab("fit-to-apply")}
             >
-              <span className={fetchingLeads ? "animate-spin" : ""}>🔄</span>
-              <span>{fetchingLeads ? "Fetching..." : "Fetch New Leads"}</span>
-            </button>
-            <button
-              type="button"
+              🎯 {isCompany ? "Matching" : "Best Fit"} ({fitJobsToApply.length})
+            </Tabs.Tab>
+            <Tabs.Tab
+              tone="emerald-soft"
+              size="sm"
+              active={activeTab === "email-leads"}
+              onClick={() => setActiveTab("email-leads")}
+            >
+              ✉️ Email ({newEmailJobs.length})
+            </Tabs.Tab>
+            <Tabs.Tab
+              tone="blue-soft"
+              size="sm"
+              active={activeTab === "direct-apply"}
+              onClick={() => {
+                setHasEmailOnly(false);
+                setActiveTab("direct-apply");
+              }}
+            >
+              🌐 Apply Link ({newDirectApplyJobs.length})
+            </Tabs.Tab>
+            <Button
+              variant="ghost-indigo"
+              size="xs-xl"
               onClick={() => onNavigate("jobs")}
-              className="text-xs font-bold text-indigo-600 hover:text-indigo-700 hover:underline px-2 py-1 cursor-pointer"
+              className="transition-all"
+              title="Open full database view"
             >
-              View all {emailJobs.length} leads →
-            </button>
+              All jobs →
+            </Button>
+          </Tabs.List>
+        </div>
+
+        {/* Filter / Search Bar */}
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+          {/* Live Search */}
+          <div className="relative w-full sm:w-80">
+            <span className="absolute inset-y-0 left-3 flex items-center text-slate-400 text-sm">
+              🔍
+            </span>
+            <Input
+              type="text"
+              variant="soft-search"
+              size="search-md"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search role, company, skill..."
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                className="absolute inset-y-0 right-2.5 flex items-center text-slate-400 hover:text-slate-600 text-xs cursor-pointer"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+
+          {/* Quick Controls: Has email, Fit filter & Sort */}
+          <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end flex-wrap">
+            {activeTab !== "direct-apply" && (
+              <CheckChip
+                tone="emerald"
+                size="compact"
+                checked={hasEmailOnly}
+                onChange={(e) => setHasEmailOnly(e.target.checked)}
+              >
+                Has email ({tabEmailCount})
+              </CheckChip>
+            )}
+
+            {!isCompany && activeTab === "fit-to-apply" && (
+              <div className="flex items-center gap-1.5 text-xs text-slate-600 font-bold">
+                <span>Min Match:</span>
+                <Select
+                  variant="soft-plain"
+                  size="sm-xl"
+                  value={minFitFilter}
+                  onChange={(e) => setMinFitFilter(Number(e.target.value))}
+                  aria-label="Filter jobs by minimum match percentage"
+                >
+                  <option value={0}>All good matches (≥60%)</option>
+                  <option value={70}>Strong (≥70%)</option>
+                  <option value={75}>Best (≥75%)</option>
+                </Select>
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5 text-xs text-slate-600 font-bold">
+              <span>Sort:</span>
+              <Select
+                variant="soft-plain"
+                size="sm-xl"
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as "fit" | "newest" | "company")}
+                aria-label="Sort jobs by fit score, newest, or company"
+              >
+                {!isCompany && <option value="fit">Match Fit (High to Low)</option>}
+                <option value="newest">Recently Added</option>
+                <option value="company">Company Name</option>
+              </Select>
+            </div>
           </div>
         </div>
 
-        <div className="space-y-3 pt-2">
-          {topOpportunities.map((job) => {
-            const score = job.fit?.score || 0;
+        {/* Multi-select Bulk Drafting Bar */}
+        {(shownDraftable.length > 0 || selectedDraftableIds.length > 0 || bulkSendRunning) && (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-slate-50 border border-slate-200/90 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              {shownDraftable.length > 0 && (
+                <Checkbox checked={allShownSelected} onChange={toggleSelectAllShown}>
+                  Select all shown (
+                  {shownDraftable.length > MAX_DRAFT_BATCH_SIZE
+                    ? `first ${MAX_DRAFT_BATCH_SIZE} of ${shownDraftable.length}`
+                    : shownDraftable.length}
+                  )
+                </Checkbox>
+              )}
+              {draftableWithEmail.length > 0 && (
+                <Button
+                  variant="soft-emerald-chip"
+                  size="none"
+                  onClick={selectAllWithEmail}
+                  className="px-2.5 py-1 rounded-lg font-bold"
+                >
+                  Select all with email (
+                  {draftableWithEmail.length > MAX_DRAFT_BATCH_SIZE
+                    ? `first ${MAX_DRAFT_BATCH_SIZE} of ${draftableWithEmail.length}`
+                    : draftableWithEmail.length}
+                  )
+                </Button>
+              )}
+              <span className="font-mono font-bold text-slate-600">
+                {selectedDraftableIds.length} selected
+              </span>
+              {selectedDraftableIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  className="text-slate-500 hover:text-slate-800 font-semibold cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+              {selectedDraftableIds.length > MAX_DRAFT_BATCH_SIZE && (
+                <span className="font-bold text-rose-700">
+                  Max {MAX_DRAFT_BATCH_SIZE} jobs per bulk draft
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <label
+                className="flex items-center gap-1.5 font-semibold text-slate-600 cursor-pointer select-none"
+                title="By default, jobs that already have a draft are skipped."
+              >
+                <Checkbox
+                  size="sm"
+                  checked={redraft}
+                  onChange={(e) => setRedraft(e.target.checked)}
+                />
+                <span>
+                  Redraft
+                  {selectedAlreadyDraftedCount > 0 && !redraft
+                    ? ` (${selectedAlreadyDraftedCount} already drafted will skip)`
+                    : ""}
+                </span>
+              </label>
+              <Button
+                variant="primary-fade"
+                size="none"
+                onClick={() => void handleBulkDraftSelected()}
+                disabled={
+                  bulkDraft.running ||
+                  selectedDraftableIds.length === 0 ||
+                  selectedDraftableIds.length > MAX_DRAFT_BATCH_SIZE
+                }
+                className="px-3.5 py-1.5 rounded-xl text-xs font-black transition-colors"
+              >
+                Draft selected ({selectedDraftableIds.length})
+              </Button>
+              {(activeTab === "ready-to-send" || selectedSendableIds.length > 0 || bulkSendRunning) && (
+                <Button
+                  variant="success-fade"
+                  size="none"
+                  onClick={() => onOpenBulkSend?.(selectedSendableIds)}
+                  disabled={bulkDraft.running || (!bulkSendRunning && selectedSendableIds.length === 0)}
+                  title={bulkSendRunning ? "A send batch is already running — click to reopen it" : undefined}
+                  className="px-3.5 py-1.5 rounded-xl text-xs font-black transition-colors"
+                >
+                  Send selected ({selectedSendableIds.length})
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+
+        <BulkDraftProgress
+          batchState={bulkDraft.batchState}
+          jobs={jobs}
+          isCompany={isCompany}
+          cancelling={bulkDraft.cancelling}
+          onCancel={() => void bulkDraft.cancel()}
+          onDismiss={bulkDraft.dismiss}
+          onReviewQueue={onReviewQueue}
+          onOpenNoEmailDrafts={onOpenNoEmailDrafts}
+        />
+
+        {/* Empty State */}
+        {displayedJobs.length === 0 && (
+          <div className="p-12 text-center rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50/50 space-y-3">
+            <div className="text-4xl">🔍</div>
+            <h3 className="text-base font-black text-slate-800">No matching jobs found</h3>
+            <p className="text-xs text-slate-500 max-w-sm mx-auto">
+              {search
+                ? `No roles match your search term "${search}". Try clearing your query.`
+                : "No listings in this category. Click Fetch New Jobs to discover fresh opportunities."}
+            </p>
+            <div className="pt-2">
+              <Button
+                variant="primary"
+                size="compact"
+                onClick={handleFetchLeads}
+                disabled={fetchingLeads}
+                className="transition-all"
+              >
+                Fetch New Jobs Now
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Job Cards List */}
+        <div className="grid gap-2 xl:grid-cols-2">
+          {shownJobs.map((job) => {
+            const score = normalizeFitScore(job.fit?.score);
+            const matchedSkills = job.fit?.matched || [];
             const isDraftingThis = draftingOneId === job.id;
+            const draftable = isDraftableJob(job);
+            const isSelected = draftable && selectedIds.has(job.id);
+
+            // Fit pill styling based on match score
+            const isHighFit = score >= STRONG_MATCH;
+            const isMediumFit = score >= GOOD_MATCH;
+
+            // Extract brief excerpt of description for instant context
 
             return (
               <div
                 key={job.id}
                 onClick={() => onSelectJob(job)}
-                className="p-5 rounded-2xl border border-slate-200/90 hover:border-indigo-400 bg-white hover:shadow-lg transition-all duration-200 cursor-pointer flex flex-col md:flex-row md:items-center justify-between gap-4 group"
+                className={`p-5 rounded-2xl border transition-all duration-200 cursor-pointer flex flex-col justify-between gap-4 group ${
+                  isSelected
+                    ? "border-indigo-500 ring-2 ring-indigo-500/20 bg-indigo-50/40"
+                    : "border-slate-200/90 hover:border-indigo-400 bg-white hover:shadow-md"
+                }`}
               >
-                {/* Job Info Block */}
+                {/* Left Side: Job Info & Relevance Breakdown */}
                 <div className="space-y-2 min-w-0 flex-1">
+                  {/* Top line: Role, Company, Location */}
                   <div>
-                    <h3 className="text-base font-black text-slate-900 group-hover:text-indigo-600 transition-colors truncate tracking-tight">
-                      {job.role}
-                    </h3>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {draftable && (
+                        <Checkbox
+                          checked={isSelected}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleSelect(job.id)}
+                          aria-label={`Select ${job.role} at ${job.company}`}
+                          className="shrink-0"
+                        />
+                      )}
+                      <h3 className="text-base font-black text-slate-900 group-hover:text-indigo-600 transition-colors truncate tracking-tight">
+                        {job.role}
+                      </h3>
+                      {job.status === "NEW" && isNewToday(job) && (
+                        <Badge tone="emerald-solid" size="md-extrabold" className="uppercase tracking-wider">
+                          New
+                        </Badge>
+                      )}
+                      {job.location?.toLowerCase().includes("remote") && (
+                        <Badge tone="cyan" size="md-extrabold" bordered className="uppercase tracking-wider">
+                          Remote
+                        </Badge>
+                      )}
+                    </div>
+
                     <div className="flex items-center gap-2 text-xs text-slate-600 font-medium mt-0.5 flex-wrap">
-                      <span className="font-extrabold text-indigo-600">
-                        {job.company}
-                      </span>
+                      <span className="font-extrabold text-indigo-600">{job.company}</span>
                       {job.location && (
                         <>
                           <span className="text-slate-300">·</span>
                           <span className="text-slate-500">📍 {job.location}</span>
                         </>
                       )}
-                      {job.location?.toLowerCase().includes("remote") && (
-                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-cyan-50 text-cyan-700 border border-cyan-200">
-                          Remote
-                        </span>
+                      {job.addedAt && (
+                        <>
+                          <span className="text-slate-300">·</span>
+                          <span className="text-slate-400">{formatAddedDate(job.addedAt)}</span>
+                        </>
                       )}
                     </div>
                   </div>
 
-                  {/* Metadata Strip */}
-                  <div className="flex items-center gap-2.5 flex-wrap pt-0.5">
-                    {/* Match Score */}
-                    <div className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-xl text-xs font-bold ${
-                      score >= 50
-                        ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                        : "bg-indigo-50 text-indigo-700 border border-indigo-200"
-                    }`}>
-                      <span className={`size-1.5 rounded-full ${score >= 50 ? "bg-emerald-500" : "bg-indigo-500"}`} />
-                      <span>{score}% Match</span>
-                    </div>
 
-                    {/* Email Pill */}
-                    {job.contactEmail && (
+                  {/* Relevance & Contact strip */}
+                  <div className="flex items-center gap-2 flex-wrap pt-0.5">
+                    {isCompany ? (
+                      <>
+                        {job.relevance?.services.map((svc) => (
+                          <Badge key={svc} tone="sky" size="chip" className="border border-sky-200">
+                            {svc}
+                          </Badge>
+                        ))}
+                        {job.relevance?.industries.map((ind) => (
+                          <Badge key={ind} tone="emerald" size="chip" bordered>
+                            {ind}
+                          </Badge>
+                        ))}
+                      </>
+                    ) : (
+                      <>
+                    {/* Match Score Badge */}
+                    <Badge
+                      tone={isHighFit ? "emerald" : isMediumFit ? "indigo" : "slate"}
+                      size="pill-xl-black"
+                      bordered
+                      className="inline-flex items-center gap-1.5"
+                    >
                       <span
-                        onClick={(e) => handleCopyEmail(e, job.contactEmail!)}
-                        className="inline-flex items-center gap-1.5 text-xs text-emerald-700 font-mono font-bold bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-xl hover:bg-emerald-100 hover:border-emerald-300 transition-colors cursor-pointer"
-                        title="Click to copy recruiter email"
+                        className={`size-1.5 rounded-full ${
+                          isHighFit ? "bg-emerald-500" : isMediumFit ? "bg-indigo-500" : "bg-slate-400"
+                        }`}
+                      />
+                      <span>{score}% Match</span>
+                    </Badge>
+
+                    {/* Matched CV Skills Pills */}
+                    {matchedSkills.slice(0, 4).map((skill) => (
+                      <Badge
+                        key={skill}
+                        tone="neutral"
+                        size="chip"
+                        className="border border-slate-200/80"
                       >
-                        <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                        <span>Direct: {job.contactEmail}</span>
+                        ✓ {skill}
+                      </Badge>
+                    ))}
+
+                    {/* Where you can work, and what the CV lacks */}
+                    {job.fit?.location && (
+                      job.fit.location.ok === true ? (
+                        <Badge
+                          tone="emerald"
+                          size="chip"
+                          bordered
+                          title="Checked against the country in your preferences"
+                        >
+                          {job.fit.location.note}
+                        </Badge>
+                      ) : job.fit.location.ok === false ? (
+                        <Badge
+                          tone="rose"
+                          size="chip"
+                          bordered
+                          title="Checked against the country in your preferences"
+                        >
+                          {job.fit.location.note}
+                        </Badge>
+                      ) : (
+                        <Badge
+                          tone="amber-deep"
+                          size="chip"
+                          bordered
+                          title="Checked against the country in your preferences"
+                        >
+                          {job.fit.location.note}
+                        </Badge>
+                      )
+                    )}
+                    {!!job.fit?.missing?.length && (
+                      <span
+                        className="px-2 py-0.5 rounded-lg text-xs font-semibold text-slate-500"
+                        title="Skills the listing names that your CV does not"
+                      >
+                        Not on CV: {job.fit.missing.slice(0, 3).join(", ")}
                       </span>
                     )}
+                      </>
+                    )}
 
-                    {/* Day Tag */}
-                    {job.addedAt && formatAddedDate(job.addedAt) && (
-                      <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 font-medium bg-slate-100/90 border border-slate-200 px-2 py-0.5 rounded-xl">
-                        <span>📅</span>
-                        <span>{formatAddedDate(job.addedAt)}</span>
-                      </span>
+                    {/* Email availability badge */}
+                    {job.contactEmail ? (
+                      <Badge
+                        tone="emerald"
+                        size="chip"
+                        bordered
+                        onClick={(e) => handleCopyEmail(e, job.contactEmail!)}
+                        className="inline-flex items-center gap-1 hover:bg-emerald-100 transition-colors cursor-pointer"
+                        title={`Click to copy ${job.contactEmail}`}
+                      >
+                        <span>✉ Email</span>
+                        <span className="font-mono font-semibold truncate max-w-[180px]">{job.contactEmail}</span>
+                      </Badge>
+                    ) : (
+                      <Badge
+                        tone="slate"
+                        size="chip"
+                        bordered
+                        className="inline-flex items-center gap-1"
+                      >
+                        No email
+                      </Badge>
                     )}
                   </div>
                 </div>
 
-                {/* Direct Inline Action Buttons */}
-                <div className="flex items-center gap-2.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                {/* Right Side: Action Buttons */}
+                <div
+                  className="flex items-center gap-2 shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-slate-100 flex-wrap"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {/* Status: NEW */}
                   {job.status === "NEW" && (
-                    <button
-                      type="button"
-                      onClick={(e) => handleQuickDraft(e, job)}
-                      disabled={isDraftingThis}
-                      className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-purple-600 hover:from-violet-500 hover:to-purple-500 text-white text-xs font-black shadow-md shadow-indigo-500/20 hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center gap-1.5 cursor-pointer"
-                    >
-                      {isDraftingThis ? (
-                        <>
-                          <svg className="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                          </svg>
-                          <span>Writing...</span>
-                        </>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {job.contactEmail ? (
+                        <Button
+                          variant="gradient-purple"
+                          size="compact-black"
+                          onClick={(e) => handleQuickDraft(e, job)}
+                          disabled={isDraftingThis}
+                          className="hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center gap-1.5"
+                          title="Write an application email from this job's description"
+                        >
+                          {isDraftingThis ? (
+                            <>
+                              <svg
+                                className="w-3.5 h-3.5 animate-spin"
+                                fill="none"
+                                viewBox="0 0 24 24"
+                                stroke="currentColor"
+                              >
+                                <path
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  strokeWidth={2}
+                                  d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+                                />
+                              </svg>
+                              <span>{isCompany ? "Drafting…" : "Drafting with AI..."}</span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="text-amber-300">✨</span>
+                              <span>{isCompany ? "Draft pitch" : "Draft with AI"}</span>
+                            </>
+                          )}
+                        </Button>
                       ) : (
                         <>
-                          <svg className="w-3.5 h-3.5 text-amber-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
-                          </svg>
-                          <span>Draft with Ollama</span>
+                          {job.applyUrl && (
+                            <Button
+                              variant="gradient-blue"
+                              size="sm-tall-black"
+                              onClick={(e) => handleOpenApplyLink(e, job.applyUrl!)}
+                              className="hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center gap-1.5"
+                              title="Open application link in new tab"
+                            >
+                              <span>🔗 Apply on Site ↗</span>
+                            </Button>
+                          )}
+                          <Button
+                            variant="neutral-flat-strong"
+                            size="sm-xl"
+                            onClick={(e) => handleQuickDraft(e, job)}
+                            disabled={isDraftingThis}
+                            className="transition-all flex items-center gap-1.5"
+                            title={isCompany ? "Draft a company pitch" : "Generate tailored cover letter with AI"}
+                          >
+                            {isDraftingThis ? (
+                              <span className="animate-spin text-xs">⏳</span>
+                            ) : (
+                              <span className="text-amber-500">✨</span>
+                            )}
+                            <span>{isDraftingThis ? "Drafting..." : isCompany ? "Draft pitch" : "AI Cover Letter"}</span>
+                          </Button>
+                          <Button
+                            variant="soft-emerald"
+                            size="none"
+                            onClick={(e) => handleMarkApplied(e, job)}
+                            className="px-2.5 py-2 rounded-xl text-xs font-bold transition-all"
+                            title="Mark as already applied"
+                          >
+                            <span>Applied ✓</span>
+                          </Button>
                         </>
                       )}
-                    </button>
-                  )}
-
-                  {job.status === "DRAFTED" && (
-                    <div className="flex items-center gap-2">
-                      <span className="px-2.5 py-1 rounded-xl text-xs font-bold bg-purple-50 text-purple-700 border border-purple-200">
-                        ⚡ Draft Ready
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onSelectJob(job)}
-                        className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-black shadow-md shadow-emerald-600/20 hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <span>🚀 Send (SMTP)</span>
-                      </button>
                     </div>
                   )}
 
+                  {/* Status: DRAFTED */}
+                  {job.status === "DRAFTED" && (
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Badge tone="purple" size="chip-xl" bordered>
+                        {job.blockedReason ? "Needs fixing" : "⚡ Draft Ready"}
+                      </Badge>
+                      {job.contactEmail ? (
+                        <Button
+                          variant="gradient-emerald"
+                          size="compact-black"
+                          onClick={() => onSelectJob(job, !job.blockedReason ? readyDraftedQueue : undefined)}
+                          className="hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center gap-1.5"
+                          title="Read the exact email preview, edit it, then send"
+                        >
+                          <span>Review &amp; send</span>
+                        </Button>
+                      ) : (
+                        <>
+                          <Button
+                            variant="dark"
+                            size="compact-black"
+                            onClick={() => onSelectJob(job)}
+                            className="transition-all flex items-center gap-1.5"
+                            title="Open the drafted letter to copy, add a recipient email, or mark as applied"
+                          >
+                            <span>Open draft</span>
+                          </Button>
+                          {job.applyUrl && (
+                            <Button
+                              variant="soft-indigo"
+                              size="none"
+                              onClick={(e) => handleOpenApplyLink(e, job.applyUrl!)}
+                              className="px-3 py-2 rounded-xl text-xs font-bold transition-all"
+                              title="Open application link in new tab"
+                            >
+                              <span>Apply on Site ↗</span>
+                            </Button>
+                          )}
+                          <Button
+                            variant="soft-emerald"
+                            size="none"
+                            onClick={(e) => handleMarkApplied(e, job)}
+                            className="px-2.5 py-2 rounded-xl text-xs font-bold transition-all"
+                            title="Mark as already applied"
+                          >
+                            <span>Mark Applied ✓</span>
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Status: SENT */}
                   {job.status === "SENT" && (
-                    <span className="px-3 py-1.5 rounded-xl text-xs font-black bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1.5">
-                      <span>✅ Sent via SMTP</span>
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <Badge tone="emerald" size="status-xl" bordered className="flex items-center gap-1">
+                        <span>✅ Applied</span>
+                      </Badge>
+                      {job.applyUrl && !job.contactEmail && (
+                        <button
+                          type="button"
+                          onClick={(e) => handleOpenApplyLink(e, job.applyUrl!)}
+                          className="px-2 py-1 rounded-lg text-xs font-semibold text-slate-500 hover:text-slate-800 transition-colors"
+                          title="View job posting"
+                        >
+                          <span>Site ↗</span>
+                        </button>
+                      )}
+                    </div>
                   )}
 
+                  {/* Status: REPLIED */}
                   {job.status === "REPLIED" && (
-                    <span className="px-3 py-1.5 rounded-xl text-xs font-black bg-amber-50 text-amber-700 border border-amber-200 flex items-center gap-1.5">
+                    <Badge tone="amber" size="status-xl" bordered className="flex items-center gap-1">
                       <span>📬 Replied</span>
-                    </span>
+                    </Badge>
                   )}
 
-                  <button
-                    type="button"
+                  {/* Inspect Button */}
+                  <Button
+                    variant="neutral-flat"
+                    size="sm-xl"
                     onClick={() => onSelectJob(job)}
-                    className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-900 border border-slate-200 text-xs font-bold transition-colors cursor-pointer flex items-center gap-1"
-                    title="Open details"
+                    className="transition-colors flex items-center gap-1"
+                    title="View full job details & customize draft"
                   >
-                    <span>Details</span>
+                    <span>Inspect</span>
                     <span>→</span>
-                  </button>
+                  </Button>
+
+                  <Button
+                    variant="danger-ghost"
+                    size="sm-xl"
+                    onClick={(e) => void handleDelete(e, job)}
+                    disabled={deletingId === job.id}
+                    className="transition-colors"
+                    title="Delete this job. It won't come back on the next fetch."
+                    aria-label={`Delete ${job.role} at ${job.company}`}
+                  >
+                    {deletingId === job.id ? "Deleting…" : "Delete"}
+                  </Button>
                 </div>
               </div>
             );
           })}
         </div>
+
+        {/* Load More Pagination */}
+        {displayedJobs.length > visibleLimit && (
+          <div className="pt-4 text-center border-t border-slate-100">
+            <Button
+              variant="neutral-flat"
+              size="wide-tall-black"
+              onClick={() => setVisibleLimit((prev) => prev + 20)}
+              className="transition-all"
+            >
+              Show More Jobs ({displayedJobs.length - visibleLimit} remaining) ↓
+            </Button>
+          </div>
+        )}
       </div>
     </div>
   );
 }
-

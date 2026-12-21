@@ -2,13 +2,21 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { writeJsonAtomic } from "./atomic.js";
 import { cooldownUntil } from "./batch.js";
+import { holdReasons } from "../shared/requirements.js";
+import {
+  applicationBlock,
+  commitReservation,
+  dailyLimitReason,
+  releaseReservation,
+  reserveSend,
+} from "./sendguard.js";
 import { draftJob, readDraft } from "./draft/index.js";
 import { rankAll } from "./fit.js";
 import * as mail from "./mail.js";
 import { DATA_DIR } from "./paths.js";
 import { loadProfile } from "./profile.js";
-import * as sentlog from "./sentlog.js";
 import * as store from "./store.js";
+import * as suppression from "./suppression.js";
 import type { JobRecord } from "./types.js";
 
 const AUTOPILOT_FILE = join(DATA_DIR, "autopilot.json");
@@ -44,8 +52,8 @@ export interface AutopilotState {
 
 const DEFAULT_STATE: AutopilotState = {
   enabled: true,
-  autoDraft: true,
-  minDraftScore: 60,
+  autoDraft: false, // You choose which jobs to write for; turn on to draft the best matches in the background
+  minDraftScore: 70,
   autoSend: false, // Safe default: user has full control to enable auto-send
   minSendScore: 80,
   maxDailySends: 15,
@@ -100,7 +108,7 @@ export async function getAutopilotState(): Promise<AutopilotState> {
     let queuedSends = 0;
 
     for (const j of jobs) {
-      const score = fits.get(j.id)?.score ?? 0;
+      const score = eligibleScore(fits.get(j.id));
       if (j.status === "NEW" && score >= memoryState.minDraftScore) {
         queuedDrafts++;
       }
@@ -174,7 +182,7 @@ export async function runAutopilotCycle(): Promise<{
 
       for (const j of jobs) {
         if (j.status !== "NEW") continue;
-        const score = fits.get(j.id)?.score ?? 0;
+        const score = eligibleScore(fits.get(j.id));
         if (score >= memoryState.minDraftScore) {
           const existingDraft = await readDraft(j.id);
           if (!existingDraft) {
@@ -205,7 +213,7 @@ export async function runAutopilotCycle(): Promise<{
         for (const j of jobs) {
           if (j.status !== "DRAFTED") continue;
           if (!j.contactEmail || j.appliedVia === "link") continue;
-          const score = fits.get(j.id)?.score ?? 0;
+          const score = eligibleScore(fits.get(j.id));
           if (score >= memoryState.minSendScore) {
             sendCandidates.push({ job: j, score });
           }
@@ -217,21 +225,42 @@ export async function runAutopilotCycle(): Promise<{
           if (memoryState.todaySends >= memoryState.maxDailySends) break;
 
           const recipient = job.contactEmail!.trim().toLowerCase();
+          if (suppression.isSuppressed(recipient)) continue;
           const cooldown = await cooldownUntil(jobs, recipient);
           if (cooldown) continue; // Respect cooldown
+          if (await applicationBlock(job, jobs)) continue;
+          if (holdReasons(job.raw ?? "").length > 0) continue;
+          if (await dailyLimitReason("1")) break;
 
           const draft = await readDraft(job.id);
           if (!draft) continue;
 
           try {
             const message = await mail.prepare(job, draft);
-            await mail.send(message);
-            await sentlog.record(recipient);
+            const reservation = reserveSend({
+              mailboxId: message.account,
+              profileId: "me",
+              address: message.to,
+              jobId: job.id,
+            });
+            if (!reservation.ok) {
+              if (reservation.reason.startsWith("today's limit")) break;
+              continue;
+            }
+            try {
+              await mail.send(message);
+            } catch (error) {
+              releaseReservation(reservation.reservation.id, (error as Error).message);
+              throw error;
+            }
+            const sentAt = new Date().toISOString();
+            commitReservation(reservation.reservation.id, sentAt);
 
             await store.update(job.id, {
               status: "SENT",
-              sentAt: new Date().toISOString(),
+              sentAt,
               appliedVia: "mail",
+              sentFrom: message.account,
               lastError: undefined,
             });
 
@@ -283,4 +312,10 @@ export async function startAutopilotScheduler(intervalMinutes = 15): Promise<voi
       runAutopilotCycle().catch(() => {});
     }
   }, 10_000);
+}
+
+/** The match score, or 0 for a job outside your field or somewhere you cannot work. */
+function eligibleScore(fit: { score: number; likelyMismatch?: boolean; location?: { ok: boolean | null }; blockers?: string[] } | undefined): number {
+  if (!fit || fit.likelyMismatch || fit.location?.ok === false || fit.blockers?.length) return 0;
+  return fit.score;
 }

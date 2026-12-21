@@ -1,4 +1,4 @@
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // __dirname does not exist in ES modules — derive it from import.meta.url.
@@ -44,6 +44,18 @@ export function dataDir(): string {
   return process.env.SOLO_DATA_DIR?.trim() || join(ROOT, "data");
 }
 
+const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+/** Overridable profile directory, read at call time so tests never touch the real profile/. */
+export function profileDir(): string {
+  return process.env.SOLO_PROFILE_DIR?.trim() || join(ROOT, "profile");
+}
+
+/** Overridable drafts directory, read at call time so tests never touch the real out/. */
+export function outDir(): string {
+  return process.env.SOLO_OUT_DIR?.trim() || join(ROOT, "out");
+}
+
 /** The default location. Anything that must honour the override calls `dataDir()` instead. */
 export const DATA_DIR = join(ROOT, "data");
 export const JOBS_FILE = join(DATA_DIR, "jobs.json");
@@ -54,6 +66,17 @@ export const UI_DIR = join(ROOT, "ui");
 export const TEMPLATES_DIR = join(ROOT, "templates");
 export const ENV_FILE = join(ROOT, ".env");
 
-export function jobOutDir(id: string): string {
-  return join(OUT_DIR, id);
+export function jobOutDir(id: string, profileId = "me"): string {
+  if (!id || id.includes("/") || id.includes("\\") || id.includes("\0") || id === "." || id === "..") {
+    throw new Error(`Invalid job id: ${JSON.stringify(id)}`);
+  }
+  if (profileId !== "me" && !PROFILE_ID_RE.test(profileId)) {
+    throw new Error(`Invalid profile id: ${JSON.stringify(profileId)}`);
+  }
+  const base = resolve(profileId === "me" ? outDir() : join(outDir(), profileId));
+  const resolved = resolve(base, id);
+  if (!resolved.startsWith(base + sep)) {
+    throw new Error(`Invalid job id path: ${JSON.stringify(id)}`);
+  }
+  return resolved;
 }

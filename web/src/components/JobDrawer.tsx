@@ -1,23 +1,64 @@
 import { useState, useEffect } from "react";
 import { api, type Job, type JobDetail, type Health, type CvStatus, type FormAnswers } from "../api";
 import { useToast } from "./Toast";
+import { AccountSelect, useAccount } from "./AccountSelect";
+import { Badge, Button, Card, Field, IconButton, Input, Tabs, Textarea } from "../primitives";
 
 interface JobDrawerProps {
   job: Job | null;
   onClose: () => void;
   health?: Health;
   cv?: CvStatus;
+  isCompany?: boolean;
+  reviewPosition?: number;
+  reviewTotal?: number;
+  nextDraft?: Job;
+  onNextDraft?: () => void;
+  onExitQueue?: () => void;
   onUpdated: () => void;
 }
 
-export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProps) {
+const SIMPLE_EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/;
+
+export function JobDrawer({
+  job,
+  onClose,
+  health,
+  cv,
+  isCompany = false,
+  reviewPosition,
+  reviewTotal,
+  nextDraft,
+  onNextDraft,
+  onExitQueue,
+  onUpdated,
+}: JobDrawerProps) {
   const { toast } = useToast();
+  const [account, setAccount] = useAccount(health?.smtpAccounts);
+  const [deleting, setDeleting] = useState(false);
   const [detail, setDetail] = useState<JobDetail | null>(null);
   const [currentStatus, setCurrentStatus] = useState<Job["status"]>(job?.status || "NEW");
   const [loading, setLoading] = useState(false);
   const [drafting, setDrafting] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [draftError, setDraftError] = useState<string | null>(null);
   const [draftingCover, setDraftingCover] = useState(false);
   const [sending, setSending] = useState(false);
+  const [justSentTo, setJustSentTo] = useState<string | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const [companyPreview, setCompanyPreview] = useState<{
+    preview: string;
+    previewHash: string;
+    from: string;
+    to: string;
+    account: string;
+    dailyLimit: number;
+    sentToday: number;
+  } | null>(null);
+  const [recipientEmailInput, setRecipientEmailInput] = useState("");
+  const [recipientEmailError, setRecipientEmailError] = useState<string | null>(null);
+  const [savingRecipientEmail, setSavingRecipientEmail] = useState(false);
+  const [markingApplied, setMarkingApplied] = useState(false);
   const [sendingTest, setSendingTest] = useState(false);
   const [sendingFollowUp, setSendingFollowUp] = useState(false);
   const [loadingAnswers, setLoadingAnswers] = useState(false);
@@ -26,9 +67,24 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
   const [instructions, setInstructions] = useState("");
   const [subject, setSubject] = useState("");
   const [emailBody, setEmailBody] = useState("");
+  const inReviewQueue = reviewPosition !== undefined && reviewTotal !== undefined;
   const [activeViewTab, setActiveViewTab] = useState<"email" | "cover" | "notes" | "form">(
-    job?.contactEmail ? "email" : "form",
+    job?.status === "DRAFTED" || inReviewQueue || job?.contactEmail
+      ? "email"
+      : isCompany
+        ? "notes"
+        : "form",
   );
+  // Always open drafted letters and review queue items directly on the letter tab.
+  useEffect(() => {
+    setActiveViewTab(
+      job?.status === "DRAFTED" || inReviewQueue || job?.contactEmail
+        ? "email"
+        : isCompany
+          ? "notes"
+          : "form",
+    );
+  }, [job?.id, job?.contactEmail, job?.status, isCompany, inReviewQueue]);
 
   // Lock body scroll while drawer is open & handle Escape key
   useEffect(() => {
@@ -49,17 +105,26 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
   }, [job, onClose]);
 
   // Load job details
+  const jobId = job?.id;
   useEffect(() => {
-    if (!job) {
+    if (!jobId) {
       setDetail(null);
       return;
     }
-    setCurrentStatus(job.status);
+    let cancelled = false;
+    setCurrentStatus(job!.status);
+    setDraftError(null);
+    setCompanyPreview(null);
+    setJustSentTo(null);
+    setRecipientEmailInput("");
+    setRecipientEmailError(null);
     async function load() {
       setLoading(true);
       try {
-        const d = await api.job(job!.id);
+        const d = await api.job(jobId!);
+        if (cancelled) return;
         setDetail(d);
+        setCurrentStatus(d.job.status);
         if (d.draft) {
           setSubject(d.draft.subject || "");
           setEmailBody(d.draft.emailBody || "");
@@ -67,33 +132,65 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
           setSubject("");
           setEmailBody("");
         }
+        // Automatically show the exact email preview when available for a ready company draft.
+        if (isCompany && d.preview && d.previewHash && d.mailboxFrom && d.job.contactEmail && !d.job.sentAt) {
+          setCompanyPreview({
+            preview: d.preview,
+            previewHash: d.previewHash,
+            from: d.mailboxFrom,
+            to: d.job.contactEmail,
+            account: d.mailboxId ?? "",
+            dailyLimit: d.dailyLimit ?? 0,
+            sentToday: d.sentToday ?? 0,
+          });
+        }
       } catch (err) {
-        toast((err as Error).message || "Failed to load job details", "error");
+        if (!cancelled) {
+          toast((err as Error).message || "Failed to load job details", "error");
+        }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
     void load();
-  }, [job, toast]);
+    return () => {
+      cancelled = true;
+    };
+  }, [jobId, isCompany, toast]);
 
   if (!job) return null;
 
+  const activeJob = detail?.job && detail.job.id === job.id ? detail.job : job;
+  const activeDetail = detail && detail.job.id === job.id ? detail : null;
+  const isDraftEdited = Boolean(
+    activeDetail?.draft && (subject !== activeDetail.draft.subject || emailBody !== activeDetail.draft.emailBody),
+  );
+  const showNoEmailActions =
+    !activeJob.contactEmail &&
+    !activeJob.sentAt &&
+    (currentStatus === "DRAFTED" || Boolean(activeDetail?.draft));
+
   const handleDraftWithOllama = async () => {
     setDrafting(true);
+    setDraftError(null);
     try {
       const res = await api.draftOne(job.id, {
         force: true,
-        instructions: instructions.trim() || undefined,
+        instructions: isCompany ? undefined : instructions.trim() || undefined,
       });
       if (res.draft) {
         setSubject(res.draft.subject);
         setEmailBody(res.draft.emailBody);
       }
-      toast("Application drafted successfully with Ollama!", "success");
+      setCompanyPreview(null);
+      toast(isCompany ? "Pitch letter written." : "Letter written.", "success");
       setDetail(res);
+      if (isCompany) setActiveViewTab("email");
       onUpdated();
     } catch (err) {
-      toast((err as Error).message || "Drafting failed", "error");
+      const message = (err as Error).message || "Drafting failed";
+      if (isCompany) setDraftError(message);
+      toast(message, "error");
     } finally {
       setDrafting(false);
     }
@@ -104,7 +201,7 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
     try {
       const res = await api.writeCover(job.id);
       setDetail(res);
-      toast("Cover letter drafted with Ollama!", "success");
+      toast("Cover letter written.", "success");
       setActiveViewTab("cover");
       onUpdated();
     } catch (err) {
@@ -115,40 +212,205 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
   };
 
   const handleSaveDraftEdits = async () => {
+    setSavingDraft(true);
+    setDraftError(null);
     try {
-      await api.saveDraft(job.id, { subject, emailBody });
-      toast("Draft edits saved!", "success");
+      const res = await api.saveDraft(job.id, { subject, emailBody });
+      setDetail(res);
+      if (res.draft) {
+        setSubject(res.draft.subject);
+        setEmailBody(res.draft.emailBody);
+      }
+      setCompanyPreview(null);
+      toast(isCompany ? "Pitch edits saved!" : "Draft edits saved!", "success");
       onUpdated();
     } catch (err) {
-      toast((err as Error).message || "Failed to save draft", "error");
+      const message = (err as Error).message || "Failed to save draft";
+      if (isCompany) setDraftError(message);
+      toast(message, "error");
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const handlePreviewCompanyEmail = async () => {
+    if (!activeJob.contactEmail) {
+      toast("No contact email for this lead", "error");
+      return;
+    }
+    setPreviewing(true);
+    setDraftError(null);
+    try {
+      if (activeDetail?.draft && isDraftEdited) {
+        await api.saveDraft(activeJob.id, { subject, emailBody });
+      }
+      const res = await api.sendEmail(activeJob.id, true);
+      if (res.preview && res.previewHash && res.from && res.to && res.account) {
+        setCompanyPreview({
+          preview: res.preview,
+          previewHash: res.previewHash,
+          from: res.from,
+          to: res.to,
+          account: res.account,
+          dailyLimit: res.dailyLimit ?? 0,
+          sentToday: res.sentToday ?? 0,
+        });
+        toast("Preview ready. Check the exact text before sending.", "info");
+      }
+    } catch (err) {
+      const message = (err as Error).message || "Could not build preview";
+      setCompanyPreview(null);
+      setDraftError(message);
+      toast(message, "error");
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  const handleSendCompanyEmail = async () => {
+    if (!companyPreview) {
+      toast("Preview the exact email first before sending.", "error");
+      return;
+    }
+    if (!confirm(`Really send this pitch email to ${companyPreview.to} from ${companyPreview.from}?`)) return;
+    setSending(true);
+    setDraftError(null);
+    try {
+      const res = await api.sendEmail(activeJob.id, false, companyPreview.account, {
+        confirm: true,
+        previewHash: companyPreview.previewHash,
+      });
+      if (!res.dryRun && res.messageId) {
+        toast(`Pitch sent to ${companyPreview.to}!`, "success");
+        setJustSentTo(companyPreview.to);
+        setCurrentStatus("SENT");
+        setDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                job: { ...prev.job, status: "SENT", sentAt: new Date().toISOString() },
+                sendable: false,
+              }
+            : prev,
+        );
+        setCompanyPreview(null);
+      }
+      onUpdated();
+      if (!inReviewQueue) onClose();
+    } catch (err) {
+      const message = (err as Error).message || "Failed to send pitch";
+      setDraftError(message);
+      toast(message, "error");
+    } finally {
+      setSending(false);
     }
   };
 
   const handleSendEmail = async () => {
-    if (!job.contactEmail) {
+    if (!activeJob.contactEmail) {
       toast("No contact email for this opening", "error");
       return;
     }
-    if (!confirm(`Really send application email to ${job.contactEmail}?`)) return;
+    const from = health?.smtpAccounts?.find((a) => a.id === account)?.from ?? "your mailbox";
+    if (!confirm(`Really send application email to ${activeJob.contactEmail} from ${from}?`)) return;
 
     setSending(true);
     try {
       // Auto-save manual edits so custom hand-written edits are never lost
-      if (detail?.draft && (subject !== detail.draft.subject || emailBody !== detail.draft.emailBody)) {
-        await api.saveDraft(job.id, { subject, emailBody });
+      if (activeDetail?.draft && isDraftEdited) {
+        await api.saveDraft(activeJob.id, { subject, emailBody });
       }
-      const res = await api.sendEmail(job.id, false);
+      const res = await api.sendEmail(activeJob.id, false, account);
       if (!res.dryRun && res.messageId) {
-        toast(`Application sent to ${job.contactEmail}!`, "success");
+        toast(`Application sent to ${activeJob.contactEmail}!`, "success");
+        setJustSentTo(activeJob.contactEmail);
+        setCurrentStatus("SENT");
+        setDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                job: { ...prev.job, status: "SENT", sentAt: new Date().toISOString() },
+                sendable: false,
+              }
+            : prev,
+        );
       } else {
         toast(res.dryRun ? "Dry run preview generated" : "Send completed", "info");
       }
       onUpdated();
-      onClose();
+      if (!inReviewQueue) onClose();
     } catch (err) {
       toast((err as Error).message || "Failed to send application", "error");
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleSaveRecipientEmail = async () => {
+    const trimmed = recipientEmailInput.trim();
+    if (!trimmed) {
+      setRecipientEmailError("Enter an email address.");
+      return;
+    }
+    if (/[\s\r\n\0]/.test(trimmed) || !SIMPLE_EMAIL_RE.test(trimmed)) {
+      setRecipientEmailError("Enter a valid email address (e.g. name@company.com).");
+      return;
+    }
+    setSavingRecipientEmail(true);
+    setRecipientEmailError(null);
+    setDraftError(null);
+    try {
+      const updated = await api.saveJob(activeJob.id, { contactEmail: trimmed.toLowerCase() });
+      setDetail(updated);
+      setCurrentStatus(updated.job.status);
+      setRecipientEmailInput("");
+      if (
+        isCompany &&
+        updated.preview &&
+        updated.previewHash &&
+        updated.mailboxFrom &&
+        updated.job.contactEmail &&
+        !updated.job.sentAt
+      ) {
+        setCompanyPreview({
+          preview: updated.preview,
+          previewHash: updated.previewHash,
+          from: updated.mailboxFrom,
+          to: updated.job.contactEmail,
+          account: updated.mailboxId ?? "",
+          dailyLimit: updated.dailyLimit ?? 0,
+          sentToday: updated.sentToday ?? 0,
+        });
+      }
+      toast("Recipient email saved — moved to ready to send.", "success");
+      onUpdated();
+    } catch (err) {
+      const message = (err as Error).message || "Could not save recipient email.";
+      setRecipientEmailError(message);
+      toast(message, "error");
+    } finally {
+      setSavingRecipientEmail(false);
+    }
+  };
+
+  const handleMarkApplied = async () => {
+    setMarkingApplied(true);
+    try {
+      if (activeJob.applyUrl && activeDetail?.draft) {
+        const res = await api.markApplied(activeJob.id);
+        setCurrentStatus(res.job.status);
+        setDetail((prev) => (prev ? { ...prev, job: res.job, sendable: false } : prev));
+      } else {
+        const res = await api.setStatus(activeJob.id, "SENT");
+        setCurrentStatus(res.job.status);
+        setDetail((prev) => (prev ? { ...prev, job: res.job, sendable: false } : prev));
+      }
+      toast("Marked as applied!", "success");
+      onUpdated();
+    } catch (err) {
+      toast((err as Error).message || "Failed to mark as applied", "error");
+    } finally {
+      setMarkingApplied(false);
     }
   };
 
@@ -158,7 +420,7 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
       if (detail?.draft && (subject !== detail.draft.subject || emailBody !== detail.draft.emailBody)) {
         await api.saveDraft(job.id, { subject, emailBody });
       }
-      const res = await api.testSendEmail(job.id);
+      const res = await api.testSendEmail(job.id, account);
       toast(`Test application sent to your inbox (${res.sentTo})! Check Gmail.`, "success");
     } catch (err) {
       toast((err as Error).message || "Test send failed", "error");
@@ -170,12 +432,12 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
   const handleCopyBody = () => {
     if (!emailBody) return;
     navigator.clipboard.writeText(emailBody);
-    toast("Email body copied to clipboard!", "success");
+    toast("Letter copied to clipboard!", "success");
   };
 
   const handleCopyMailto = () => {
-    if (!job.contactEmail) return;
-    const mailto = `mailto:${encodeURIComponent(job.contactEmail)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(emailBody)}`;
+    if (!activeJob.contactEmail) return;
+    const mailto = `mailto:${encodeURIComponent(activeJob.contactEmail)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(emailBody)}`;
     window.location.href = mailto;
   };
 
@@ -198,6 +460,22 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
     setCopiedField(label);
     setTimeout(() => setCopiedField(null), 2000);
     toast(`Copied ${label} to clipboard!`, "success");
+  };
+
+  const handleDelete = async () => {
+    if (!job) return;
+    if (!confirm(`Delete "${job.role}" at ${job.company}? Its draft is deleted too, and the next fetch won't add it back.`)) return;
+    setDeleting(true);
+    try {
+      await api.deleteJob(job.id);
+      toast(`Deleted ${job.company}`, "success");
+      onClose();
+      onUpdated();
+    } catch (err) {
+      toast((err as Error).message || "Could not delete", "error");
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const handleSendFollowUp = async () => {
@@ -274,30 +552,36 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
             </div>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-extrabold text-xs uppercase px-2.5 py-0.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200">
+                <Badge tone="indigo" size="chip-extrabold" bordered className="uppercase">
                   {job.company || "Direct Listing"}
-                </span>
-                {job.contactEmail && (
-                  <span className="text-xs font-bold px-2.5 py-0.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1.5">
+                </Badge>
+                {activeJob.contactEmail ? (
+                  <Badge tone="emerald" size="chip-bold" bordered className="flex items-center gap-1.5">
                     <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                    Auto-Apply (Email Ready)
-                  </span>
+                    Email
+                  </Badge>
+                ) : (
+                  <Badge tone="slate" size="chip-bold" bordered>
+                    No email
+                  </Badge>
                 )}
-                {job.fit && (
-                  <span className="text-xs font-black px-2.5 py-0.5 rounded-lg bg-purple-50 text-purple-700 border border-purple-200">
-                    {job.fit.score}% Fit
-                  </span>
+                {activeJob.fit && (
+                  <Badge tone="purple" size="chip-black" bordered>
+                    {activeJob.fit.score}% match
+                  </Badge>
                 )}
               </div>
               <h2 className="text-xl font-black text-slate-900 mt-1.5 tracking-tight">
-                {job.role}
+                {isCompany
+                  ? activeJob.role || activeJob.company || activeJob.contactEmail || "Unnamed lead"
+                  : activeJob.role}
               </h2>
               <div className="flex items-center gap-3 text-xs text-slate-500 mt-1 flex-wrap">
-                {job.location && <span>📍 {job.location}</span>}
-                {job.contactEmail && <span className="text-emerald-700 font-mono font-semibold">✉️ {job.contactEmail}</span>}
-                {job.sourceUrl && (
+                {activeJob.location && <span>📍 {activeJob.location}</span>}
+                {activeJob.contactEmail && <span className="text-emerald-700 font-mono font-semibold">✉️ {activeJob.contactEmail}</span>}
+                {activeJob.sourceUrl && (
                   <a
-                    href={job.sourceUrl}
+                    href={activeJob.sourceUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="text-indigo-600 hover:text-indigo-700 underline flex items-center gap-0.5 font-semibold"
@@ -309,16 +593,17 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
             </div>
           </div>
 
-          <button
-            type="button"
+          <IconButton
+            variant="ghost"
+            size="md"
             onClick={onClose}
             title="Press Esc to close"
-            className="p-2 text-slate-400 hover:text-slate-700 rounded-xl hover:bg-slate-100 transition-colors"
+            className="transition-colors"
           >
             <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
             </svg>
-          </button>
+          </IconButton>
         </div>
 
         {/* Scrollable Content */}
@@ -330,80 +615,148 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
             </div>
           ) : (
             <>
-              {/* Ollama Drafting Action Banner */}
-              <div className="p-5 rounded-3xl bg-indigo-50/70 border border-indigo-200/80 space-y-3 shadow-xs">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <span className="p-2 rounded-xl bg-indigo-600 text-white shadow-xs">
-                      <svg className="w-4 h-4 text-amber-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
-                      </svg>
-                    </span>
+              {inReviewQueue && (
+                <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="font-bold text-emerald-900">
+                    {justSentTo
+                      ? `Sent to ${justSentTo} (${reviewPosition} of ${reviewTotal})`
+                      : `Review queue: ${reviewPosition} of ${reviewTotal}`}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {nextDraft && onNextDraft ? (
+                      <Button variant="success" size="row-xs" onClick={onNextDraft}>
+                        Next draft →
+                      </Button>
+                    ) : (
+                      <Button variant="success" size="row-xs" onClick={onClose}>
+                        Done reviewing
+                      </Button>
+                    )}
+                    {onExitQueue && (
+                      <button
+                        type="button"
+                        onClick={onExitQueue}
+                        className="px-2.5 py-1 rounded-lg text-emerald-800 hover:bg-emerald-100 font-semibold cursor-pointer"
+                      >
+                        Exit queue
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Pitch drafting banner (company) or Ollama drafting banner (personal profile) */}
+              {isCompany ? (
+                <div className="p-5 rounded-3xl bg-indigo-50/70 border border-indigo-200/80 space-y-3 shadow-xs">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <h3 className="font-extrabold text-sm text-slate-900">
-                        Draft with Ollama ({health?.ollama?.model || "llama3.2:latest"})
+                        Company Pitch Letter
                       </h3>
-                      <p className="text-[11px] text-slate-600">
-                        Cites verified projects from your active CV without inventing skills
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Assembled from company.json and facts.md with no AI. Preview the exact text before sending from your dedicated company mailbox.
                       </p>
+                    </div>
+
+                    <Button
+                      variant="primary-solid"
+                      size="compact-black"
+                      onClick={handleDraftWithOllama}
+                      disabled={drafting}
+                      className="shadow-sm transition-all shrink-0"
+                    >
+                      {drafting
+                        ? "Drafting..."
+                        : detail?.draft
+                          ? "Regenerate Pitch"
+                          : "Draft Pitch"}
+                    </Button>
+                  </div>
+
+                  {draftError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800 whitespace-pre-wrap">
+                      {draftError}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="p-5 rounded-3xl bg-indigo-50/70 border border-indigo-200/80 space-y-3 shadow-xs">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <span className="p-2 rounded-xl bg-indigo-600 text-white shadow-xs">
+                        <svg className="w-4 h-4 text-amber-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
+                        </svg>
+                      </span>
+                      <div>
+                        <h3 className="font-extrabold text-sm text-slate-900">
+                          Draft with Ollama ({health?.ollama?.model || "llama3.2:latest"})
+                        </h3>
+                        <p className="text-xs text-slate-600">
+                          Cites verified projects from your active CV. Read it before sending
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Button
+                        variant="primary-solid"
+                        size="compact-black"
+                        onClick={handleDraftWithOllama}
+                        disabled={drafting}
+                        className="shadow-sm transition-all flex items-center gap-1.5"
+                      >
+                        {drafting ? (
+                          <>
+                            <svg className="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                            </svg>
+                            <span>Writing...</span>
+                          </>
+                        ) : (
+                          <span>{detail?.draft ? "Regenerate Email" : "Draft Application"}</span>
+                        )}
+                      </Button>
+
+                      <button
+                        type="button"
+                        onClick={handleGenerateCover}
+                        disabled={draftingCover}
+                        title="Write an optional markdown cover letter"
+                        className="px-3.5 py-2 rounded-xl bg-white hover:bg-purple-50 text-purple-700 border border-purple-200 text-xs font-bold transition-all shadow-xs"
+                      >
+                        {draftingCover ? "Writing Cover..." : detail?.draft?.coverLetter ? "Regen Cover" : "+ Cover Letter"}
+                      </button>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={handleDraftWithOllama}
-                      disabled={drafting}
-                      className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm disabled:opacity-50 transition-all flex items-center gap-1.5"
-                    >
-                      {drafting ? (
-                        <>
-                          <svg className="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                          </svg>
-                          <span>Writing...</span>
-                        </>
-                      ) : (
-                        <span>{detail?.draft ? "Regenerate Email" : "Draft Application"}</span>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={handleGenerateCover}
-                      disabled={draftingCover}
-                      title="Write an optional markdown cover letter"
-                      className="px-3.5 py-2 rounded-xl bg-white hover:bg-purple-50 text-purple-700 border border-purple-200 text-xs font-bold transition-all shadow-xs"
-                    >
-                      {draftingCover ? "Writing Cover..." : detail?.draft?.coverLetter ? "Regen Cover" : "+ Cover Letter"}
-                    </button>
+                  <div>
+                    <Input
+                      type="text"
+                      variant="white-ring"
+                      size="md-xs"
+                      placeholder="Optional prompt guidance: e.g. 'highlight React & GraphQL experience', 'mention immediate start'"
+                      value={instructions}
+                      onChange={(e) => setInstructions(e.target.value)}
+                      className="placeholder:text-slate-400 shadow-xs transition-all"
+                    />
                   </div>
                 </div>
-
-                <div>
-                  <input
-                    type="text"
-                    placeholder="Optional prompt guidance: e.g. 'highlight React & GraphQL experience', 'mention immediate start'"
-                    value={instructions}
-                    onChange={(e) => setInstructions(e.target.value)}
-                    className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-slate-900 text-xs placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 shadow-xs transition-all"
-                  />
-                </div>
-              </div>
+              )}
 
               {/* Recruiter Follow-up Alert Banner */}
-              {isFollowUpDue && (
+              {!isCompany && isFollowUpDue && (
                 <div className="p-4 rounded-3xl bg-amber-50/90 border border-amber-200/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[11px] font-black uppercase text-amber-900 bg-amber-200/70 border border-amber-300 px-2.5 py-0.5 rounded-lg">
+                      <span className="text-xs font-black uppercase text-amber-900 bg-amber-200/70 border border-amber-300 px-2.5 py-0.5 rounded-lg">
                         ⏳ Follow-Up Ready ({daysWaiting} days waiting)
                       </span>
                       <span className="text-xs font-bold text-amber-900">
                         No recruiter response recorded
                       </span>
                     </div>
-                    <p className="text-[11px] text-amber-700 mt-1">
+                    <p className="text-xs text-amber-700 mt-1">
                       Bump your outreach with a courteous, context-aware 2-line check-in in the exact same thread.
                     </p>
                   </div>
@@ -425,104 +778,267 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
                 </div>
               )}
 
-              {/* View Tabs: Email / Cover Letter / ATS Quick-Fill / Listing Notes */}
-              <div className="flex items-center gap-1.5 p-1 rounded-2xl bg-slate-100 border border-slate-200/80 w-fit flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => setActiveViewTab("email")}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
-                    activeViewTab === "email"
-                      ? "bg-indigo-600 text-white shadow-xs"
-                      : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
-                  }`}
-                >
-                  <span>Email Application</span>
-                  {wordCount > 0 && <span className="opacity-80 font-mono">({wordCount} words)</span>}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveViewTab("form");
-                    if (!formAnswers && !loadingAnswers) void handleLoadFormAnswers();
-                  }}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
-                    activeViewTab === "form"
-                      ? "bg-indigo-600 text-white shadow-xs"
-                      : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
-                  }`}
-                >
-                  <span>📋 ATS Quick-Fill</span>
-                  {job.applyUrl && !job.contactEmail && (
-                    <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
+              {/* Why this match, and the job description to check the letter against */}
+              {(job.fit?.reasons?.length || job.raw) && (
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
+                  {job.fit?.reasons?.length ? (
+                    <div>
+                      <span className="font-bold text-slate-900">Why {job.fit.score}%: </span>
+                      <span className="text-slate-700">{job.fit.reasons.join(" · ")}</span>
+                    </div>
+                  ) : null}
+                  {job.fit?.location && (
+                    <div
+                      className={
+                        job.fit.location.ok === false
+                          ? "font-bold text-rose-700"
+                          : job.fit.location.ok
+                            ? "text-emerald-700"
+                            : "text-amber-800"
+                      }
+                    >
+                      Location: {job.fit.location.note}
+                    </div>
                   )}
-                </button>
+                  {job.raw && (
+                    <details open={!emailBody} className="group">
+                      <summary className="cursor-pointer font-bold text-indigo-700 select-none">
+                        Job description ({job.raw.length.toLocaleString()} characters)
+                      </summary>
+                      <p className="mt-2 max-h-72 overflow-y-auto whitespace-pre-wrap leading-relaxed text-slate-700">
+                        {job.raw}
+                      </p>
+                    </details>
+                  )}
+                </div>
+              )}
 
-                {detail?.draft?.coverLetter && (
-                  <button
-                    type="button"
-                    onClick={() => setActiveViewTab("cover")}
-                    className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                      activeViewTab === "cover"
-                        ? "bg-indigo-600 text-white shadow-xs"
-                        : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
-                    }`}
+              {/* View Tabs: Email / Cover Letter / ATS Quick-Fill / Listing Notes */}
+              <Tabs.List tone="indigo-solid">
+                <Tabs.Tab
+                  tone="indigo-solid"
+                  active={activeViewTab === "email"}
+                  onClick={() => setActiveViewTab("email")}
+                  badge={
+                    wordCount > 0 ? (
+                      <span className="opacity-80 font-mono">({wordCount} words)</span>
+                    ) : undefined
+                  }
+                >
+                  {isCompany ? "Pitch Letter" : "Email Application"}
+                </Tabs.Tab>
+
+                {!isCompany && (
+                  <Tabs.Tab
+                    tone="indigo-solid"
+                    active={activeViewTab === "form"}
+                    onClick={() => {
+                      setActiveViewTab("form");
+                      if (!formAnswers && !loadingAnswers) void handleLoadFormAnswers();
+                    }}
+                    badge={
+                      activeJob.applyUrl && !activeJob.contactEmail ? (
+                        <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                      ) : undefined
+                    }
                   >
-                    Cover Letter
-                  </button>
+                    📋 ATS Quick-Fill
+                  </Tabs.Tab>
                 )}
 
-                <button
-                  type="button"
+                {!isCompany && detail?.draft?.coverLetter && (
+                  <Tabs.Tab
+                    tone="indigo-solid"
+                    active={activeViewTab === "cover"}
+                    onClick={() => setActiveViewTab("cover")}
+                  >
+                    Cover Letter
+                  </Tabs.Tab>
+                )}
+
+                <Tabs.Tab
+                  tone="indigo-solid"
+                  size="md-medium"
+                  active={activeViewTab === "notes"}
                   onClick={() => setActiveViewTab("notes")}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-medium transition-all ${
-                    activeViewTab === "notes"
-                      ? "bg-indigo-600 text-white shadow-xs"
-                      : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
-                  }`}
                 >
-                  Job Listing Details
-                </button>
-              </div>
+                  {isCompany ? "Lead Details" : "Job Listing Details"}
+                </Tabs.Tab>
+              </Tabs.List>
 
               {/* Tab 1: Email View */}
               {activeViewTab === "email" && (
                 <div className="space-y-4">
+                  {!!activeDetail?.requirements?.length && !activeDetail.job.sentAt && (
+                    <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                      <div className="font-bold">The post asks for this. Check your letter before sending.</div>
+                      {activeDetail.requirements.map((line) => (
+                        <div key={line}>{line}</div>
+                      ))}
+                    </div>
+                  )}
+
+                  {activeDetail?.blockedReason && (
+                    <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800 whitespace-pre-wrap">
+                      {isCompany ? activeDetail.blockedReason : `This letter cannot be sent yet: ${activeDetail.blockedReason}`}
+                    </div>
+                  )}
+
+                  {isCompany && !!activeDetail?.draftIssues?.length && (
+                    <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                      <div className="font-bold">Claim guard flagged the saved draft:</div>
+                      {activeDetail.draftIssues.map((issue, idx) => (
+                        <div key={`${issue.kind}-${idx}`}>
+                          <span className="font-semibold">{issue.kind}:</span> {issue.detail}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {showNoEmailActions && (
+                    <div className="p-4 rounded-2xl bg-amber-50/80 border border-amber-200 space-y-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-black text-amber-950">No recipient email on file</div>
+                          <p className="text-amber-800 mt-0.5">
+                            Copy the letter and apply via link, mark it applied, or add a recipient email to move it to ready.
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleCopyBody}
+                            disabled={!emailBody}
+                            className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-bold disabled:opacity-50 cursor-pointer"
+                          >
+                            Copy letter
+                          </button>
+                          {activeJob.applyUrl && (
+                            <Button
+                              href={activeJob.applyUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              variant="primary-solid"
+                              size="xs-md"
+                            >
+                              Open apply link ↗
+                            </Button>
+                          )}
+                          <Button
+                            variant="success"
+                            size="xs-md"
+                            onClick={() => void handleMarkApplied()}
+                            disabled={markingApplied}
+                          >
+                            {markingApplied ? "Saving…" : "Mark as applied"}
+                          </Button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5 pt-2 border-t border-amber-200/80">
+                        <label htmlFor="drawer-add-recipient-email" className="block font-bold text-slate-800">
+                          Add recipient email
+                        </label>
+                        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                          <input
+                            id="drawer-add-recipient-email"
+                            type="email"
+                            value={recipientEmailInput}
+                            onChange={(e) => {
+                              setRecipientEmailInput(e.target.value);
+                              if (recipientEmailError) setRecipientEmailError(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleSaveRecipientEmail();
+                              }
+                            }}
+                            placeholder="hiring@company.com"
+                            className="flex-1 min-w-[200px] px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-mono focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+                          />
+                          <Button
+                            variant="dark"
+                            size="sm-tall"
+                            onClick={() => void handleSaveRecipientEmail()}
+                            disabled={savingRecipientEmail}
+                            className="shrink-0"
+                          >
+                            {savingRecipientEmail ? "Saving…" : "Save email"}
+                          </Button>
+                        </div>
+                        {recipientEmailError && (
+                          <p className="text-rose-700 font-semibold">{recipientEmailError}</p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Email Headers Card */}
                   <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs space-y-2 font-mono">
+                    {!isCompany && (
+                      <div className="flex items-center gap-2">
+                        <AccountSelect accounts={health?.smtpAccounts} value={account} onChange={setAccount} />
+                      </div>
+                    )}
                     <div className="flex items-center gap-2">
-                      <span className="text-slate-500 w-20 shrink-0 font-sans">From (SMTP):</span>
-                      <span className="text-indigo-700 font-semibold truncate">
-                        {health?.smtp || "dilipsinghf@gmail.com"}
+                      <span className="text-slate-500 w-20 shrink-0 font-sans">To:</span>
+                      <span className={activeJob.contactEmail ? "text-emerald-700 font-bold truncate" : "text-slate-500 font-semibold truncate"}>
+                        {activeJob.contactEmail || "No direct email on record"}
                       </span>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-slate-500 w-20 shrink-0 font-sans">To Recruiter:</span>
-                      <span className="text-emerald-700 font-bold truncate">
-                        {job.contactEmail || "No direct email on record"}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-slate-500 w-20 shrink-0 font-sans">Attached:</span>
-                      <span className="inline-flex items-center gap-1 text-slate-700 bg-white border border-slate-200 px-2 py-0.5 rounded-lg text-xs font-semibold">
-                        📄 {cv?.resumeLabel || "Dilip Singh - CV"}.pdf
-                      </span>
-                    </div>
+                    {!isCompany && (
+                      <div className="flex items-center gap-2">
+                        <span className="text-slate-500 w-20 shrink-0 font-sans">Attached:</span>
+                        <span className="inline-flex items-center gap-1 text-slate-700 bg-white border border-slate-200 px-2 py-0.5 rounded-lg text-xs font-semibold">
+                          📄 {cv?.resumeLabel || "CV"}.pdf
+                        </span>
+                      </div>
+                    )}
                   </div>
 
+                  {isCompany && companyPreview && (
+                    <div className="p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-black text-emerald-900">
+                          Ready to send (exact preview)
+                        </span>
+                        <span className="font-mono text-emerald-800">
+                          Mailbox {companyPreview.account} · {companyPreview.sentToday}/{companyPreview.dailyLimit} today
+                        </span>
+                      </div>
+                      <pre className="p-3 rounded-xl bg-white border border-emerald-200/80 text-slate-800 whitespace-pre-wrap font-mono text-[11px] leading-relaxed max-h-60 overflow-y-auto">
+                        {companyPreview.preview}
+                      </pre>
+                    </div>
+                  )}
+
+                  {!isCompany && inReviewQueue && activeDetail?.preview && !activeJob.sentAt && !isDraftEdited && (
+                    <div className="p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200 space-y-2 text-xs">
+                      <span className="font-black text-emerald-900 block">
+                        Exact email preview
+                      </span>
+                      <pre className="p-3 rounded-xl bg-white border border-emerald-200/80 text-slate-800 whitespace-pre-wrap font-mono text-[11px] leading-relaxed max-h-60 overflow-y-auto">
+                        {activeDetail.preview}
+                      </pre>
+                    </div>
+                  )}
+
                   {/* Subject Line Input */}
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Email Subject Line
-                    </label>
-                    <input
+                  <Field label="Email Subject Line">
+                    <Input
                       type="text"
+                      variant="white-ring"
+                      size="lg"
                       value={subject}
-                      onChange={(e) => setSubject(e.target.value)}
+                      onChange={(e) => {
+                        setSubject(e.target.value);
+                        if (isCompany) setCompanyPreview(null);
+                      }}
                       placeholder="Subject line..."
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-slate-900 text-sm font-bold focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 shadow-xs transition-all"
+                      className="font-bold shadow-xs transition-all"
                     />
-                  </div>
+                  </Field>
 
                   {/* Body Textarea */}
                   <div>
@@ -538,7 +1054,7 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
                         >
                           Copy Body
                         </button>
-                        {job.contactEmail && (
+                        {!isCompany && activeJob.contactEmail && (
                           <button
                             type="button"
                             onClick={handleCopyMailto}
@@ -549,24 +1065,35 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
                         )}
                       </div>
                     </div>
-                    <textarea
+                    <Textarea
                       rows={12}
+                      variant="body"
+                      size="panel"
                       value={emailBody}
-                      onChange={(e) => setEmailBody(e.target.value)}
-                      placeholder="Click 'Draft Application' above to generate an email with Ollama..."
-                      className="w-full p-4 rounded-2xl border border-slate-200 bg-slate-50/50 text-slate-900 text-sm leading-relaxed focus:bg-white focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 font-sans resize-none shadow-xs transition-all"
+                      onChange={(e) => {
+                        setEmailBody(e.target.value);
+                        if (isCompany) setCompanyPreview(null);
+                      }}
+                      placeholder={
+                        isCompany
+                          ? "Click 'Draft Pitch' above to assemble a pitch from company.json and facts.md..."
+                          : "Click 'Draft Application' above to write a letter from this job's description..."
+                      }
+                      className="leading-relaxed font-sans resize-none shadow-xs transition-all"
                     />
                   </div>
 
                   {emailBody && (
                     <div className="flex justify-end">
-                      <button
-                        type="button"
+                      <Button
+                        variant="neutral"
+                        size="compact"
                         onClick={handleSaveDraftEdits}
-                        className="px-4 py-2 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 transition-all border border-slate-200"
+                        disabled={savingDraft || (isCompany && !detail?.draft)}
+                        className="transition-all"
                       >
-                        Save Edits
-                      </button>
+                        {savingDraft ? "Saving..." : isCompany ? "Save Pitch Edits" : "Save Edits"}
+                      </Button>
                     </div>
                   )}
                 </div>
@@ -661,77 +1188,80 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
                   ) : formAnswers ? (
                     <div className="space-y-4">
                       {/* Answer 1: Why Join */}
-                      <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-2 shadow-xs">
+                      <Card radius="2xl" padding="md" className="space-y-2 shadow-xs">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-bold text-slate-900">
                             Question: "Why do you want to work at {job.company}?"
                           </span>
-                          <button
-                            type="button"
+                          <Button
+                            variant="neutral-indigo"
+                            size="row-xs"
                             onClick={() => copyField(formAnswers.whyJoin, "whyJoin")}
-                            className="px-3 py-1 rounded-lg text-xs font-bold bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 transition-colors flex items-center gap-1 cursor-pointer"
+                            className="transition-colors flex items-center gap-1"
                           >
                             {copiedField === "whyJoin" ? "✓ Copied!" : "📋 Copy Answer"}
-                          </button>
+                          </Button>
                         </div>
                         <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-100 font-sans">
                           {formAnswers.whyJoin}
                         </p>
-                      </div>
+                      </Card>
 
                       {/* Answer 2: Relevant Experience */}
-                      <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-2 shadow-xs">
+                      <Card radius="2xl" padding="md" className="space-y-2 shadow-xs">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-bold text-slate-900">
                             Question: "Relevant experience & technical highlights for {job.role}"
                           </span>
-                          <button
-                            type="button"
+                          <Button
+                            variant="neutral-indigo"
+                            size="row-xs"
                             onClick={() => copyField(formAnswers.relevantExperience, "relevantExperience")}
-                            className="px-3 py-1 rounded-lg text-xs font-bold bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 transition-colors flex items-center gap-1 cursor-pointer"
+                            className="transition-colors flex items-center gap-1"
                           >
                             {copiedField === "relevantExperience" ? "✓ Copied!" : "📋 Copy Answer"}
-                          </button>
+                          </Button>
                         </div>
                         <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-100 font-sans">
                           {formAnswers.relevantExperience}
                         </p>
-                      </div>
+                      </Card>
 
                       {/* Answer 3: Cover Note */}
-                      <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-2 shadow-xs">
+                      <Card radius="2xl" padding="md" className="space-y-2 shadow-xs">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-bold text-slate-900">
                             Note to Hiring Manager / Elevator Pitch
                           </span>
-                          <button
-                            type="button"
+                          <Button
+                            variant="neutral-indigo"
+                            size="row-xs"
                             onClick={() => copyField(formAnswers.coverNote, "coverNote")}
-                            className="px-3 py-1 rounded-lg text-xs font-bold bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 transition-colors flex items-center gap-1 cursor-pointer"
+                            className="transition-colors flex items-center gap-1"
                           >
                             {copiedField === "coverNote" ? "✓ Copied!" : "📋 Copy Pitch"}
-                          </button>
+                          </Button>
                         </div>
                         <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-100 font-sans">
                           {formAnswers.coverNote}
                         </p>
-                      </div>
+                      </Card>
 
                       {/* Quick Facts Grid */}
                       <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
-                        <h5 className="text-[11px] font-extrabold uppercase text-slate-500 tracking-wider">
+                        <h5 className="text-xs font-extrabold uppercase text-slate-500 tracking-wider">
                           Quick Candidate Facts (1-Click Copy)
                         </h5>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                           <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
                             <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-[10px] font-bold">Notice Period</span>
+                              <span className="text-slate-400 block text-xs font-bold">Notice Period</span>
                               <span className="font-semibold text-slate-800">{formAnswers.quickFacts.noticePeriod}</span>
                             </div>
                             <button
                               type="button"
                               onClick={() => copyField(formAnswers.quickFacts.noticePeriod, "notice")}
-                              className="text-[11px] text-indigo-600 font-bold hover:underline cursor-pointer"
+                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
                             >
                               {copiedField === "notice" ? "Copied!" : "Copy"}
                             </button>
@@ -739,13 +1269,13 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
 
                           <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
                             <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-[10px] font-bold">Visa / Work Auth</span>
+                              <span className="text-slate-400 block text-xs font-bold">Visa / Work Auth</span>
                               <span className="font-semibold text-slate-800">{formAnswers.quickFacts.visaStatus}</span>
                             </div>
                             <button
                               type="button"
                               onClick={() => copyField(formAnswers.quickFacts.visaStatus, "visa")}
-                              className="text-[11px] text-indigo-600 font-bold hover:underline cursor-pointer"
+                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
                             >
                               {copiedField === "visa" ? "Copied!" : "Copy"}
                             </button>
@@ -753,13 +1283,13 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
 
                           <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
                             <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-[10px] font-bold">Salary Expectation</span>
+                              <span className="text-slate-400 block text-xs font-bold">Salary Expectation</span>
                               <span className="font-semibold text-slate-800">{formAnswers.quickFacts.salaryExpectation}</span>
                             </div>
                             <button
                               type="button"
                               onClick={() => copyField(formAnswers.quickFacts.salaryExpectation, "salary")}
-                              className="text-[11px] text-indigo-600 font-bold hover:underline cursor-pointer"
+                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
                             >
                               {copiedField === "salary" ? "Copied!" : "Copy"}
                             </button>
@@ -767,13 +1297,13 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
 
                           <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
                             <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-[10px] font-bold">Phone</span>
+                              <span className="text-slate-400 block text-xs font-bold">Phone</span>
                               <span className="font-semibold text-slate-800">{formAnswers.quickFacts.phone || "On Profile"}</span>
                             </div>
                             <button
                               type="button"
                               onClick={() => copyField(formAnswers.quickFacts.phone, "phone")}
-                              className="text-[11px] text-indigo-600 font-bold hover:underline cursor-pointer"
+                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
                             >
                               {copiedField === "phone" ? "Copied!" : "Copy"}
                             </button>
@@ -786,13 +1316,14 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
                       <p className="text-xs text-slate-600 font-medium">
                         Generate tailored answers for this specific opening based on your CV.
                       </p>
-                      <button
-                        type="button"
+                      <Button
+                        variant="primary-solid"
+                        size="compact"
                         onClick={handleLoadFormAnswers}
-                        className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold shadow-xs hover:bg-indigo-700 transition-all cursor-pointer"
+                        className="shadow-xs transition-all"
                       >
                         ⚡ Generate Form Answers
-                      </button>
+                      </Button>
                     </div>
                   )}
                 </div>
@@ -819,33 +1350,45 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
                   key={st}
                   type="button"
                   onClick={() => handleStatusChange(st)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition-all ${
+                  className={`px-2.5 py-1 rounded-lg text-xs font-black transition-all ${
                     isActive
                       ? activeClass
                       : "bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-100 border border-slate-200"
                   }`}
                 >
-                  {st}
+                  {st.charAt(0) + st.slice(1).toLowerCase()}
                 </button>
               );
             })}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
-            <button
-              type="button"
+          <div className="flex flex-wrap items-center justify-end gap-2 [&>button]:whitespace-nowrap">
+            <Button
+              variant="danger-text"
+              size="compact"
+              onClick={handleDelete}
+              disabled={deleting}
+              className="transition-colors"
+              title="Delete this job. It won't come back on the next fetch."
+            >
+              {deleting ? "Deleting…" : "Delete job"}
+            </Button>
+            <Button
+              variant="ghost-slate"
+              size="compact"
               onClick={onClose}
-              className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+              className="hover:text-slate-900 transition-colors"
             >
               Close
-            </button>
+            </Button>
 
-            {job.contactEmail && (
-              <button
-                type="button"
+            {!isCompany && activeJob.contactEmail && (
+              <Button
+                variant="neutral-strong"
+                size="compact-tall"
                 onClick={handleTestSendEmail}
                 disabled={sendingTest || !emailBody}
-                className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold border border-slate-300 disabled:opacity-50 transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
+                className="transition-all flex items-center gap-1.5 shadow-xs"
                 title="Send a preview copy to your own email with attached CV"
               >
                 {sendingTest ? (
@@ -861,51 +1404,143 @@ export function JobDrawer({ job, onClose, health, cv, onUpdated }: JobDrawerProp
                     <span>Send Test to My Inbox</span>
                   </>
                 )}
-              </button>
+              </Button>
             )}
 
-            {job.contactEmail ? (
-              <button
-                type="button"
-                onClick={handleSendEmail}
-                disabled={sending || !emailBody}
-                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-md shadow-emerald-600/20 disabled:opacity-50 transition-all flex items-center gap-2 hover:scale-[1.02] active:scale-[0.98]"
-              >
-                {sending ? (
+            {isCompany ? (
+              <>
+                {activeJob.contactEmail && activeDetail?.draft && !activeJob.sentAt && (
                   <>
-                    <svg className="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                    </svg>
-                    <span>Sending via SMTP...</span>
-                  </>
-                ) : (
-                  <>
-                    <span>🚀</span>
-                    <span>Send Application (SMTP)</span>
+                    <Button
+                      variant="neutral-strong"
+                      size="compact-tall"
+                      onClick={handlePreviewCompanyEmail}
+                      disabled={previewing || sending}
+                      className="transition-all"
+                    >
+                      {previewing ? "Previewing…" : companyPreview ? "Refresh preview" : "Preview email"}
+                    </Button>
+                    <Button
+                      variant="success-strong"
+                      size="wide-tall-black"
+                      onClick={handleSendCompanyEmail}
+                      disabled={sending || !companyPreview || !health?.sendingArmed}
+                      title={
+                        !health?.sendingArmed
+                          ? "Set ALLOW_SEND=1 and configure this company mailbox in .env"
+                          : !companyPreview
+                            ? "Preview the exact message first"
+                            : "Send this one pitch email"
+                      }
+                      className="transition-all"
+                    >
+                      {sending ? "Sending…" : "Send pitch"}
+                    </Button>
                   </>
                 )}
-              </button>
-            ) : job.applyUrl ? (
+                {!activeJob.contactEmail && activeDetail?.draft && !activeJob.sentAt && (
+                  <Button
+                    variant="neutral-strong"
+                    size="compact-tall"
+                    onClick={() => void handleMarkApplied()}
+                    disabled={markingApplied}
+                    className="transition-all"
+                  >
+                    {markingApplied ? "Saving…" : "Mark as applied"}
+                  </Button>
+                )}
+                {activeJob.applyUrl ? (
+                  <Button
+                    href={activeJob.applyUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    variant="primary-strong"
+                    size="wide-tall-black"
+                    className="transition-all flex items-center gap-1.5"
+                  >
+                    {activeJob.contactEmail ? "Visit Website ↗" : "Open apply link ↗"}
+                  </Button>
+                ) : null}
+                {([
+                  ["Company site", activeJob.companyUrl],
+                  ["Careers page", activeJob.careersUrl],
+                  ["Contact page", activeJob.companyContactUrl],
+                ] as const).map(([label, href]) =>
+                  href ? (
+                    <Button
+                      key={label}
+                      href={href}
+                      target="_blank"
+                      rel="noreferrer"
+                      variant="outline-slate"
+                      size="sm-xl-tall"
+                      className="transition-all"
+                    >
+                      {label} ↗
+                    </Button>
+                  ) : null,
+                )}
+              </>
+            ) : activeJob.contactEmail ? (
+              !activeJob.sentAt && (
+                <Button
+                  variant="success-strong"
+                  size="wide-tall-black"
+                  onClick={handleSendEmail}
+                  disabled={sending || !emailBody}
+                  className="transition-all flex items-center gap-2 hover:scale-[1.02] active:scale-[0.98]"
+                >
+                  {sending ? (
+                    <>
+                      <svg className="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                      </svg>
+                      <span>Sending…</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>🚀</span>
+                      <span>Send application</span>
+                    </>
+                  )}
+                </Button>
+              )
+            ) : activeJob.applyUrl ? (
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleStatusChange("SENT")}
-                  className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold border border-slate-300 transition-all flex items-center gap-1 cursor-pointer"
+                <Button
+                  variant="neutral-strong"
+                  size="compact-tall"
+                  onClick={() => void handleMarkApplied()}
+                  disabled={markingApplied}
+                  className="transition-all flex items-center gap-1"
                   title="Mark this job as applied via web form"
                 >
                   <span>✓</span>
-                  <span>Mark Applied</span>
-                </button>
-                <a
-                  href={job.applyUrl}
+                  <span>{markingApplied ? "Saving…" : "Mark as applied"}</span>
+                </Button>
+                <Button
+                  href={activeJob.applyUrl}
                   target="_blank"
                   rel="noreferrer"
-                  className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-md shadow-indigo-600/20 transition-all flex items-center gap-1.5"
+                  variant="primary-strong"
+                  size="wide-tall-black"
+                  className="transition-all flex items-center gap-1.5"
                 >
-                  Open Application Form ↗
-                </a>
+                  Open apply link ↗
+                </Button>
               </div>
             ) : null}
+
+            {inReviewQueue && nextDraft && onNextDraft && (
+              <Button
+                variant="dark"
+                size="compact-tall-black"
+                onClick={onNextDraft}
+                className="transition-all"
+              >
+                Next draft →
+              </Button>
+            )}
           </div>
         </div>
       </div>

@@ -1,9 +1,18 @@
+import { createHash } from "node:crypto";
+import { checkAddress, describe as describeCheck, type MailCheck } from "./emailcheck.js";
 import { basename } from "node:path";
 import nodemailer, { type Transporter } from "nodemailer";
-import { findExperienceMismatch, findUnsupportedClaim } from "./claims.js";
+import { answersForJob, findExperienceMismatch, findUnsupportedClaim } from "./claims.js";
 import { findFabricatedSkills } from "../shared/claims.js";
+import {
+  findCompanyUnsupportedClaims,
+  formatCompanyClaimErrors,
+  hasOptOutLine,
+} from "../shared/company-claims.js";
 import { findPlaceholder } from "./placeholders.js";
 import { loadProfile, sendingGaps } from "./profile.js";
+import type { CompanyConfig } from "./profiles.js";
+import * as suppression from "./suppression.js";
 import { jobLabel, type Draft, type JobRecord } from "./types.js";
 
 export { findPlaceholder } from "./placeholders.js";
@@ -42,6 +51,9 @@ export function attachmentName(senderName: string, path: string): string {
 }
 
 function assertSafeHeaderValue(value: string, label: string): string {
+  if (typeof value !== "string") {
+    throw new SendError(`${label} is missing or not a string — refusing to send`);
+  }
   if (/[\r\n\0]/.test(value)) {
     throw new SendError(`${label} contains a line break — refusing to send`);
   }
@@ -127,7 +139,112 @@ export function credentialProblem(env: NodeJS.ProcessEnv = process.env): string 
   return appPasswordProblem(get("SMTP_HOST"), get("SMTP_PASS"));
 }
 
-export function readSmtpConfig(env: NodeJS.ProcessEnv = process.env): SmtpConfig {
+/**
+ * Extra mailboxes. The first is SMTP_*, the rest SMTP2_* to SMTP5_*, so an
+ * existing .env keeps working unchanged.
+ */
+export function accountEnv(id: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (id === "1") return env;
+  if (!/^[2-5]$/.test(id)) throw new SendError(`there is no SMTP account "${id}"`);
+  const pick = (key: string) => env[`SMTP${id}_${key}`];
+  return {
+    SMTP_HOST: pick("HOST"),
+    SMTP_PORT: pick("PORT"),
+    SMTP_SECURE: pick("SECURE"),
+    SMTP_USER: pick("USER"),
+    SMTP_PASS: pick("PASS"),
+  };
+}
+
+/** True only for dedicated company mailboxes (2–5). Mailbox 1 is reserved for `me`. */
+export function isCompanyMailboxId(id: string | undefined): boolean {
+  const trimmed = (id ?? "").trim();
+  return /^[2-5]$/.test(trimmed);
+}
+
+/**
+ * Validates that a company mailbox id is explicitly set, is not the personal
+ * default (`1`), and refers to a valid dedicated mailbox (`2`–`5`).
+ */
+export function assertCompanyMailboxId(id: string | undefined): string {
+  const trimmed = (id ?? "").trim();
+  if (!trimmed) {
+    throw new SendError("Company mailbox is not set in company.json (set mailboxId to 2–5).");
+  }
+  if (trimmed === "1") {
+    throw new SendError(
+      "Company mail cannot use mailbox 1 (the personal default). Choose a dedicated company mailbox (2–5).",
+    );
+  }
+  if (!/^[2-5]$/.test(trimmed)) {
+    throw new SendError(
+      `Invalid company mailbox id ${JSON.stringify(trimmed)} — set mailboxId to 2–5 in company.json.`,
+    );
+  }
+  return trimmed;
+}
+
+export interface CompanyMailboxStatus {
+  ok: boolean;
+  id?: string;
+  from?: string;
+  host?: string;
+  problem?: string;
+}
+
+/**
+ * Checks whether a company's configured mailbox is valid and ready to send.
+ * Never falls back to mailbox 1 or any other account.
+ */
+export function companyMailboxStatus(
+  mailboxId: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): CompanyMailboxStatus {
+  let id: string;
+  try {
+    id = assertCompanyMailboxId(mailboxId);
+  } catch (error) {
+    return { ok: false, problem: (error as Error).message };
+  }
+  const own = accountEnv(id, env);
+  const rawProblem = credentialProblem(own);
+  if (rawProblem) {
+    const labelled = rawProblem.replace(/\bSMTP_(HOST|USER|PASS)\b/g, `SMTP${id}_$1`);
+    return { ok: false, id, problem: `Mailbox ${id}: ${labelled}` };
+  }
+  const fromRaw = env[`SMTP${id}_FROM`]?.trim() || own.SMTP_USER?.trim() || "";
+  if (!fromRaw) {
+    return { ok: false, id, problem: `Mailbox ${id} has no sender address (set SMTP${id}_FROM or SMTP${id}_USER).` };
+  }
+  let from: string;
+  try {
+    from = assertSafeAddress(fromRaw, `mailbox ${id} sender email`);
+  } catch (error) {
+    return { ok: false, id, problem: (error as Error).message };
+  }
+  return { ok: true, id, from, host: own.SMTP_HOST?.trim() ?? "" };
+}
+
+export interface SmtpAccount {
+  id: string;
+  from: string;
+  host: string;
+  /** Why this account cannot send, if it cannot. */
+  problem?: string;
+}
+
+/** Every configured account, without passwords. */
+export function smtpAccounts(env: NodeJS.ProcessEnv = process.env): SmtpAccount[] {
+  return ["1", "2", "3", "4", "5"].flatMap((id) => {
+    const own = accountEnv(id, env);
+    if (!own.SMTP_HOST?.trim() && !own.SMTP_USER?.trim()) return [];
+    const from = (id === "1" ? undefined : env[`SMTP${id}_FROM`]?.trim()) || own.SMTP_USER?.trim() || "";
+    return [{ id, from, host: own.SMTP_HOST?.trim() ?? "", problem: credentialProblem(own) }];
+  });
+}
+
+export function readSmtpConfig(all: NodeJS.ProcessEnv = process.env, account = "1"): SmtpConfig {
+  const env = accountEnv(account, all);
   // Trim: values pasted into a .env file routinely carry a trailing space, and
   // a space in the SMTP username fails authentication for no visible reason.
   const get = (key: string): string => (env[key] ?? "").trim();
@@ -155,10 +272,10 @@ export function readSmtpConfig(env: NodeJS.ProcessEnv = process.env): SmtpConfig
   };
 }
 
-export function sendingAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+export function sendingAllowed(env: NodeJS.ProcessEnv = process.env, account = "1"): boolean {
   // ALLOW_SEND is the user's intent; credentialProblem is whether it can be honoured. Both
   // must hold, so ALLOW_SEND=1 with a template password cannot reach a real mail server.
-  return env.ALLOW_SEND === "1" && credentialProblem(env) === undefined;
+  return env.ALLOW_SEND === "1" && credentialProblem(accountEnv(account, env)) === undefined;
 }
 
 export interface PreparedMessage {
@@ -167,10 +284,50 @@ export interface PreparedMessage {
   subject: string;
   text: string;
   attachments: Array<{ filename: string; path: string }>;
+  /** Which SMTP account sends it. */
+  account: string;
+  replyTo?: string;
+  /** True for company pitch messages (never attach a CV or hint about profile/cv.pdf). */
+  isCompany?: boolean;
+}
+
+let addressChecker: ((address: string) => Promise<MailCheck>) | undefined;
+
+/** Replaces the DNS deliverability check for tests so fake domains never touch DNS. */
+export function setAddressChecker(checker: ((address: string) => Promise<MailCheck>) | undefined): void {
+  addressChecker = checker;
+}
+
+async function verifyDeliverable(to: string): Promise<void> {
+  const deliverable = await (addressChecker ?? checkAddress)(to);
+  if (deliverable === "bad-shape" || deliverable === "no-mail-server") {
+    throw new SendError(`"${to}" is ${describeCheck(deliverable)} — not sent`);
+  }
+}
+
+/** Deterministic SHA-256 hash tying a live company send to the exact previewed message. */
+export function messageHash(
+  message: Pick<PreparedMessage, "to" | "from" | "subject" | "text" | "account">,
+  profileId: string,
+  jobId: string,
+): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        profileId,
+        jobId,
+        account: message.account,
+        from: message.from,
+        to: message.to,
+        subject: message.subject,
+        text: message.text,
+      }),
+    )
+    .digest("hex");
 }
 
 /** Builds and validates the message without connecting to anything. */
-export async function prepare(job: JobRecord, draft: Draft): Promise<PreparedMessage> {
+export async function prepare(job: JobRecord, draft: Draft, account = "1"): Promise<PreparedMessage> {
   const profile = await loadProfile();
 
   if (!job.contactEmail) {
@@ -180,9 +337,14 @@ export async function prepare(job: JobRecord, draft: Draft): Promise<PreparedMes
     );
   }
   const to = assertSafeAddress(job.contactEmail, "recipient");
+  // A bounce costs sender reputation; refuse an address that cannot receive mail.
+  await verifyDeliverable(to);
 
+  // The profile's address belongs to the first account; another mailbox sends as itself.
   const senderEmail = assertSafeAddress(
-    profile.sender.email || readSmtpConfig().user,
+    account === "1"
+      ? profile.sender.email || readSmtpConfig().user
+      : smtpAccounts().find((a) => a.id === account)?.from || readSmtpConfig(process.env, account).user,
     "sender email",
   );
   const senderName = assertSafeHeaderValue(profile.sender.name, "sender name");
@@ -190,7 +352,9 @@ export async function prepare(job: JobRecord, draft: Draft): Promise<PreparedMes
 
   const subject = assertSafeHeaderValue(draft.subject, "subject");
   if (!subject.trim()) throw new SendError("draft has an empty subject");
-  if (!draft.emailBody.trim()) throw new SendError("draft has an empty body");
+  if (typeof draft.emailBody !== "string" || !draft.emailBody.trim()) {
+    throw new SendError("draft has an empty body");
+  }
   const placeholder = findPlaceholder(subject, draft.emailBody);
   if (placeholder) {
     throw new SendError(
@@ -201,7 +365,8 @@ export async function prepare(job: JobRecord, draft: Draft): Promise<PreparedMes
 
   // Drafts written before the availability guard existed are still on disk, and
   // a stale one must not go out promising a start date the candidate never gave.
-  const claim = findUnsupportedClaim(profile.answers, subject, draft.emailBody);
+  const answers = answersForJob(profile.answers, `${job.location ?? ""} ${job.role} ${job.raw ?? ""}`);
+  const claim = findUnsupportedClaim(answers, subject, draft.emailBody);
   if (claim) {
     throw new SendError(
       `draft claims ${claim} — profile/answers.md does not state it. ` +
@@ -251,14 +416,21 @@ export async function prepare(job: JobRecord, draft: Draft): Promise<PreparedMes
     ? [{ filename: attachmentName(profile.sender.name, profile.cvAttachment), path: profile.cvAttachment }]
     : [];
 
-  return { to, from, subject, text: draft.emailBody, attachments };
+  const replyTo = account === "1" ? undefined : process.env[`SMTP${account}_REPLY_TO`]?.trim() || undefined;
+  return { to, from, subject, text: draft.emailBody, attachments, account, replyTo };
 }
 
-export function renderPreview(message: PreparedMessage): string {
+export function renderPreview(
+  message: PreparedMessage,
+  options?: { company?: boolean },
+): string {
+  const isCompany = options?.company ?? message.isCompany === true;
   const attachmentLine =
     message.attachments.length > 0
       ? message.attachments.map((a) => a.filename).join(", ")
-      : "(none — add profile/cv.pdf)";
+      : isCompany
+        ? "(none)"
+        : "(none — add profile/cv.pdf)";
   return [
     `From:        ${message.from}`,
     `To:          ${message.to}`,
@@ -269,25 +441,212 @@ export function renderPreview(message: PreparedMessage): string {
   ].join("\n");
 }
 
-let transporter: Transporter | undefined;
+const transporters = new Map<string, Transporter>();
+let transportFactory: ((config: SmtpConfig, account: string) => Transporter) | undefined;
 
-function getTransporter(): Transporter {
-  if (transporter) return transporter;
-  const config = readSmtpConfig();
-  transporter = nodemailer.createTransport({
+/** Replaces SMTP transport creation for tests so no test can ever reach a real server. */
+export function setTransportFactory(
+  factory: ((config: SmtpConfig, account: string) => Transporter) | undefined,
+): void {
+  transportFactory = factory;
+  transporters.clear();
+}
+
+function getTransporter(account: string, env: NodeJS.ProcessEnv = process.env): Transporter {
+  const config = readSmtpConfig(env, account);
+  if (transportFactory) {
+    return transportFactory(config, account);
+  }
+  const cacheKey = `${account}:${config.host}:${config.port}:${config.secure}:${config.user}`;
+  const existing = transporters.get(cacheKey);
+  if (existing) return existing;
+  const transporter = nodemailer.createTransport({
     host: config.host,
     port: config.port,
     secure: config.secure,
     auth: { user: config.user, pass: config.pass },
   });
+  transporters.set(cacheKey, transporter);
   return transporter;
 }
 
-/** Verifies the SMTP credentials without sending anything. */
-export async function verifyConnection(): Promise<void> {
-  const config = readSmtpConfig();
+/**
+ * Re-validates the exact company pitch text against `company.json`, `facts.md`,
+ * placeholders, opt-out line, and private lead notes/source.
+ */
+function assertCompanyMessageText(
+  subject: string,
+  text: string,
+  company: CompanyConfig,
+  facts: string,
+  job: JobRecord,
+): void {
+  assertSafeHeaderValue(subject, "subject");
+  if (typeof subject !== "string" || !subject.trim()) throw new SendError("draft has an empty subject");
+  if (typeof text !== "string" || !text.trim()) throw new SendError("draft has an empty body");
+  const placeholder = findPlaceholder(subject, text);
+  if (placeholder) {
+    throw new SendError(
+      `draft still contains an unfilled placeholder ${JSON.stringify(placeholder)} — fix it before sending`,
+    );
+  }
+  if (!hasOptOutLine(text)) {
+    throw new SendError("company pitch is missing the required opt-out line — refusing to send");
+  }
+  const issues = findCompanyUnsupportedClaims(`${subject}\n\n${text}`, company, facts, job);
+  if (issues.length > 0) {
+    throw new SendError(formatCompanyClaimErrors(issues));
+  }
+}
+
+/**
+ * Builds and validates a company pitch message without touching the personal profile,
+ * attaching any CV, or falling back to any other mailbox.
+ */
+export async function prepareCompany(
+  job: JobRecord,
+  draft: Draft,
+  company: CompanyConfig,
+  facts: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<PreparedMessage> {
+  const mailbox = companyMailboxStatus(company.mailboxId, env);
+  if (!mailbox.ok || !mailbox.id || !mailbox.from) {
+    throw new SendError(mailbox.problem ?? "Company mailbox is not configured.");
+  }
+
+  if (!job.contactEmail) {
+    throw new SendError(
+      `"${jobLabel(job)}" has no contact email` +
+        (job.applyUrl ? ` — it has a website: ${job.applyUrl}` : ""),
+    );
+  }
+  const to = assertSafeAddress(job.contactEmail, "recipient");
+  const suppressed = suppression.blockReason(to);
+  if (suppressed) throw new SendError(suppressed);
+  await verifyDeliverable(to);
+
+  // From address MUST be the company mailbox's own address — never personal profile or fallback.
+  // Display name is strictly the company name, never a personal senderName.
+  const senderEmail = assertSafeAddress(mailbox.from, `mailbox ${mailbox.id} sender email`);
+  const displayName = assertSafeHeaderValue(company.name || "", "company name");
+  const from = displayName ? `"${displayName.replace(/"/g, "")}" <${senderEmail}>` : senderEmail;
+
+  const subject = assertSafeHeaderValue(draft.subject, "subject");
+  assertCompanyMessageText(subject, draft.emailBody, company, facts, job);
+
+  const replyToRaw = env[`SMTP${mailbox.id}_REPLY_TO`]?.trim();
+  const replyTo = replyToRaw ? assertSafeAddress(replyToRaw, "reply-to") : undefined;
+
+  return {
+    to,
+    from,
+    subject,
+    text: draft.emailBody,
+    attachments: [],
+    account: mailbox.id,
+    replyTo,
+    isCompany: true,
+  };
+}
+
+/**
+ * Sends a single validated company pitch strictly through the company's own mailbox.
+ * Re-checks ALLOW_SEND, mailbox ownership, zero attachments, suppression list,
+ * placeholders, opt-out line, and claim guard on the exact text being sent.
+ */
+export async function sendCompany(
+  message: PreparedMessage,
+  company: CompanyConfig,
+  facts: string,
+  job: JobRecord,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const mailboxId = assertCompanyMailboxId(company.mailboxId);
+  if (message.account !== mailboxId) {
+    throw new SendError(
+      `Company message account "${message.account}" does not match company.json mailboxId "${mailboxId}" — refusing to send`,
+    );
+  }
+  const mailbox = companyMailboxStatus(mailboxId, env);
+  if (!mailbox.ok || !mailbox.from) {
+    throw new SendError(mailbox.problem ?? `Mailbox ${mailboxId} is not configured.`);
+  }
+  if (env.ALLOW_SEND !== "1") {
+    throw new SendError("ALLOW_SEND is not set to 1 — refusing to send (see .env.example)");
+  }
+  if (message.attachments.length > 0) {
+    throw new SendError("Company mail must not include any attachments — refusing to send");
+  }
+
+  // Ensure the From header email matches the company mailbox's own address exactly.
+  const angle = /<([^<>]+)>\s*$/.exec(message.from);
+  const fromEmail = assertSafeAddress(angle ? angle[1]! : message.from, "from address").toLowerCase();
+  if (fromEmail !== mailbox.from.toLowerCase()) {
+    throw new SendError(
+      `From address "${fromEmail}" does not match mailbox ${mailboxId} address "${mailbox.from}" — refusing to send`,
+    );
+  }
+
+  const to = assertSafeAddress(message.to, "recipient");
+  const suppressed = suppression.blockReason(to);
+  if (suppressed) throw new SendError(suppressed);
+
+  assertCompanyMessageText(message.subject, message.text, company, facts, job);
+
   try {
-    await getTransporter().verify();
+    const info = await getTransporter(mailboxId, env).sendMail({
+      replyTo: message.replyTo,
+      from: message.from,
+      to,
+      subject: message.subject,
+      text: message.text,
+      attachments: [],
+    });
+    return info.messageId;
+  } catch (error) {
+    throw new SendError((error as Error).message, { cause: error });
+  }
+}
+
+/** A plain follow-up or reply from a company mailbox (2–5). No attachments, never mailbox 1. */
+export async function sendCompanyText(
+  input: { mailboxId: string; displayName: string; to: string; subject: string; text: string },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const mailbox = companyMailboxStatus(input.mailboxId, env);
+  if (!mailbox.ok || !mailbox.id || !mailbox.from) {
+    throw new SendError(mailbox.problem ?? "Company mailbox is not configured.");
+  }
+  if (env.ALLOW_SEND !== "1") throw new SendError("ALLOW_SEND is not set to 1 — refusing to send");
+  const to = assertSafeAddress(input.to, "recipient");
+  const suppressed = suppression.blockReason(to);
+  if (suppressed) throw new SendError(suppressed);
+  const name = assertSafeHeaderValue(input.displayName, "company name").replace(/"/g, "");
+  const replyTo = env[`SMTP${mailbox.id}_REPLY_TO`]?.trim();
+  try {
+    const info = await getTransporter(mailbox.id, env).sendMail({
+      from: name ? `"${name}" <${mailbox.from}>` : mailbox.from,
+      replyTo: replyTo ? assertSafeAddress(replyTo, "reply-to") : undefined,
+      to,
+      subject: assertSafeHeaderValue(input.subject, "subject"),
+      text: input.text,
+      attachments: [],
+    });
+    return info.messageId;
+  } catch (error) {
+    throw new SendError((error as Error).message, { cause: error });
+  }
+}
+
+/** Verifies the SMTP credentials without sending anything. */
+export async function verifyConnection(
+  account = "1",
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  const config = readSmtpConfig(env, account);
+  try {
+    await getTransporter(account, env).verify();
   } catch (error) {
     // An auth failure against Gmail is nearly always the app-password mistake;
     // attach that explanation rather than relaying "535 Bad credentials".
@@ -302,15 +661,19 @@ export async function verifyConnection(): Promise<void> {
 /** True when the recipient is your own address — a self-test, not outreach. */
 async function isSelfAddressed(to: string): Promise<boolean> {
   const profile = await loadProfile();
-  const own = [profile.sender.email, readSmtpConfig().user]
+  const own = [profile.sender.email, ...smtpAccounts().map((a) => a.from)]
     .filter(Boolean)
     .map((address) => address.trim().toLowerCase());
   return own.includes(to.trim().toLowerCase());
 }
 
 export async function send(message: PreparedMessage): Promise<string> {
-  if (!sendingAllowed()) {
-    throw new SendError("ALLOW_SEND is not set to 1 — refusing to send (see .env.example)");
+  const suppressed = suppression.blockReason(message.to);
+  if (suppressed) throw new SendError(suppressed);
+
+  if (!sendingAllowed(process.env, message.account)) {
+    const problem = smtpAccounts().find((a) => a.id === message.account)?.problem;
+    throw new SendError(problem ?? "ALLOW_SEND is not set to 1 — refusing to send (see .env.example)");
   }
 
   // Sending to yourself is always allowed — that is how you test the pipeline.
@@ -321,12 +684,13 @@ export async function send(message: PreparedMessage): Promise<string> {
       throw new SendError(
         `Refusing to email ${message.to} until your profile is filled in:\n` +
           gaps.map((gap) => `         - ${gap}`).join("\n") +
-          `\n       Sending to your own address (${readSmtpConfig().user}) is allowed for testing.`,
+          `\n       Sending to your own address is allowed for testing.`,
       );
     }
   }
   try {
-    const info = await getTransporter().sendMail({
+    const info = await getTransporter(message.account).sendMail({
+      replyTo: message.replyTo,
       from: message.from,
       to: message.to,
       subject: message.subject,

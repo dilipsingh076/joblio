@@ -1,3 +1,4 @@
+import { extractEmailMatches } from "./email-extract.js";
 import { uniqueJobId } from "./id.js";
 import { findPhone, findPhoneWithRaw } from "./phone.js";
 import type { JobRecord } from "./types.js";
@@ -69,7 +70,7 @@ export interface ParseResult {
  * and escaped "" quotes). Written out rather than pulled from a dependency
  * because the whole need is one function.
  */
-export function parseCsvRows(text: string): string[][] {
+export function parseCsvRows(text: string, delimiter = ","): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
@@ -94,7 +95,7 @@ export function parseCsvRows(text: string): string[][] {
 
     if (char === '"') {
       inQuotes = true;
-    } else if (char === ",") {
+    } else if (char === delimiter) {
       row.push(field);
       field = "";
     } else if (char === "\n" || char === "\r") {
@@ -210,8 +211,11 @@ interface Contacts {
 function extractContacts(text: string): Contacts {
   let rest = text;
 
-  const emails = [...text.matchAll(EMAIL_RE)].map((match) => match[0]);
-  for (const email of emails) rest = removeWithLabel(rest, email);
+  const emailMatches = extractEmailMatches(text);
+  const plainEmails = [...text.matchAll(EMAIL_RE)].map((match) => match[0]);
+  const emails = emailMatches.length > 0 ? emailMatches.map((m) => m.email) : plainEmails;
+  for (const match of emailMatches) rest = removeWithLabel(rest, match.raw);
+  for (const email of plainEmails) rest = removeWithLabel(rest, email);
 
   const url = rest.match(URL_RE)?.[0]?.replace(/[.,;)]+$/, "");
   if (url) rest = removeWithLabel(rest, url);

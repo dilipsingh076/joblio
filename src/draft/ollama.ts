@@ -1,4 +1,5 @@
 import "../env.js";
+import { answersForJob } from "../claims.js";
 import {
   answeredFacts,
   findExperienceMismatch,
@@ -63,7 +64,7 @@ const KEEP_ALIVE = process.env.OLLAMA_KEEP_ALIVE ?? "10m";
  * Measured output throughput, for batch ETAs. Bigger models are slower per token,
  * so the estimate follows the model actually in use rather than a fixed number.
  */
-const IS_LARGER_MODEL = /(^|:)(7b|8b|9b|13b|14b|32b|70b)/i.test(DEFAULT_MODEL);
+const IS_LARGER_MODEL = /(^|:)(e4b|7b|8b|9b|13b|14b|32b|70b)/i.test(DEFAULT_MODEL);
 export const TOKENS_PER_SECOND = IS_LARGER_MODEL ? 17.5 : 34;
 
 /**
@@ -366,14 +367,20 @@ export function lastGeneratedTokens(): number {
   return lastEvalCount;
 }
 
-async function chat(system: string, user: string, schema: unknown): Promise<ChatResponse> {
+async function chat(
+  system: string,
+  user: string,
+  schema: unknown,
+  timeoutMs = TIMEOUT_MS,
+  model = DEFAULT_MODEL,
+): Promise<ChatResponse> {
   let response: Response;
   try {
     response = await fetch(`${DEFAULT_HOST}/api/chat`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        model: DEFAULT_MODEL,
+        model,
         stream: false,
         format: schema,
         keep_alive: KEEP_ALIVE,
@@ -387,14 +394,14 @@ async function chat(system: string, user: string, schema: unknown): Promise<Chat
           { role: "user", content: user },
         ],
       }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     const message = (error as Error).message;
     throw new OllamaError(
       /abort|timeout/i.test(message)
-        ? `Ollama timed out after ${TIMEOUT_MS / 1000}s — try a smaller model (OLLAMA_MODEL=llama3.2:3b)`
-        : `cannot reach Ollama at ${DEFAULT_HOST}: ${message}`,
+        ? `Ollama timed out after ${timeoutMs / 1000}s — try a smaller model (OLLAMA_MODEL=llama3.2:3b)`
+        : `cannot reach Ollama at ${DEFAULT_HOST} — start it with "ollama serve" and try again`,
       { cause: error },
     );
   }
@@ -412,18 +419,27 @@ async function chat(system: string, user: string, schema: unknown): Promise<Chat
   return payload;
 }
 
+export interface ChatJsonOptions {
+  /** Overrides the default request timeout (in milliseconds) for this call. */
+  timeoutMs?: number;
+  /** Overrides OLLAMA_MODEL for this call. */
+  model?: string;
+}
+
 /**
  * One schema-constrained call, for callers outside the per-field draft loop.
  *
- * Exported so template generation reuses this module's timeout handling,
- * keep-alive and error mapping instead of growing a second fetch of its own.
+ * Exported so template generation and post extraction reuse this module's
+ * timeout handling, keep-alive and error mapping instead of growing a second
+ * fetch of its own.
  */
 export async function chatJson(
   system: string,
   user: string,
   schema: unknown,
+  options?: ChatJsonOptions,
 ): Promise<Record<string, unknown>> {
-  const payload = await chat(system, user, schema);
+  const payload = await chat(system, user, schema, options?.timeoutMs, options?.model);
   const content = payload.message?.content?.trim();
   if (!content) throw new OllamaError("Ollama returned an empty response", { retryable: true });
   try {
@@ -621,7 +637,9 @@ export async function draftWithOllama(
   options: OllamaDraftOptions = {},
 ): Promise<Draft> {
   const fields = options.fields ?? ["email"];
-  const profile = await loadProfile();
+  const loaded = await loadProfile();
+  const answers = answersForJob(loaded.answers, `${job.location ?? ""} ${job.role} ${job.raw ?? ""}`);
+  const profile = { ...loaded, answers };
   const system = buildSystemPrompt(profile, {
     role: job.role,
     cv: profile.cv,

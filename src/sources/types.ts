@@ -220,7 +220,7 @@ function stripTags(text: string): string {
  * So the preamble runs past 1200. 2000 clears it with room, and costs about 600 kB across the whole
  * feed — the column has no length limit and never did.
  */
-export function toText(html: string, limit = 2000): string {
+export function toText(html: string, limit = 8000): string {
   let text = guessLostPunctuation(repairMojibake(html));
   for (let pass = 0; pass < 2; pass++) text = stripTags(decodeEntities(text));
 

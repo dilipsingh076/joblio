@@ -128,7 +128,7 @@
 }
 
 .animate-fade-in {
-  animation: fadeIn 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: fadeIn 0.25s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @keyframes scaleIn {
@@ -139,3 +139,38 @@
 .animate-scale-in {
   animation: scaleIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
+
+/* Readability: nothing below 12px, and weight used for emphasis rather than everywhere. */
+@theme {
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.25rem;
+  --font-weight-medium: 450;
+  --font-weight-semibold: 550;
+  --font-weight-bold: 600;
+  --font-weight-extrabold: 650;
+  --font-weight-black: 700;
+}
+
+/* Density: one place for how tight the whole app is. */
+@theme {
+  --spacing: 0.21rem;
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1.05rem;
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.15rem;
+  --text-base: 0.875rem;
+  --text-base--line-height: 1.25rem;
+  --text-lg: 0.9375rem;
+  --text-lg--line-height: 1.3rem;
+  --text-xl: 1.0625rem;
+  --text-xl--line-height: 1.4rem;
+  --text-2xl: 1.1875rem;
+  --text-2xl--line-height: 1.5rem;
+  --text-3xl: 1.375rem;
+  --text-3xl--line-height: 1.7rem;
+  --radius-xl: 0.5rem;
+  --radius-2xl: 0.625rem;
+  --radius-3xl: 0.75rem;
+}
+/* No shouting: labels stay as they are written. */
+.uppercase { text-transform: none; letter-spacing: normal; }

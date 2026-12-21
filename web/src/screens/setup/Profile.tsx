@@ -86,7 +86,7 @@ export function Profile({ onSaved }: { onSaved: () => void }) {
             id="sender-full-name"
             value={sender.name}
             onChange={(value) => set({ name: value })}
-            placeholder="Dilip Singh"
+            placeholder="Your full name"
             required
           />
           <Field

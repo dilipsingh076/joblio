@@ -1,3 +1,4 @@
+import { extractEmails } from "../email-extract.js";
 import { jobId } from "../id.js";
 import {
   applyFilters,
@@ -134,6 +135,7 @@ export const adzunaSource: JobSource = {
         role,
         location: where,
         remote: looksRemote(where, role, excerpt),
+        contactEmail: extractEmails(row.description ?? "", excerpt)[0],
         applyUrl: row.redirect_url,
         sourceKey: "adzuna",
         sourceName: "Adzuna",

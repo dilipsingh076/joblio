@@ -25,8 +25,9 @@
 const EMPTY_PHRASES: Array<[RegExp, string]> = [
   [/\ba wealth of (?:experience|expertise|knowledge) in\b/gi, "experience in"],
   [/\ba wealth of (?:experience|expertise|knowledge)\b/gi, "relevant experience"],
-  [/\baligns? (?:perfectly|seamlessly|extremely well) with\b/gi, "suits"],
-  [/\baligns? (?:well|closely) with\b/gi, "suits"],
+  // Number is kept: "skills align with" must not become "skills suits".
+  [/\baligns (?:(?:perfectly|seamlessly|extremely well|well|closely) )?with\b/gi, "suits"],
+  [/\balign (?:(?:perfectly|seamlessly|extremely well|well|closely) )?with\b/gi, "suit"],
   [/\bis a perfect (?:fit|match) for\b/gi, "suits"],
   [/\bI am the ideal candidate for\b/gi, "I would like to be considered for"],
 ];

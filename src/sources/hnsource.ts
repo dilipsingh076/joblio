@@ -1,3 +1,4 @@
+import { checkAddress } from "../emailcheck.js";
 import { fetchOpenings } from "./hn.js";
 import {
   applyFilters,
@@ -51,10 +52,24 @@ export const hnSource: JobSource = {
         postedAt: result.thread.createdAt,
       }));
 
+    // An address whose domain has no mail server would only bounce. The listing stays; the address goes.
+    let undeliverable = 0;
+    await Promise.all(
+      listings.map(async (listing) => {
+        if (!listing.contactEmail) return;
+        const check = await checkAddress(listing.contactEmail);
+        if (check === "bad-shape" || check === "no-mail-server") {
+          listing.contactEmail = undefined;
+          undeliverable++;
+        }
+      }),
+    );
+
     return {
       listings: applyFilters(listings, options),
       notes: [
-        `${result.thread.title} — ${result.stats.posts} posts, ${result.stats.withEmail} with an address`,
+        `${result.thread.title} — ${result.stats.posts} posts, ${result.stats.withEmail} with an address` +
+          (undeliverable ? `, ${undeliverable} dropped as undeliverable` : ""),
       ],
     };
   },

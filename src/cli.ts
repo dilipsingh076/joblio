@@ -23,9 +23,19 @@ import type { PreparedMessage } from "./mail.js";
 import { ENV_FILE, jobOutDir } from "./paths.js";
 import { loadProfile, profileGaps } from "./profile.js";
 import * as registry from "./sources/registry.js";
+import {
+  applicationBlock,
+  commitReservation,
+  dailyLimitReason,
+  releaseReservation,
+  reserveSend,
+} from "./sendguard.js";
 import * as store from "./store.js";
+import * as suppression from "./suppression.js";
 import { isStatus, jobLabel, STATUSES, type JobRecord } from "./types.js";
 import * as whatsapp from "./whatsapp.js";
+import { runLinkedIn } from "./linkedin/cli.js";
+import { fixEmails } from "./fixemails.js";
 
 // Load .env relative to the project, not the shell's cwd. Safe to run after the
 // imports above: nothing here reads process.env at module-evaluation time.
@@ -76,6 +86,10 @@ Commands
                              Update the tracker by hand
   sender                     Fill profile/sender.json from your CV (--force to replace)
   doctor                     Check profile, drafting providers, SMTP and WhatsApp
+  fix-emails                 Re-check every stored address; repair or remove ones that cannot
+                             receive mail (--dry-run to only show)
+  linkedin <command>         Jobs, recruiters, invites and messages through your LinkedIn
+                             account (npm run cli -- linkedin --help)
 `;
 
 function fail(message: string): never {
@@ -232,16 +246,20 @@ async function cmdFetch(values: {
 
   for (const note of result.notes) console.log(`  · ${note}`);
 
-  const related = result.listings.filter((listing) => !listing.unrelated);
-  const held = result.listings.length - related.length;
-  const keeping = values.all === true ? result.listings : related;
+  const { savable: keeping, skippedOffField } = registry.partitionRelevantListings(result.listings, {
+    includeCvMismatch: values.all === true,
+  });
+  const heldCvMismatch = result.listings.length - skippedOffField - keeping.length;
 
   console.log(
     `\n${result.listings.length} listing(s) after merging, ${result.duplicates} duplicate(s) collapsed.`,
   );
-  if (held > 0) {
+  if (skippedOffField > 0) {
+    console.log(`${skippedOffField} clearly off-field listing(s) skipped.`);
+  }
+  if (heldCvMismatch > 0) {
     console.log(
-      `${held} held back as unrelated to your CV${values.all === true ? " — kept anyway (--all)" : ""}.`,
+      `${heldCvMismatch} held back as unrelated to your CV${values.all === true ? " — kept anyway (--all)" : ""}.`,
     );
   }
 
@@ -485,6 +503,13 @@ async function cmdSend(values: {
       continue;
     }
 
+    const block = (await applicationBlock(job, await store.load())) ?? (await dailyLimitReason("1"));
+    if (block && !dryRun) {
+      console.warn(`${job.id}: ${block}`);
+      if (block.startsWith("today's limit")) break;
+      continue;
+    }
+
     let message: PreparedMessage;
     try {
       message = await mail.prepare(job, draft);
@@ -495,6 +520,9 @@ async function cmdSend(values: {
     }
 
     console.log(`${"─".repeat(72)}\n${mail.renderPreview(message)}\n${"─".repeat(72)}`);
+    if (block && dryRun) {
+      console.warn(`${job.id}: (would be blocked: ${block})`);
+    }
 
     if (dryRun) {
       console.log(`${job.id}: --dry-run, not sent.\n`);
@@ -505,11 +533,27 @@ async function cmdSend(values: {
       continue;
     }
 
+    const reservation = reserveSend({
+      mailboxId: message.account,
+      profileId: "me",
+      address: message.to,
+      jobId: job.id,
+    });
+    if (!reservation.ok) {
+      console.warn(`${job.id}: ${reservation.reason}\n`);
+      if (reservation.reason.startsWith("today's limit")) break;
+      continue;
+    }
+
     try {
       const messageId = await mail.send(message);
+      const sentAt = new Date().toISOString();
+      commitReservation(reservation.reservation.id, sentAt);
       await store.update(job.id, {
         status: "SENT",
-        sentAt: new Date().toISOString(),
+        sentAt,
+        appliedVia: "mail",
+        sentFrom: message.account,
         lastError: undefined,
       });
       sent++;
@@ -517,6 +561,7 @@ async function cmdSend(values: {
     } catch (error) {
       // Record and continue — one bad address must not abort the batch.
       const reason = (error as Error).message;
+      releaseReservation(reservation.reservation.id, reason);
       await store.update(job.id, { lastError: reason });
       console.error(`${job.id}: send failed — ${reason}\n`);
       continue;
@@ -573,6 +618,12 @@ async function cmdWhatsApp(values: { id?: string; all?: boolean; send?: boolean;
       continue;
     }
 
+    const suppressed = values.send ? suppression.blockReason(job.contactEmail) : undefined;
+    if (suppressed) {
+      console.warn(`${job.id}: ${suppressed}\n`);
+      continue;
+    }
+
     if (!values.yes && !(await confirm(`Send via Twilio to ${prepared.to}?`))) {
       console.log(`${job.id}: skipped.\n`);
       continue;
@@ -613,7 +664,7 @@ async function cmdRemove(values: {
     const count = (await store.load()).length;
     if (!values.yes) fail(`--all needs --yes as well (would delete all ${count} records)`);
     const jobs = await store.load();
-    console.log(`Removed ${await store.remove(jobs.map((job) => job.id))} record(s).`);
+    console.log(`Removed ${await store.remove(jobs.map((job) => job.id), { remember: false })} record(s).`);
     return;
   }
   fail("pass --id <id>, --source <name>, or --all --yes");
@@ -793,6 +844,9 @@ async function cmdSender(values: { force?: boolean }): Promise<void> {
 }
 
 async function main() {
+  // Its own options, so it parses its own arguments.
+  if (process.argv[2] === "linkedin") return runLinkedIn(process.argv.slice(3));
+
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
@@ -848,6 +902,14 @@ async function main() {
       return cmdSender(values);
     case "doctor":
       return cmdDoctor();
+    case "fix-emails": {
+      const { checked, fixes } = await fixEmails(!values["dry-run"]);
+      console.log(`checked ${checked} addresses; ${fixes.length} cannot receive mail${values["dry-run"] ? " (dry run: nothing changed)" : ""}`);
+      for (const fix of fixes) {
+        console.log(`  ${fix.status.padEnd(8)} ${fix.company.slice(0, 28).padEnd(28)} ${fix.from} → ${fix.to ?? "(removed, apply by link)"}  [${fix.reason}]`);
+      }
+      return;
+    }
     default:
       console.log(USAGE);
       fail(`unknown command "${command}"`);

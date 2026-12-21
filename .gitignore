@@ -11,8 +11,11 @@ profile/cv.doc
 profile/cv.docx
 profile/answers.md
 profile/sender.json
+profile/preferences.json
 
 data/jobs.json
+data/deleted-jobs.json
+data/autofetch.json
 data/jobs.json.tmp
 data/batches.json
 data/batches.json.tmp
@@ -28,3 +31,19 @@ out/
 node_modules/
 *.tsbuildinfo
 .DS_Store
+
+# LinkedIn: the session (encrypted cookies), the action log, and saved responses for debugging.
+data/linkedin-session.json
+data/linkedin-log.json
+data/linkedin-debug/
+
+# Contacts uploaded for outreach: other people's names and addresses.
+data/outreach.json
+
+# local data backups
+data/_backup-*/
+
+# the database
+data/joblio.db*
+data/backups/
+data/*.migrated

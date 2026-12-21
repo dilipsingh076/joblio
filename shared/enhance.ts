@@ -111,7 +111,7 @@ export const KNOWN_SKILLS = [
   "webpack", "vite", "rollup", "babel", "eslint", "prettier",
   "grafana", "prometheus", "datadog", "sentry", "opentelemetry", "rabbitmq", "sqs",
   "stripe", "twilio", "auth0", "oauth", "jwt", "microservices", "micro-frontends", "monorepo",
-  "graphite", "accessibility", "wcag", "seo", "websockets", "serverless", "lambda",
+  "ros", "ros2", "llvm", "graphite", "accessibility", "wcag", "seo", "websockets", "serverless", "lambda",
 ];
 
 /** A sentence carrying a measurement — the strongest thing in any CV. */

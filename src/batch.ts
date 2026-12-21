@@ -2,14 +2,42 @@ import { readFile } from "node:fs/promises";
 import { withFileLock, writeJsonAtomic } from "./atomic.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { defaultFields, draftJob, readDraft } from "./draft/index.js";
+import { defaultFields, draftJob, readDraft, type DraftOptions, type DraftResult } from "./draft/index.js";
 import { estimateSeconds, type DraftField } from "./draft/ollama.js";
+import { missingCompanyDraftFields } from "./draft/pitch.js";
 import { recordDraftSeconds, secondsPerDraft } from "./draft/throughput.js";
+import { DEFAULT_PROFILE_ID } from "./db.js";
 import { assessAll, assessFit } from "./fit.js";
 import * as followup from "./followup.js";
+import * as inbox from "./inbox.js";
+import { loadProfile } from "./profile.js";
+import { assertProfileExists, readCompanyData } from "./profiles.js";
+import { matchJob } from "../shared/match.js";
+import { loadPreferences } from "./preferences.js";
+import { holdReasons } from "../shared/requirements.js";
+import {
+  CompanySendError,
+  checkCompanySendBlock,
+  ensureCompanySendReady,
+  isDailyLimitError,
+  isSmtpAuthFailure,
+  prepareCompanySend,
+  reserveAndSendCompany,
+} from "./company-send.js";
+import {
+  applicationBlock,
+  commitReservation,
+  dailyLimit,
+  dailyLimitReason,
+  lastSendEventAt,
+  releaseReservation,
+  reserveSend,
+  sentToday,
+} from "./sendguard.js";
 import * as mail from "./mail.js";
-import { DATA_DIR } from "./paths.js";
+import { dataDir } from "./paths.js";
 import * as sentlog from "./sentlog.js";
+import * as suppression from "./suppression.js";
 import { cvStatus } from "./resumes.js";
 import * as store from "./store.js";
 import { jobLabel, type Draft, type JobRecord } from "./types.js";
@@ -29,8 +57,9 @@ import * as whatsapp from "./whatsapp.js";
  * the CSV report for free.
  */
 
-const BATCHES_FILE = join(DATA_DIR, "batches.json");
+const batchesFile = () => join(dataDir(), "batches.json");
 const MAX_HISTORY = 50;
+export const MAX_DRAFT_BATCH_SIZE = 50;
 
 export type ItemKind = "draft" | "email" | "whatsapp" | "followup";
 export type ItemStatus = "pending" | "running" | "sent" | "failed" | "skipped";
@@ -45,12 +74,23 @@ export interface BatchItem {
   detail?: string;
   /** For WhatsApp items that must be opened by hand. */
   link?: string;
+  /** Preview metadata populated for send review panels. */
+  to?: string;
+  from?: string;
+  subject?: string;
+  body?: string;
+  account?: string;
+  previewHash?: string;
+  /** True on dry-run items that passed every check and would really be sent. */
+  wouldSend?: boolean;
   finishedAt?: string;
 }
 
 export interface Batch {
   id: string;
   kind: BatchKind;
+  /** Profile that owns this batch. Absent on legacy batches, which belong to `"me"`. */
+  profileId?: string;
   createdAt: string;
   finishedAt?: string;
   status: "running" | "done" | "cancelled";
@@ -85,8 +125,28 @@ function publish(id: string): void {
   }
 }
 
+export function batchOwner(batch: Pick<Batch, "profileId">): string {
+  return batch.profileId ?? DEFAULT_PROFILE_ID;
+}
+
+export function canAccessBatch(
+  batch: Pick<Batch, "profileId" | "kind">,
+  profileId: string,
+): boolean {
+  return batchOwner(batch) === profileId;
+}
+
 export function getBatch(id: string): Batch | undefined {
   return live.get(id)?.batch;
+}
+
+export function getBatchForProfile(
+  id: string,
+  profileId = DEFAULT_PROFILE_ID,
+): Batch | undefined {
+  const found = live.get(id)?.batch;
+  if (!found) return undefined;
+  return canAccessBatch(found, profileId) ? found : undefined;
 }
 
 export function subscribe(id: string, listener: Listener): () => void {
@@ -97,9 +157,12 @@ export function subscribe(id: string, listener: Listener): () => void {
   return () => entry.listeners.delete(listener);
 }
 
-export function cancel(id: string): boolean {
+export function cancel(id: string, profileId?: string): boolean {
   const entry = live.get(id);
   if (!entry || entry.batch.status !== "running") return false;
+  if (profileId !== undefined && !canAccessBatch(entry.batch, profileId)) {
+    return false;
+  }
   entry.cancelled = true;
   entry.batch.cancelRequested = true;
   publish(id);
@@ -110,7 +173,7 @@ export function cancel(id: string): boolean {
 
 async function loadHistory(): Promise<Batch[]> {
   try {
-    const text = await readFile(BATCHES_FILE, "utf8");
+    const text = await readFile(batchesFile(), "utf8");
     const parsed: unknown = JSON.parse(text);
     return Array.isArray(parsed) ? (parsed as Batch[]) : [];
   } catch (error) {
@@ -120,17 +183,22 @@ async function loadHistory(): Promise<Batch[]> {
 }
 
 async function saveHistory(batches: Batch[]): Promise<void> {
-  await writeJsonAtomic(BATCHES_FILE, batches.slice(0, MAX_HISTORY));
+  await writeJsonAtomic(batchesFile(), batches.slice(0, MAX_HISTORY));
 }
 
-/** Newest first. Includes any batch still running. */
-export async function listBatches(): Promise<Batch[]> {
+/** Newest first. Includes any batch still running for the requested profile. */
+export async function listBatches(
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<Batch[]> {
   const history = await loadHistory();
   const running = [...live.values()]
     .map((entry) => entry.batch)
-    .filter((batch) => batch.status === "running");
+    .filter((batch) => batch.status === "running" && canAccessBatch(batch, profileId));
   const seen = new Set(running.map((batch) => batch.id));
-  return [...running, ...history.filter((batch) => !seen.has(batch.id))];
+  return [
+    ...running,
+    ...history.filter((batch) => !seen.has(batch.id) && canAccessBatch(batch, profileId)),
+  ];
 }
 
 /**
@@ -139,7 +207,8 @@ export async function listBatches(): Promise<Batch[]> {
  * a unit.
  */
 async function persist(batch: Batch): Promise<void> {
-  await withFileLock(BATCHES_FILE, async () => {
+  const file = batchesFile();
+  await withFileLock(file, async () => {
     const history = await loadHistory();
     await saveHistory([batch, ...history.filter((entry) => entry.id !== batch.id)]);
   });
@@ -150,8 +219,10 @@ async function persist(batch: Batch): Promise<void> {
 export class BatchError extends Error {}
 
 export interface SendRequest {
-  targets: Array<{ jobId: string; channels: Array<"email" | "whatsapp"> }>;
+  targets: Array<{ jobId: string; channels: Array<"email" | "whatsapp">; previewHash?: string }>;
   dryRun: boolean;
+  /** SMTP account to send from. */
+  account?: string;
   delaySeconds?: number;
   /**
    * Send at most one email per recipient address per run. On by default: this
@@ -168,6 +239,23 @@ export interface SendRequest {
    * warning on screen the whole time.
    */
   allowMismatch?: string[];
+  /** Optional environment override for tests. */
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface CompanySendBatchRequest {
+  profileId: string;
+  targets: Array<{ jobId: string; previewHash?: string }>;
+  dryRun: boolean;
+  /** Explicit confirmation required for live company batch sends. */
+  confirm?: boolean;
+  delaySeconds?: number;
+  /** Send at most one email per recipient address per batch (on by default). */
+  oneEmailPerAddress?: boolean;
+  /** Optional environment override for tests. */
+  env?: NodeJS.ProcessEnv;
+  /** Optional inbox freshness override for tests so no IMAP connection occurs. */
+  ensureFresh?: () => Promise<void>;
 }
 
 /**
@@ -203,6 +291,8 @@ export async function cooldownUntil(
     .map((job) => Date.parse(job.sentAt!));
   const logged = await sentlog.lastSentTo(key);
   if (logged) fromRows.push(Date.parse(logged));
+  const eventAt = lastSendEventAt(key);
+  if (eventAt) fromRows.push(Date.parse(eventAt));
 
   const lastSent = fromRows.filter(Number.isFinite).sort((a, b) => b - a)[0];
   if (lastSent === undefined) return undefined;
@@ -245,6 +335,10 @@ export interface DraftRequest {
    * this is 43 drafts down to 23 — five minutes to two.
    */
   scope?: "all" | "sendable";
+  /** Profile that owns the batch and whose drafts/status are updated. Defaults to `"me"`. */
+  profileId?: string;
+  /** Optional override for drafting one job (used in unit tests to avoid real Ollama/network). */
+  draftRunner?: (job: JobRecord, options: DraftOptions) => Promise<DraftResult>;
 }
 
 /**
@@ -291,23 +385,32 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
   // The CV comes before everything; see requireCv.
   await requireCv("send applications");
 
-  if (!request.dryRun && !mail.sendingAllowed()) {
-    throw new BatchError("ALLOW_SEND is not set to 1 in .env — refusing to send");
+  const env = request.env ?? process.env;
+  const account = request.account ?? "1";
+  if (!request.dryRun && !mail.sendingAllowed(env, account)) {
+    throw new BatchError("sending from that account is off — check ALLOW_SEND and its SMTP settings in .env");
   }
 
   const all = await store.load();
   const jobs = new Map(all.map((job) => [job.id, job]));
+  const hashByJobId = new Map<string, string>();
   const items: BatchItem[] = [];
   const allowed = new Set(request.allowMismatch ?? []);
   const fit = await assessAll(all);
+  const [{ cv }, prefs] = await Promise.all([loadProfile(), loadPreferences()]);
   const now = new Date().toISOString();
   const skip = (job: JobRecord, kind: ItemKind, detail: string) =>
     items.push({ ...newItem(job, kind), status: "skipped", detail, finishedAt: now });
 
-  // Group the requested email targets by recipient so duplicates can be held back.
+  // Deduplicate targets per jobId preserving order.
+  const seenJobIds = new Set<string>();
   const emailJobs: JobRecord[] = [];
   const whatsappJobs: JobRecord[] = [];
   for (const target of request.targets) {
+    if (seenJobIds.has(target.jobId)) continue;
+    seenJobIds.add(target.jobId);
+    if (target.previewHash) hashByJobId.set(target.jobId, target.previewHash);
+
     const job = jobs.get(target.jobId);
     if (!job) continue;
 
@@ -318,10 +421,29 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
         `really want to apply.`);
       continue;
     }
+    // Never contact an address on the shared suppression list (any profile, any channel).
+    const suppressed = suppression.blockReason(job.contactEmail);
+    if (suppressed) {
+      skip(job, target.channels.includes("email") ? "email" : "whatsapp", `skipped — ${suppressed}`);
+      continue;
+    }
     // Never write to an address that already bounced.
     if (job.bouncedAt) {
       skip(job, "email", `skipped — mail to ${job.contactEmail} bounced on ` +
         `${job.bouncedAt.slice(0, 10)}, so the address looks dead`);
+      continue;
+    }
+    // Already applied to this job.
+    if (target.channels.includes("email") && job.sentAt) {
+      skip(job, "email", `you already applied to this job on ${job.sentAt.slice(0, 10)}`);
+      continue;
+    }
+    // The post has a rule a bulk run cannot judge: it goes out only from the job itself.
+    const hold = target.channels.includes("email")
+      ? [...matchJob(job, cv, prefs).blockers, ...holdReasons(job.raw ?? "")]
+      : [];
+    if (hold.length > 0) {
+      skip(job, "email", `held back — open the job and send it from there. ${hold.join(" ")}`);
       continue;
     }
     if (target.channels.includes("email")) emailJobs.push(job);
@@ -335,6 +457,7 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
     byAddress.set(key, [...(byAddress.get(key) ?? []), job]);
   }
 
+  const chosenEmailJobs: JobRecord[] = [];
   for (const [address, group] of byAddress) {
     // Has this address heard from us recently, in an earlier run?
     const until = dedupe ? await cooldownUntil(all, address) : undefined;
@@ -347,11 +470,11 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
       continue;
     }
     if (!dedupe || group.length === 1) {
-      for (const job of group) items.push(newItem(job, "email"));
+      chosenEmailJobs.push(...group);
       continue;
     }
     const chosen = await pickBestForAddress(group);
-    items.push(newItem(chosen, "email"));
+    chosenEmailJobs.push(chosen);
     for (const job of group) {
       if (job.id === chosen.id) continue;
       items.push({
@@ -365,15 +488,327 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
     }
   }
 
+  if (request.dryRun) {
+    const limit = dailyLimit(env, account);
+    const usedToday = await sentToday(account);
+    let remaining = Math.max(0, limit - usedToday);
+
+    for (const job of chosenEmailJobs) {
+      const draft = await readDraft(job.id, DEFAULT_PROFILE_ID);
+      if (!draft) {
+        skip(job, "email", "no draft — generate one first");
+        continue;
+      }
+      let message: mail.PreparedMessage;
+      try {
+        message = await mail.prepare(job, draft, account);
+      } catch (error) {
+        skip(job, "email", (error as Error).message);
+        continue;
+      }
+      if (remaining <= 0) {
+        skip(
+          job,
+          "email",
+          account === "1"
+            ? `today's limit of ${limit} emails is used up — send the rest tomorrow (DAILY_SEND_LIMIT in .env)`
+            : `today's limit of ${limit} emails for mailbox ${account} is used up — send the rest tomorrow`,
+        );
+        continue;
+      }
+      remaining--;
+      items.push({
+        ...newItem(job, "email"),
+        status: "skipped",
+        wouldSend: true,
+        detail: `dry run — would send to ${message.to}`,
+        to: message.to,
+        from: message.from,
+        subject: message.subject,
+        body: message.text,
+        account: message.account,
+        previewHash: mail.messageHash(message, DEFAULT_PROFILE_ID, job.id),
+        finishedAt: new Date().toISOString(),
+      });
+    }
+
+    for (const job of whatsappJobs) {
+      const draft = await readDraft(job.id, DEFAULT_PROFILE_ID);
+      if (!draft) {
+        skip(job, "whatsapp", "no draft — generate one first");
+        continue;
+      }
+      try {
+        const prepared = await whatsapp.prepare(job, draft);
+        items.push({
+          ...newItem(job, "whatsapp"),
+          status: "skipped",
+          wouldSend: true,
+          link: prepared.link,
+          detail: `dry run — would message ${prepared.to}`,
+          to: prepared.to,
+          body: prepared.message,
+          finishedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        skip(job, "whatsapp", (error as Error).message);
+      }
+    }
+
+    if (items.length === 0) throw new BatchError("nothing selected to send");
+    return registerResolvedBatch(
+      {
+        kind: "send",
+        profileId: DEFAULT_PROFILE_ID,
+        dryRun: true,
+        delaySeconds: request.delaySeconds ?? mail.sendDelaySeconds(env),
+        etaSeconds: 0,
+        items,
+      },
+      false,
+    );
+  }
+
+  for (const job of chosenEmailJobs) {
+    const hash = hashByJobId.get(job.id);
+    items.push({
+      ...newItem(job, "email"),
+      ...(hash ? { previewHash: hash } : {}),
+    });
+  }
   for (const job of whatsappJobs) items.push(newItem(job, "whatsapp"));
 
   if (items.length === 0) throw new BatchError("nothing selected to send");
 
-  const delaySeconds = request.delaySeconds ?? mail.sendDelaySeconds();
+  const delaySeconds = request.delaySeconds ?? mail.sendDelaySeconds(env);
   const toSend = items.filter((item) => item.status === "pending").length;
   return register({
     kind: "send",
-    dryRun: request.dryRun,
+    profileId: DEFAULT_PROFILE_ID,
+    account,
+    env,
+    dryRun: false,
+    delaySeconds,
+    etaSeconds: Math.max(1, toSend * 2 + Math.max(0, toSend - 1) * delaySeconds),
+    items,
+  });
+}
+
+export async function startCompanySendBatch(request: CompanySendBatchRequest): Promise<Batch> {
+  const profile = assertProfileExists(request.profileId);
+  if (profile.type !== "company") {
+    throw new BatchError(`Profile "${profile.id}" is not a company profile`);
+  }
+  const profileId = profile.id;
+  const env = request.env ?? process.env;
+  const companyData = await readCompanyData(profileId);
+  const mailbox = mail.companyMailboxStatus(companyData.company.mailboxId, env);
+  if (!mailbox.ok || !mailbox.id) {
+    throw new BatchError(mailbox.problem ?? "Company mailbox is not configured.");
+  }
+
+  if (!request.dryRun) {
+    if (request.confirm !== true) {
+      throw new BatchError("Explicit confirmation (confirm: true) is required before sending.");
+    }
+    await ensureCompanySendReady(mailbox.id, profileId, {
+      env,
+      ensureFresh: request.ensureFresh,
+    });
+  }
+
+  // Deduplicate targets by jobId while preserving user order.
+  const uniqueTargets: Array<{ jobId: string; previewHash?: string }> = [];
+  const seenIds = new Set<string>();
+  for (const target of request.targets) {
+    if (!target.jobId || seenIds.has(target.jobId)) continue;
+    seenIds.add(target.jobId);
+    uniqueTargets.push(target);
+  }
+
+  const all = await store.load(profileId);
+  const jobs = new Map(all.map((job) => [job.id, job]));
+  const items: BatchItem[] = [];
+  const now = new Date().toISOString();
+  const skip = (job: JobRecord, detail: string) =>
+    items.push({ ...newItem(job, "email"), status: "skipped", detail, finishedAt: now });
+
+  interface Candidate {
+    target: { jobId: string; previewHash?: string };
+    job: JobRecord;
+    prepared: Awaited<ReturnType<typeof prepareCompanySend>> extends infer R
+      ? R extends { ok: true; prepared: infer P }
+        ? P
+        : never
+      : never;
+  }
+
+  const candidates: Candidate[] = [];
+  for (const target of uniqueTargets) {
+    const job = jobs.get(target.jobId);
+    if (!job) {
+      items.push({
+        jobId: target.jobId,
+        label: target.jobId,
+        kind: "email",
+        status: "skipped",
+        detail: "not found in this profile",
+        finishedAt: now,
+      });
+      continue;
+    }
+
+    const prep = await prepareCompanySend(job, profileId, { companyData, env });
+    if (!prep.ok) {
+      skip(job, prep.reason);
+      continue;
+    }
+
+    const block = await checkCompanySendBlock(job, prep.prepared.message, profileId, {
+      allJobs: all,
+      env,
+      checkDailyLimit: false,
+    });
+    if (block) {
+      skip(job, block.reason);
+      continue;
+    }
+
+    candidates.push({ target, job, prepared: prep.prepared });
+  }
+
+  // Enforce one email per recipient address per batch (on by default).
+  const dedupe = request.oneEmailPerAddress !== false;
+  const survivors: Candidate[] = [];
+  const seenAddresses = new Map<string, string>();
+  for (const candidate of candidates) {
+    const addrKey = candidate.prepared.message.to.trim().toLowerCase();
+    const firstLabel = seenAddresses.get(addrKey);
+    if (dedupe && firstLabel !== undefined) {
+      skip(
+        candidate.job,
+        `held back — another selected lead shares ${candidate.prepared.message.to}; only one email per address per batch (sending "${firstLabel}")`,
+      );
+      continue;
+    }
+    const label = jobLabel(candidate.job);
+    seenAddresses.set(addrKey, label);
+    survivors.push(candidate);
+  }
+
+  const limit = dailyLimit(env, mailbox.id);
+  const usedToday = await sentToday(mailbox.id);
+  let remaining = Math.max(0, limit - usedToday);
+
+  for (const { target, job, prepared } of survivors) {
+    const { message, previewHash } = prepared;
+    if (remaining <= 0) {
+      skip(
+        job,
+        `today's limit of ${limit} emails for mailbox ${mailbox.id} is used up — send the rest tomorrow`,
+      );
+      continue;
+    }
+
+    if (request.dryRun) {
+      remaining--;
+      items.push({
+        ...newItem(job, "email"),
+        status: "skipped",
+        wouldSend: true,
+        detail: `dry run — would send to ${message.to}`,
+        to: message.to,
+        from: message.from,
+        subject: message.subject,
+        body: message.text,
+        account: message.account,
+        previewHash,
+        finishedAt: now,
+      });
+      continue;
+    }
+
+    if (!target.previewHash) {
+      items.push({
+        ...newItem(job, "email"),
+        status: "failed",
+        detail: "refused — preview hash required; preview the batch before sending",
+        to: message.to,
+        from: message.from,
+        subject: message.subject,
+        account: message.account,
+        finishedAt: now,
+      });
+      continue;
+    }
+
+    if (target.previewHash !== previewHash) {
+      items.push({
+        ...newItem(job, "email"),
+        status: "failed",
+        detail: "refused — draft or recipient changed after review; preview again before sending",
+        to: message.to,
+        from: message.from,
+        subject: message.subject,
+        account: message.account,
+        finishedAt: now,
+      });
+      continue;
+    }
+
+    remaining--;
+    items.push({
+      ...newItem(job, "email"),
+      to: message.to,
+      from: message.from,
+      subject: message.subject,
+      body: message.text,
+      account: message.account,
+      previewHash,
+    });
+  }
+
+  if (items.length === 0) throw new BatchError("nothing selected to send");
+
+  const rawDelay = request.delaySeconds ?? mail.sendDelaySeconds(env);
+  const delaySeconds = Number.isFinite(rawDelay) && rawDelay >= 0 ? rawDelay : mail.sendDelaySeconds(env);
+
+  if (request.dryRun) {
+    return registerResolvedBatch(
+      {
+        kind: "send",
+        profileId,
+        dryRun: true,
+        delaySeconds,
+        etaSeconds: 0,
+        items,
+      },
+      false,
+    );
+  }
+
+  const toSend = items.filter((item) => item.status === "pending").length;
+  if (toSend === 0) {
+    return registerResolvedBatch(
+      {
+        kind: "send",
+        profileId,
+        dryRun: false,
+        delaySeconds,
+        etaSeconds: 0,
+        items,
+      },
+      true,
+    );
+  }
+
+  return register({
+    kind: "send",
+    profileId,
+    companyProfile: true,
+    account: mailbox.id,
+    env,
+    dryRun: false,
     delaySeconds,
     etaSeconds: Math.max(1, toSend * 2 + Math.max(0, toSend - 1) * delaySeconds),
     items,
@@ -381,21 +816,48 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
 }
 
 export async function startDraftBatch(request: DraftRequest): Promise<Batch> {
-  // The CV comes before everything; see requireCv.
-  await requireCv("write letters");
+  const profileId = request.profileId ?? DEFAULT_PROFILE_ID;
+  const profileRecord = profileId === DEFAULT_PROFILE_ID ? undefined : assertProfileExists(profileId);
+  const companyProfile = profileRecord?.type === "company";
 
-  const jobs = new Map((await store.load()).map((job) => [job.id, job]));
-  const fields = request.fields ?? defaultFields();
+  const uniqueIds = [...new Set(request.jobIds.filter((id) => typeof id === "string" && id.trim() !== ""))];
+  if (uniqueIds.length > MAX_DRAFT_BATCH_SIZE) {
+    throw new BatchError(`at most ${MAX_DRAFT_BATCH_SIZE} jobs can be drafted in one batch`);
+  }
+
+  if (companyProfile) {
+    const { company } = await readCompanyData(profileId);
+    const missing = missingCompanyDraftFields(company);
+    if (missing.length > 0) {
+      throw new BatchError(
+        `missing required company profile fields: ${missing.join(", ")}. Fill them in under Company before drafting.`,
+      );
+    }
+  } else {
+    // The CV comes before everything; see requireCv.
+    await requireCv("write letters");
+  }
+
+  const jobs = new Map((await store.load(profileId)).map((job) => [job.id, job]));
+  const fields = companyProfile ? undefined : (request.fields ?? defaultFields());
   const items: BatchItem[] = [];
   const wanted =
-    request.scope === "sendable"
-      ? await sendableSubset(request.jobIds.map((id) => jobs.get(id)).filter(isJob))
-      : request.jobIds;
+    !companyProfile && request.scope === "sendable"
+      ? await sendableSubset(uniqueIds.map((id) => jobs.get(id)).filter(isJob))
+      : uniqueIds;
 
+  const personal = companyProfile ? undefined : await Promise.all([loadProfile(), loadPreferences()]);
   for (const id of wanted) {
     const job = jobs.get(id);
     if (!job) continue;
-    if (!request.force && (await readDraft(id))) {
+    // In a bulk run for personal profile, don't spend a letter on a job you are ruled out of.
+    // One you pick alone is yours to decide.
+    const blockers = personal && wanted.length > 1 ? matchJob(job, personal[0].cv, personal[1]).blockers : [];
+    if (blockers.length > 0) {
+      items.push({ ...newItem(job, "draft"), status: "skipped", detail: blockers.join("; "), finishedAt: new Date().toISOString() });
+      continue;
+    }
+    if (!request.force && (await readDraft(id, profileId))) {
       items.push({
         ...newItem(job, "draft"),
         status: "skipped",
@@ -412,12 +874,15 @@ export async function startDraftBatch(request: DraftRequest): Promise<Batch> {
   const todo = items.filter((item) => item.status === "pending").length;
   return register({
     kind: "draft",
+    profileId,
+    companyProfile,
     dryRun: false,
     delaySeconds: 0,
-    etaSeconds: Math.max(1, todo * (await secondsPerDraft(fields))),
+    etaSeconds: Math.max(1, todo * (await secondsPerDraft(fields ?? ["email"]))),
     items,
     fields,
-    force: request.force,
+    force: request.force === true,
+    draftRunner: request.draftRunner,
   });
 }
 
@@ -427,12 +892,17 @@ function newItem(job: JobRecord, kind: ItemKind): BatchItem {
 
 interface RegisterOptions {
   kind: BatchKind;
+  profileId?: string;
+  companyProfile?: boolean;
   dryRun: boolean;
   delaySeconds: number;
   etaSeconds: number;
   items: BatchItem[];
   fields?: DraftField[];
   force?: boolean;
+  account?: string;
+  env?: NodeJS.ProcessEnv;
+  draftRunner?: (job: JobRecord, options: DraftOptions) => Promise<DraftResult>;
 }
 
 /** The run in progress, if any. */
@@ -461,6 +931,29 @@ export class BatchBusyError extends BatchError {
   }
 }
 
+function registerResolvedBatch(
+  options: Pick<RegisterOptions, "kind" | "profileId" | "dryRun" | "delaySeconds" | "etaSeconds" | "items">,
+  persistHistory: boolean,
+): Batch {
+  const now = new Date().toISOString();
+  const batch: Batch = {
+    id: randomUUID(),
+    kind: options.kind,
+    profileId: options.profileId ?? DEFAULT_PROFILE_ID,
+    createdAt: now,
+    finishedAt: now,
+    status: "done",
+    dryRun: options.dryRun,
+    delaySeconds: options.delaySeconds,
+    etaSeconds: options.etaSeconds,
+    items: options.items,
+  };
+  live.set(batch.id, { batch, listeners: new Set(), cancelled: false });
+  if (persistHistory) void persist(batch);
+  setTimeout(() => live.delete(batch.id), 60_000).unref?.();
+  return batch;
+}
+
 function register(options: RegisterOptions): Batch {
   // One run at a time. A double-click on "Draft the undrafted" started two runs
   // over the same jobs: each drafted every job, each overwrote the other, and
@@ -473,6 +966,7 @@ function register(options: RegisterOptions): Batch {
   const batch: Batch = {
     id: randomUUID(),
     kind: options.kind,
+    profileId: options.profileId ?? DEFAULT_PROFILE_ID,
     createdAt: new Date().toISOString(),
     status: "running",
     dryRun: options.dryRun,
@@ -499,7 +993,7 @@ async function run(id: string, options: RegisterOptions): Promise<void> {
     batch.items.some((item) => item.kind === "email" && item.status === "pending");
   if (needsSmtp) {
     try {
-      await mail.verifyConnection();
+      await mail.verifyConnection(options.account, options.env);
     } catch (error) {
       for (const item of batch.items) {
         if (item.kind === "email" && item.status === "pending") {
@@ -527,7 +1021,8 @@ async function run(id: string, options: RegisterOptions): Promise<void> {
     item.status = "running";
     publish(id);
 
-    const job = await store.get(item.jobId);
+    const owner = batchOwner(batch);
+    const job = await store.get(item.jobId, owner);
     if (!job) {
       finishItem(item, "skipped", "the job was removed from the tracker");
       publish(id);
@@ -535,31 +1030,45 @@ async function run(id: string, options: RegisterOptions): Promise<void> {
     }
 
     let outcome: ItemStatus = "failed";
+    let stopReason: string | undefined;
     try {
-      outcome =
-        item.kind === "draft"
-          ? await runDraftItem(job, item, options)
-          : await runSendItem(job, item, batch.dryRun);
+      if (item.kind === "draft") {
+        outcome = await runDraftItem(job, item, options);
+      } else if (options.companyProfile && item.kind === "email") {
+        const res = await runCompanySendItem(job, item, options);
+        outcome = res.status;
+        stopReason = res.stopReason;
+      } else {
+        const res = await runSendItem(job, item, batch.dryRun, options.account, options.env);
+        outcome = res.status;
+        stopReason = res.stopReason;
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       finishItem(item, "failed", reason);
       if (item.kind !== "draft" && !batch.dryRun) {
-        await store.update(job.id, { lastError: reason });
+        await store.update(job.id, { lastError: reason }, owner);
+      }
+      if (item.kind !== "draft" && !batch.dryRun && isSmtpAuthFailure(error)) {
+        stopReason = `stopped — SMTP login failed: ${reason}`;
       }
     }
     publish(id);
+
+    if (stopReason) {
+      for (const rest of batch.items) {
+        if (rest.status === "pending") {
+          finishItem(rest, "skipped", stopReason);
+        }
+      }
+      break;
+    }
 
     // Only a real send needs pacing; drafting is already the slow part and
     // skips/failures contacted nobody.
     const isLast = index === batch.items.length - 1;
     const pace =
-      batch.kind === "send"
-        ? batch.dryRun
-          ? Math.min(batch.delaySeconds, 1)
-          : outcome === "sent"
-            ? batch.delaySeconds
-            : 0
-        : 0;
+      batch.kind === "send" && !batch.dryRun && outcome === "sent" ? batch.delaySeconds : 0;
     if (!isLast && pace > 0) await sleep(pace * 1000);
   }
 
@@ -576,36 +1085,102 @@ async function runDraftItem(
   item: BatchItem,
   options: RegisterOptions,
 ): Promise<ItemStatus> {
+  const profileId = options.profileId ?? DEFAULT_PROFILE_ID;
+  const isCompany = options.companyProfile === true;
+  const runner = options.draftRunner ?? draftJob;
   // Timed so the ETA can stop being arithmetic and start being a measurement of this machine.
   const startedAt = Date.now();
-  const result = await draftJob(job, {
-    force: options.force ?? true,
-    fields: options.fields,
+  const result = await runner(job, {
+    force: options.force === true,
+    fields: isCompany ? undefined : options.fields,
+    profileId,
   });
+  if (result.cached) {
+    finishItem(item, "skipped", "already drafted — use Redraft to regenerate");
+    return "skipped";
+  }
   // A cached draft returns instantly and is filtered out by the recorder's floor.
-  if (!result.cached) await recordDraftSeconds((Date.now() - startedAt) / 1000);
-  if (job.status === "NEW") await store.update(job.id, { status: "DRAFTED" });
+  if (!isCompany) await recordDraftSeconds((Date.now() - startedAt) / 1000);
+  if (job.status === "NEW") await store.update(job.id, { status: "DRAFTED" }, profileId);
   const by = result.draft.generatedBy;
   const skipped = result.attempts.map((a) => a.provider).join(", ");
   finishItem(item, "sent", `${by}${result.draft.model ? ` (${result.draft.model})` : ""}${skipped ? ` — skipped ${skipped}` : ""}`);
   return "sent";
 }
 
+async function runCompanySendItem(
+  job: JobRecord,
+  item: BatchItem,
+  options: RegisterOptions,
+): Promise<{ status: ItemStatus; stopReason?: string }> {
+  const profileId = options.profileId!;
+  const env = options.env ?? process.env;
+  const companyData = await readCompanyData(profileId);
+  const prep = await prepareCompanySend(job, profileId, { companyData, env });
+  if (!prep.ok) {
+    finishItem(item, "failed", prep.reason);
+    await store.update(job.id, { lastError: prep.reason }, profileId);
+    return { status: "failed" };
+  }
+
+  const { prepared } = prep;
+  if (!item.previewHash || prepared.previewHash !== item.previewHash) {
+    const reason = "refused — draft or recipient changed after review; preview again before sending";
+    finishItem(item, "failed", reason);
+    return { status: "failed" };
+  }
+
+  const block = await checkCompanySendBlock(job, prepared.message, profileId, {
+    allJobs: await store.load(profileId),
+    env,
+  });
+  if (block) {
+    finishItem(item, "skipped", block.reason);
+    return block.isDailyLimit ? { status: "skipped", stopReason: block.reason } : { status: "skipped" };
+  }
+
+  try {
+    const sent = await reserveAndSendCompany(prepared, {
+      env,
+      expectedPreviewHash: item.previewHash,
+    });
+    finishItem(item, "sent", sent.messageId);
+    return { status: "sent" };
+  } catch (error) {
+    if (error instanceof CompanySendError) {
+      if (error.isDailyLimit) {
+        finishItem(item, "skipped", error.message);
+        return { status: "skipped", stopReason: error.message };
+      }
+      finishItem(item, "failed", error.message);
+      if (error.isSmtpAuthError) {
+        return { status: "failed", stopReason: `stopped — SMTP login failed: ${error.message}` };
+      }
+      return { status: "failed" };
+    }
+    throw error;
+  }
+}
+
 async function runSendItem(
   job: JobRecord,
   item: BatchItem,
   dryRun: boolean,
-): Promise<ItemStatus> {
-  if (item.kind === "followup") return sendFollowUpItem(job, item, dryRun);
+  account?: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ status: ItemStatus; stopReason?: string }> {
+  if (item.kind === "followup") {
+    return { status: await sendFollowUpItem(job, item, dryRun, account) };
+  }
 
   const draft = await readDraft(job.id);
   if (!draft) {
     finishItem(item, "skipped", "no draft — generate one first");
-    return "skipped";
+    return { status: "skipped" };
   }
   return item.kind === "email"
-    ? sendEmailItem(job, draft, item, dryRun)
-    : sendWhatsAppItem(job, draft, item, dryRun);
+    ? sendEmailItem(job, draft, item, dryRun, account, env)
+    : { status: await sendWhatsAppItem(job, draft, item, dryRun) };
 }
 
 /**
@@ -619,10 +1194,21 @@ async function sendFollowUpItem(
   job: JobRecord,
   item: BatchItem,
   dryRun: boolean,
+  account?: string,
 ): Promise<ItemStatus> {
   const days = job.sentAt
     ? Math.floor((Date.now() - Date.parse(job.sentAt)) / 86_400_000)
     : 0;
+  const suppressed = dryRun ? undefined : suppression.blockReason(job.contactEmail);
+  if (suppressed) {
+    finishItem(item, "skipped", suppressed);
+    return "skipped";
+  }
+  const limit = dryRun ? undefined : await dailyLimitReason(account ?? job.sentFrom ?? "1");
+  if (limit) {
+    finishItem(item, "skipped", limit);
+    return "skipped";
+  }
   const nudge = await followup.compose(job, days);
   const message = await mail.prepare(job, {
     subject: nudge.subject,
@@ -630,12 +1216,30 @@ async function sendFollowUpItem(
     coverLetter: "",
     generatedBy: "template",
     generatedAt: new Date().toISOString(),
-  });
+  }, account ?? job.sentFrom);
   if (dryRun) {
     finishItem(item, "skipped", `dry run — would follow up with ${message.to}`);
     return "skipped";
   }
-  const messageId = await mail.send(message);
+  const reservation = reserveSend({
+    mailboxId: message.account,
+    profileId: "me",
+    address: message.to,
+    jobId: job.id,
+    skipCooldown: true,
+  });
+  if (!reservation.ok) {
+    finishItem(item, "skipped", reservation.reason);
+    return "skipped";
+  }
+  let messageId: string;
+  try {
+    messageId = await mail.send(message);
+  } catch (error) {
+    releaseReservation(reservation.reservation.id, (error as Error).message);
+    throw error;
+  }
+  commitReservation(reservation.reservation.id);
   await store.update(job.id, { followUpSentAt: new Date().toISOString(), lastError: undefined });
   finishItem(item, "sent", `follow-up after ${days} days — ${messageId}`);
   return "sent";
@@ -647,9 +1251,15 @@ async function sendFollowUpItem(
  * Paced like any other send, and refused while another run is going, because it
  * goes to real people exactly as the first application did.
  */
-export async function startFollowUpBatch(request: { dryRun: boolean; delaySeconds?: number }): Promise<Batch> {
-  if (!request.dryRun && !mail.sendingAllowed()) {
+export async function startFollowUpBatch(request: { dryRun: boolean; delaySeconds?: number; account?: string }): Promise<Batch> {
+  if (!request.dryRun && !mail.sendingAllowed(process.env, request.account)) {
     throw new BatchError("ALLOW_SEND is not set to 1 in .env — refusing to send");
+  }
+  // Look for replies first, so nobody who answered gets chased.
+  if (!request.dryRun) {
+    await inbox.ensureFresh().catch((error: Error) => {
+      throw new BatchError(`could not check for replies, so no follow-ups were sent: ${error.message}`);
+    });
   }
   const due = await followup.candidates();
   if (due.length === 0) {
@@ -664,6 +1274,8 @@ export async function startFollowUpBatch(request: { dryRun: boolean; delaySecond
   const items = due.map(({ job }) => newItem(job, "followup"));
   return register({
     kind: "send",
+    profileId: DEFAULT_PROFILE_ID,
+    account: request.account,
     dryRun: request.dryRun,
     delaySeconds,
     // The nudge itself is instant unless FOLLOW_UP_MODEL=1, so the pacing is the cost.
@@ -680,21 +1292,67 @@ async function sendEmailItem(
   draft: Draft,
   item: BatchItem,
   dryRun: boolean,
-): Promise<ItemStatus> {
-  const message = await mail.prepare(job, draft);
+  account?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ status: ItemStatus; stopReason?: string }> {
+  const suppressed = dryRun ? undefined : suppression.blockReason(job.contactEmail);
+  if (suppressed) {
+    finishItem(item, "skipped", suppressed);
+    return { status: "skipped" };
+  }
+  const block = dryRun
+    ? undefined
+    : ((await applicationBlock(job, await store.load())) ?? (await dailyLimitReason(account ?? "1", env)));
+  // The per-address wait is decided for the whole run when it starts; here only what is final.
+  if (block && (job.sentAt || block.startsWith("today") || block.includes("suppression list"))) {
+    finishItem(item, "skipped", block);
+    return isDailyLimitError(block)
+      ? { status: "skipped", stopReason: block }
+      : { status: "skipped" };
+  }
+  const message = await mail.prepare(job, draft, account);
+  if (!dryRun && item.previewHash) {
+    const currentHash = mail.messageHash(message, DEFAULT_PROFILE_ID, job.id);
+    if (currentHash !== item.previewHash) {
+      finishItem(
+        item,
+        "failed",
+        "refused — draft or recipient changed after review; preview again before sending",
+      );
+      return { status: "failed" };
+    }
+  }
   if (dryRun) {
     finishItem(item, "skipped", `dry run — would send to ${message.to}`);
-    return "skipped";
+    return { status: "skipped" };
   }
-  const messageId = await mail.send(message);
+  const reservation = reserveSend({
+    mailboxId: message.account,
+    profileId: "me",
+    address: message.to,
+    jobId: job.id,
+    limit: dailyLimit(env, message.account),
+    cooldownDays: addressCooldownDays(env),
+  });
+  if (!reservation.ok) {
+    finishItem(item, "skipped", reservation.reason);
+    return isDailyLimitError(reservation.reason)
+      ? { status: "skipped", stopReason: reservation.reason }
+      : { status: "skipped" };
+  }
+  let messageId: string;
+  try {
+    messageId = await mail.send(message);
+  } catch (error) {
+    releaseReservation(reservation.reservation.id, (error as Error).message);
+    throw error;
+  }
   const sentAt = new Date().toISOString();
-  await store.update(job.id, { status: "SENT", sentAt, lastError: undefined });
-  // After the message is accepted, and to a store that outlives the job record — this
-  // is what keeps the promise not to write to the same recruiter twice even after the
-  // job has been deleted.
-  await sentlog.record(message.to, sentAt);
+  // Commits send_events AND updates the shared sent_addresses ledger atomically.
+  commitReservation(reservation.reservation.id, sentAt);
+  await store.update(job.id, { status: "SENT", sentAt, sentFrom: message.account, lastError: undefined });
   finishItem(item, "sent", messageId);
-  return "sent";
+  return { status: "sent" };
 }
 
 async function sendWhatsAppItem(

@@ -1,0 +1,10 @@
+{
+  "remote": true,
+  "relocate": false,
+  "fetchAt": "09:00",
+  "country": "India",
+  "cities": [
+    "Thane"
+  ],
+  "confirmed": true
+}

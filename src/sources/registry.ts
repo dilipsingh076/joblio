@@ -1,9 +1,11 @@
+import { classifyRelevance, type RelevanceResult } from "../../shared/relevance.js";
 import { adzunaSource } from "./adzuna.js";
 import { alertsSource } from "./alerts.js";
 import { atsSource } from "./ats.js";
 import { feedsSource } from "./feeds.js";
 import { hnSource } from "./hnsource.js";
 import { importedSource } from "./imported.js";
+import { linkedinSource } from "./linkedin.js";
 import { assessAll } from "../fit.js";
 import type { FetchOptions, JobSource, SourceListing } from "./types.js";
 
@@ -22,6 +24,8 @@ export const SOURCES: JobSource[] = [
   feedsSource,
   importedSource,
   alertsSource,
+  // Needs a connected LinkedIn account; inert, with a note, until then.
+  linkedinSource,
   // Last because it is the only one needing setup; an unconfigured source returns
   // nothing and a note rather than an error, so its position costs nothing.
   adzunaSource,
@@ -36,8 +40,10 @@ export interface RankedListing extends SourceListing {
   score: number;
   /** The CV words behind the score, so a ranking can be argued with. */
   matched: string[];
-  /** True when nothing in the CV supports this role at all. */
+  /** True when nothing in the CV supports this role at all, or the role is clearly off-field. */
   unrelated: boolean;
+  /** Deterministic service/industry classification for the listing. */
+  relevance?: RelevanceResult;
   /** Every source that carried this same listing. */
   seenIn: string[];
 }
@@ -47,6 +53,8 @@ export interface MergedResult {
   notes: string[];
   perSource: Array<{ key: string; label: string; found: number; kept: number; error?: string }>;
   duplicates: number;
+  /** Count of merged listings marked clearly off-field by the deterministic classifier. */
+  skippedOffField: number;
 }
 
 /**
@@ -184,10 +192,22 @@ export function rank(listings: SourceListing[], cv: string): RankedListing[] {
  */
 export async function fetchSources(
   keys: string[],
-  options: FetchOptions & { cv?: string; freshOnly?: boolean } = {},
+  options: FetchOptions & { cv?: string; freshOnly?: boolean; sources?: JobSource[] } = {},
 ): Promise<MergedResult> {
-  const asked = keys.length > 0 ? SOURCES.filter((s) => keys.includes(s.key)) : SOURCES;
+  const pool = options.sources ?? SOURCES;
+  const asked =
+    keys.length > 0
+      ? pool.filter((s) => keys.includes(s.key))
+      : pool.filter((s) => s.key !== "linkedin" || process.env.LINKEDIN_AUTOFETCH?.trim() === "1");
   const notes: string[] = [];
+  /**
+   * LinkedIn is searched only when asked for by name (`--source linkedin`, or ticked in the UI).
+   * "Every source" also means the timer that runs every few hours, and searching LinkedIn as the
+   * user on a timer, unseen, is exactly the pattern that gets accounts restricted.
+   */
+  if (keys.length === 0 && !asked.some((s) => s.key === "linkedin")) {
+    notes.push("linkedin: skipped unless asked for (--source linkedin), or set LINKEDIN_AUTOFETCH=1");
+  }
 
   /**
    * A mailbox is never opened without being asked for.
@@ -266,10 +286,25 @@ export async function fetchSources(
   }
 
   const merged = [...byId.values()];
+  const relevanceById = new Map<string, RelevanceResult>();
+  let skippedOffField = 0;
+  for (const listing of merged) {
+    const relevance = classifyRelevance(listing);
+    relevanceById.set(listing.id, relevance);
+    if (!relevance.relevant) skippedOffField++;
+  }
+
   const ranked = options.cv ? rank(merged, options.cv) : merged;
-  // Ranking loses seenIn if it rebuilds the objects, so carry it across.
+  // Ranking loses seenIn/relevance if it rebuilds the objects, so carry them across.
   const seen = new Map(merged.map((l) => [l.id, l.seenIn]));
-  for (const listing of ranked) listing.seenIn = seen.get(listing.id) ?? listing.seenIn;
+  for (const listing of ranked) {
+    listing.seenIn = seen.get(listing.id) ?? listing.seenIn;
+    const relevance = relevanceById.get(listing.id);
+    if (relevance) {
+      listing.relevance = relevance;
+      if (!relevance.relevant) listing.unrelated = true;
+    }
+  }
 
   if (options.cv) {
     /**
@@ -291,12 +326,42 @@ export async function fetchSources(
       options.cv,
     );
     for (const listing of ranked) {
-      listing.unrelated = fits.get(listing.id)?.likelyMismatch ?? listing.unrelated;
+      const offField = listing.relevance?.relevant === false;
+      listing.unrelated = offField || (fits.get(listing.id)?.likelyMismatch ?? listing.unrelated);
     }
     // In-field first, then by score. An out-of-field role is still listed — it is
     // not this tool's place to hide a job — but it is never at the top.
     ranked.sort((a, b) => Number(a.unrelated) - Number(b.unrelated) || b.score - a.score);
+  } else {
+    ranked.sort((a, b) => Number(a.unrelated) - Number(b.unrelated));
   }
 
-  return { listings: ranked, notes, perSource, duplicates };
+  if (skippedOffField > 0) {
+    notes.push(`Skipped ${skippedOffField} clearly off-field listing(s)`);
+  }
+
+  return { listings: ranked, notes, perSource, duplicates, skippedOffField };
+}
+
+/** Splits merged listings into savable ones (never clearly off-field) and skipped count. */
+export function partitionRelevantListings(
+  listings: RankedListing[],
+  options: { includeCvMismatch?: boolean } = {},
+): { savable: RankedListing[]; skippedOffField: number } {
+  let skippedOffField = 0;
+  const savable: RankedListing[] = [];
+  for (const listing of listings) {
+    const offField = listing.relevance
+      ? !listing.relevance.relevant
+      : !classifyRelevance(listing).relevant;
+    if (offField) {
+      skippedOffField++;
+      continue;
+    }
+    if (!options.includeCvMismatch && listing.unrelated) {
+      continue;
+    }
+    savable.push(listing);
+  }
+  return { savable, skippedOffField };
 }

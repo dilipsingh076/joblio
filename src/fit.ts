@@ -2,6 +2,8 @@ import { loadProfile } from "./profile.js";
 import { loadSnippets } from "./snippets.js";
 import type { JobRecord } from "./types.js";
 import { assessFit as assess, rankByFit, type Fit } from "../shared/fit.js";
+import { matchJob, type LocationVerdict } from "../shared/match.js";
+import { loadPreferences } from "./preferences.js";
 
 /**
  * The tracker's door to the in-field gate, which now lives in shared/fit.ts.
@@ -58,17 +60,44 @@ export async function assessAll(
  * "developer" barely does — which is what separates a React role from an Android one when both are
  * titled "Senior Engineer".
  */
-export async function rankAll(
-  jobs: JobRecord[],
-  cvOverride?: string,
-): Promise<Map<string, Fit & { score: number; matched: string[] }>> {
+/**
+ * What the UI and autopilot read for each job.
+ *
+ * `score` is a real 0–99 percentage from shared/match.ts (skills the listing asks for that the CV
+ * has, role fit, location), with the reasons behind it. `raw` keeps the old word-overlap number,
+ * which still orders the fetch registry.
+ */
+export type RankedFit = Fit & {
+  score: number;
+  raw: number;
+  matched: string[];
+  missing: string[];
+  reasons: string[];
+  location: LocationVerdict;
+  blockers: string[];
+};
+
+export async function rankAll(jobs: JobRecord[], cvOverride?: string): Promise<Map<string, RankedFit>> {
   const cv = await cvText(cvOverride);
   const snippets = await loadSnippets();
+  const prefs = await loadPreferences();
   const ranked = rankByFit(jobs, cv, snippets);
 
-  const result = new Map<string, Fit & { score: number; matched: string[] }>();
+  const result = new Map<string, RankedFit>();
   for (const entry of ranked) {
-    result.set(entry.item.id, { ...entry.fit, score: entry.score, matched: entry.matched });
+    const match = matchJob(entry.item, cv, prefs);
+    result.set(entry.item.id, {
+      ...entry.fit,
+      // A role the old check already called out of field cannot score high on skills alone.
+      likelyMismatch: entry.fit.likelyMismatch || !match.inField,
+      score: entry.fit.likelyMismatch ? Math.min(match.percent, 30) : match.percent,
+      raw: entry.score,
+      matched: match.matched,
+      missing: match.missing,
+      reasons: match.reasons,
+      location: match.location,
+      blockers: match.blockers,
+    });
   }
   return result;
 }

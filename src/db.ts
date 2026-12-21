@@ -1,0 +1,303 @@
+import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { dataDir } from "./paths.js";
+import type { JobRecord, Status } from "./types.js";
+
+/**
+ * The database: one SQLite file, built into Node, on this machine.
+ *
+ * Jobs used to be a JSON array rewritten whole on every change, safe only inside
+ * one process. SQLite gives transactions that hold across the server and the CLI,
+ * and changes one row at a time.
+ */
+
+export const DEFAULT_PROFILE_ID = "me";
+
+/** Tracking fields stored per profile in `applications` rather than on `jobs`. */
+export const TRACKING_FIELDS = [
+  "status",
+  "sentAt",
+  "whatsappSentAt",
+  "lastError",
+  "repliedAt",
+  "bouncedAt",
+  "followUpSentAt",
+  "appliedVia",
+  "sentFrom",
+  "replyAt",
+  "replyText",
+  "replyKind",
+  "replyKindByUser",
+  "replyUid",
+  "replyFolder",
+  "replySubject",
+  "replyFrom",
+  "bounceUid",
+  "bounceFolder",
+  "optedOutAt",
+  "stage",
+  "nextAction",
+  "nextActionAt",
+  "contactEmailOverride",
+] as const satisfies readonly (keyof JobRecord)[];
+
+const TRACKING_FIELD_SET = new Set<string>(TRACKING_FIELDS);
+
+const open = new Map<string, DatabaseSync>();
+
+const SCHEMA = `
+  CREATE TABLE IF NOT EXISTS jobs (
+    -- applications is the truth for status and sent_at; these legacy columns are stale and nothing may read them.
+    id TEXT PRIMARY KEY, status TEXT NOT NULL, company TEXT, email TEXT,
+    source TEXT, added_at TEXT, sent_at TEXT, data TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
+  CREATE INDEX IF NOT EXISTS jobs_email ON jobs(email);
+  CREATE TABLE IF NOT EXISTS deleted_jobs (id TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS sent_addresses (address TEXT PRIMARY KEY, last_sent_at TEXT NOT NULL, count INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+`;
+
+const REMOVED_SOURCES_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS removed_sources (
+    profile_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (profile_id, job_id)
+  );
+`;
+
+const SEND_SAFETY_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS send_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mailbox_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    address TEXT NOT NULL,
+    job_id TEXT,
+    day TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('reserved', 'sent', 'failed')),
+    error TEXT,
+    created_at TEXT NOT NULL,
+    sent_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS send_events_mailbox_day ON send_events(mailbox_id, day, status);
+  CREATE INDEX IF NOT EXISTS send_events_address_status ON send_events(address, status);
+  CREATE TABLE IF NOT EXISTS suppressed_addresses (
+    address TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    source TEXT NOT NULL,
+    profile_id TEXT,
+    added_at TEXT NOT NULL
+  );
+`;
+
+const PROFILES_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS profiles (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL CHECK (type IN ('person', 'company')),
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS applications (
+    profile_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    sent_at TEXT,
+    data TEXT NOT NULL,
+    PRIMARY KEY (profile_id, job_id)
+  );
+  CREATE INDEX IF NOT EXISTS applications_profile_status ON applications(profile_id, status);
+  CREATE INDEX IF NOT EXISTS applications_job ON applications(job_id);
+  CREATE TABLE IF NOT EXISTS hidden_jobs (
+    profile_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    PRIMARY KEY (profile_id, job_id)
+  );
+  ${REMOVED_SOURCES_SCHEMA}
+`;
+
+/** Runs `task` as one all-or-nothing write. */
+export function transaction<T>(db: DatabaseSync, task: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = task();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+/** Splits a JobRecord into static job fields and per-profile tracking fields. */
+export function splitJobRecord(record: Record<string, unknown>): {
+  job: Record<string, unknown>;
+  tracking: Record<string, unknown>;
+} {
+  const job: Record<string, unknown> = {};
+  const tracking: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (value === undefined) continue;
+    if (TRACKING_FIELD_SET.has(key)) tracking[key] = value;
+    else job[key] = value;
+  }
+  return { job, tracking };
+}
+
+/** Rebuilds a JobRecord from its `jobs.data` JSON and optional `applications` row. */
+export function mergeJobRecord(
+  jobData: string,
+  appStatus: string | null,
+  appData: string | null,
+): JobRecord {
+  const base = JSON.parse(jobData) as Record<string, unknown>;
+  const app = appData ? (JSON.parse(appData) as Record<string, unknown>) : {};
+  const status = (appStatus ?? app.status ?? base.status ?? "NEW") as Status;
+  const merged: Record<string, unknown> = { ...base, ...app, id: base.id, status };
+  if (typeof app.contactEmailOverride === "string") {
+    const override = app.contactEmailOverride.trim();
+    if (override) merged.contactEmail = override;
+    else delete merged.contactEmail;
+  }
+  return merged as unknown as JobRecord;
+}
+
+export function putJob(db: DatabaseSync, job: { id: string; status: string; company?: string; contactEmail?: string; source?: string; addedAt?: string; sentAt?: string }): void {
+  db.prepare(
+    `INSERT INTO jobs (id, status, company, email, source, added_at, sent_at, data) VALUES (?,?,?,?,?,?,?,?)
+     ON CONFLICT(id) DO UPDATE SET status=excluded.status, company=excluded.company, email=excluded.email,
+       source=excluded.source, added_at=excluded.added_at, sent_at=excluded.sent_at, data=excluded.data`,
+  ).run(
+    job.id, job.status ?? "NEW", job.company ?? null, job.contactEmail?.trim().toLowerCase() ?? null,
+    job.source ?? null, job.addedAt ?? null, job.sentAt ?? null, JSON.stringify(job),
+  );
+}
+
+/** Writes static job fields only. Existing `jobs.status`/`jobs.sent_at` columns are preserved on update. */
+export function putJobCore(db: DatabaseSync, jobData: Record<string, unknown>): void {
+  const id = jobData.id as string;
+  const company = (jobData.company as string | undefined) ?? null;
+  const email = (jobData.contactEmail as string | undefined)?.trim().toLowerCase() ?? null;
+  const source = (jobData.source as string | undefined) ?? null;
+  const addedAt = (jobData.addedAt as string | undefined) ?? null;
+  db.prepare(
+    `INSERT INTO jobs (id, status, company, email, source, added_at, sent_at, data) VALUES (?,?,?,?,?,?,?,?)
+     ON CONFLICT(id) DO UPDATE SET company=excluded.company, email=excluded.email,
+       source=excluded.source, added_at=excluded.added_at, data=excluded.data`,
+  ).run(id, "NEW", company, email, source, addedAt, null, JSON.stringify(jobData));
+}
+
+/** Writes per-profile tracking fields for one job into `applications`. */
+export function putApplication(
+  db: DatabaseSync,
+  profileId: string,
+  jobId: string,
+  tracking: Record<string, unknown>,
+): void {
+  const status = (typeof tracking.status === "string" && tracking.status ? tracking.status : "NEW") as Status;
+  const sentAt = (typeof tracking.sentAt === "string" ? tracking.sentAt : null);
+  const clean: Record<string, unknown> = { ...tracking, status };
+  db.prepare(
+    `INSERT INTO applications (profile_id, job_id, status, sent_at, data) VALUES (?,?,?,?,?)
+     ON CONFLICT(profile_id, job_id) DO UPDATE SET
+       status=excluded.status, sent_at=excluded.sent_at, data=excluded.data`,
+  ).run(profileId, jobId, status, sentAt, JSON.stringify(clean));
+}
+
+/** A missing file is an empty list; a damaged one stops everything rather than starting blank. */
+function readList(file: string): unknown[] {
+  if (!existsSync(file)) return [];
+  const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+  if (!Array.isArray(parsed)) throw new Error(`${file} does not contain a list`);
+  return parsed;
+}
+
+/** Moves the old JSON files in, once. The originals are renamed, never deleted. */
+function importJson(db: DatabaseSync, dir: string): void {
+  if (db.prepare("SELECT 1 FROM meta WHERE key = 'imported'").get()) return;
+  const files = ["jobs.json", "deleted-jobs.json", "sent-addresses.json"].map((name) => join(dir, name));
+  transaction(db, () => {
+    const [jobs, deleted, sent] = files.map(readList) as [any[], string[], any[]];
+    for (const job of jobs) putJob(db, job);
+    for (const id of deleted) db.prepare("INSERT OR IGNORE INTO deleted_jobs VALUES (?)").run(id);
+    for (const entry of sent) {
+      db.prepare("INSERT OR REPLACE INTO sent_addresses VALUES (?,?,?)").run(entry.address, entry.lastSentAt, entry.count);
+    }
+    db.prepare("INSERT INTO meta VALUES ('imported', ?)").run(new Date().toISOString());
+  });
+  for (const file of files) if (existsSync(file)) renameSync(file, `${file}.migrated`);
+}
+
+/**
+ * Splits job tracking fields into per-profile `applications` and moves `deleted_jobs`
+ * entries into `hidden_jobs` for profile `'me'`. Runs once inside a single transaction
+ * after saving `backups/pre-profiles.db`. Deletes no tables or rows.
+ */
+export function migrateProfiles(
+  db: DatabaseSync,
+  dir: string,
+  options: { afterRow?: (count: number) => void; beforeTransaction?: () => void } = {},
+): boolean {
+  if (db.prepare("SELECT 1 FROM meta WHERE key = 'profiles_migrated'").get()) return false;
+
+  const folder = join(dir, "backups");
+  const preBackup = join(folder, "pre-profiles.db");
+  if (!existsSync(preBackup)) {
+    mkdirSync(folder, { recursive: true });
+    db.prepare("VACUUM INTO ?").run(preBackup);
+  }
+
+  options.beforeTransaction?.();
+  const now = new Date().toISOString();
+  return transaction(db, () => {
+    // Another process may have completed the migration before we acquired the write lock.
+    if (db.prepare("SELECT 1 FROM meta WHERE key = 'profiles_migrated'").get()) return false;
+
+    // DDL stays inside the transaction so any failure leaves the old schema intact.
+    db.exec(PROFILES_SCHEMA);
+    db.prepare(
+      "INSERT OR IGNORE INTO profiles (id, type, name, created_at) VALUES (?, 'person', 'Me', ?)",
+    ).run(DEFAULT_PROFILE_ID, now);
+
+    const jobRows = db.prepare("SELECT id, data FROM jobs ORDER BY rowid").all();
+    const updateJobData = db.prepare("UPDATE jobs SET data = ? WHERE id = ?");
+    let processed = 0;
+    for (const row of jobRows) {
+      const id = row.id as string;
+      const parsed = JSON.parse(row.data as string) as Record<string, unknown>;
+      const { job, tracking } = splitJobRecord(parsed);
+      putApplication(db, DEFAULT_PROFILE_ID, id, tracking);
+      updateJobData.run(JSON.stringify(job), id);
+      processed++;
+      options.afterRow?.(processed);
+    }
+
+    const deletedRows = db.prepare("SELECT id FROM deleted_jobs").all();
+    const insertHidden = db.prepare("INSERT OR IGNORE INTO hidden_jobs (profile_id, job_id) VALUES (?, ?)");
+    for (const row of deletedRows) {
+      insertHidden.run(DEFAULT_PROFILE_ID, row.id as string);
+    }
+
+    db.prepare("INSERT INTO meta VALUES ('profiles_migrated', ?)").run(now);
+    return true;
+  });
+}
+
+export function database(): DatabaseSync {
+  const dir = dataDir();
+  let db = open.get(dir);
+  if (!db) {
+    mkdirSync(dir, { recursive: true });
+    db = new DatabaseSync(join(dir, "joblio.db"));
+    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+    db.exec(SCHEMA);
+    importJson(db, dir);
+    migrateProfiles(db, dir);
+    // Ensures already-migrated Phase 1 databases gain removed_sources and Phase 5 safety tables without re-running migrateProfiles.
+    db.exec(REMOVED_SOURCES_SCHEMA);
+    db.exec(SEND_SAFETY_SCHEMA);
+    open.set(dir, db);
+  }
+  return db;
+}

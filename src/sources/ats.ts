@@ -1,5 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { classifyRelevance } from "../../shared/relevance.js";
+import { extractEmails } from "../email-extract.js";
 import { jobId } from "../id.js";
 import { ROOT } from "../paths.js";
 import {
@@ -100,9 +102,10 @@ const ADAPTERS: Record<
       return jobs.map((job) => {
         const role = String(job.title ?? "");
         const location = (job.location as { name?: string })?.name;
-        const content = toText(String(job.content ?? ""));
+        const rawContent = String(job.content ?? "");
+        const content = toText(rawContent);
         return listing(employer, role, location, content, String(job.absolute_url ?? ""),
-          typeof job.updated_at === "string" ? job.updated_at : undefined);
+          typeof job.updated_at === "string" ? job.updated_at : undefined, rawContent);
       });
     },
   },
@@ -112,10 +115,12 @@ const ADAPTERS: Record<
       const jobs = (data as Array<Record<string, unknown>>) ?? [];
       return jobs.map((job) => {
         const categories = job.categories as { location?: string } | undefined;
+        const rawContent = String(job.descriptionPlain ?? job.description ?? "");
         return listing(employer, String(job.text ?? ""), categories?.location,
-          toText(String(job.descriptionPlain ?? job.description ?? "")),
+          toText(rawContent),
           String(job.hostedUrl ?? ""),
-          typeof job.createdAt === "number" ? new Date(job.createdAt).toISOString() : undefined);
+          typeof job.createdAt === "number" ? new Date(job.createdAt).toISOString() : undefined,
+          rawContent);
       });
     },
   },
@@ -123,12 +128,14 @@ const ADAPTERS: Record<
     url: (slug) => `https://api.ashbyhq.com/posting-api/job-board/${slug}?includeCompensation=false`,
     parse: (data, employer) => {
       const jobs = (data as { jobs?: Array<Record<string, unknown>> }).jobs ?? [];
-      return jobs.map((job) =>
-        listing(employer, String(job.title ?? ""), String(job.location ?? "") || undefined,
-          toText(String(job.descriptionPlain ?? job.descriptionHtml ?? "")),
+      return jobs.map((job) => {
+        const rawContent = String(job.descriptionPlain ?? job.descriptionHtml ?? "");
+        return listing(employer, String(job.title ?? ""), String(job.location ?? "") || undefined,
+          toText(rawContent),
           String(job.jobUrl ?? job.applyUrl ?? ""),
-          typeof job.publishedAt === "string" ? job.publishedAt : undefined),
-      );
+          typeof job.publishedAt === "string" ? job.publishedAt : undefined,
+          rawContent);
+      });
     },
   },
   smartrecruiters: {
@@ -148,12 +155,14 @@ const ADAPTERS: Record<
     url: (slug) => `https://apply.workable.com/api/v1/widget/accounts/${slug}?details=true`,
     parse: (data, employer) => {
       const jobs = (data as { jobs?: Array<Record<string, unknown>> }).jobs ?? [];
-      return jobs.map((job) =>
-        listing(employer, String(job.title ?? ""),
+      return jobs.map((job) => {
+        const rawContent = String(job.description ?? "");
+        return listing(employer, String(job.title ?? ""),
           [job.city, job.country].filter(Boolean).join(", ") || undefined,
-          toText(String(job.description ?? "")), String(job.url ?? job.shortlink ?? ""),
-          typeof job.published_on === "string" ? job.published_on : undefined),
-      );
+          toText(rawContent), String(job.url ?? job.shortlink ?? ""),
+          typeof job.published_on === "string" ? job.published_on : undefined,
+          rawContent);
+      });
     },
   },
 };
@@ -165,6 +174,7 @@ function listing(
   excerpt: string,
   url: string,
   postedAt?: string,
+  rawHtml = "",
 ): SourceListing {
   const company = name(employer);
   return {
@@ -173,6 +183,7 @@ function listing(
     role,
     location,
     remote: looksRemote(location, role, excerpt),
+    contactEmail: extractEmails(rawHtml, excerpt)[0],
     applyUrl: url || undefined,
     sourceKey: `ats:${employer.ats}`,
     sourceName: `${company} (${employer.ats})`,
@@ -236,9 +247,11 @@ export const atsSource: JobSource = {
         notes.push(`${name(result.employer)}: no open roles`);
         continue;
       }
-      // Filter before trimming, or the share gets spent on roles the filters
-      // would have dropped anyway.
-      const kept = applyFilters(result.listings, { ...options, limit: undefined });
+      // Filter before trimming, and keep relevant roles ahead of off-field ones so
+      // an employer's share is not spent on roles that will be skipped at save time.
+      const kept = applyFilters(result.listings, { ...options, limit: undefined }).sort(
+        (a, b) => Number(classifyRelevance(b).relevant) - Number(classifyRelevance(a).relevant),
+      );
       if (kept.length > perEmployer) trimmed += kept.length - perEmployer;
       listings.push(...kept.slice(0, perEmployer));
     }

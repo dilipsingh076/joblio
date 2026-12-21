@@ -4,6 +4,7 @@ import { polishText } from "./draft/polish.js";
 import { findPlaceholder } from "./placeholders.js";
 import { findWritingFault } from "./draft/writing.js";
 import { loadProfile } from "./profile.js";
+import { followUpBlock } from "./sendguard.js";
 import * as store from "./store.js";
 import type { JobRecord } from "./types.js";
 
@@ -49,6 +50,7 @@ export async function candidates(now = Date.now()): Promise<FollowUpCandidate[]>
       if (job.repliedAt || job.status === "REPLIED") return false;
       if (job.bouncedAt) return false;
       if (job.status === "REJECTED") return false;
+      if (followUpBlock(job, jobs)) return false;
       return (now - Date.parse(job.sentAt)) / 86_400_000 >= wait;
     })
     .map((job) => ({

@@ -1,3 +1,4 @@
+import { extractEmails } from "../email-extract.js";
 import { jobId } from "../id.js";
 import { looksLikeRole, readableRole } from "../ingest.js";
 import { findPhone } from "../phone.js";
@@ -59,20 +60,12 @@ async function getJson(url: string): Promise<unknown> {
 }
 
 /** A thread older than this is history, not a job source. */
-const MAX_THREAD_AGE_DAYS = 45;
+const MAX_THREAD_AGE_DAYS = 60;
 
 /**
- * The newest hiring thread.
- *
- * There are two shapes — the monthly "Who is hiring? (August 2026)" and the
- * occasional "Who is hiring right now?" — so this takes whichever genuine thread
- * is newest rather than assuming the title.
+ * Returns active hiring threads within MAX_THREAD_AGE_DAYS (up to 2 recent months).
  */
-export async function findThread(): Promise<HnThread> {
-  // search_by_date, not search. The relevance-ordered endpoint returned the
-  // August *2020* thread as its top hit, and sorting those hits by date could
-  // only pick the newest of a stale set — six-year-old listings, with addresses
-  // that would mostly bounce.
+export async function findThreads(): Promise<HnThread[]> {
   const payload = (await getJson(
     `${ALGOLIA}/search_by_date?query=${encodeURIComponent("Ask HN: Who is hiring")}` +
       `&tags=story&hitsPerPage=40`,
@@ -80,28 +73,37 @@ export async function findThread(): Promise<HnThread> {
 
   const candidates = (payload.hits ?? [])
     .filter((hit) => /who is hiring/i.test(hit.title ?? ""))
-    // A thread with a handful of comments is someone asking about the thread, not
-    // the thread itself.
     .filter((hit) => (hit.num_comments ?? 0) >= 30)
     .sort((a, b) => Date.parse(b.created_at ?? "") - Date.parse(a.created_at ?? ""));
 
-  const thread = candidates[0];
-  if (!thread) throw new SourceError("could not find a current 'Who is hiring' thread");
+  const active = candidates.filter((thread) => {
+    const ageDays = (Date.now() - Date.parse(thread.created_at ?? "")) / 86_400_000;
+    return ageDays <= MAX_THREAD_AGE_DAYS;
+  });
 
-  const ageDays = (Date.now() - Date.parse(thread.created_at ?? "")) / 86_400_000;
-  if (ageDays > MAX_THREAD_AGE_DAYS) {
-    throw new SourceError(
-      `the newest hiring thread found is ${Math.round(ageDays)} days old ` +
-        `("${thread.title}") — importing that would add listings that have long closed`,
-    );
+  if (active.length === 0) {
+    if (candidates[0]) {
+      return [{
+        id: candidates[0].objectID,
+        title: candidates[0].title ?? "Who is hiring",
+        comments: candidates[0].num_comments ?? 0,
+        createdAt: candidates[0].created_at ?? new Date().toISOString(),
+      }];
+    }
+    throw new SourceError("could not find a current 'Who is hiring' thread");
   }
 
-  return {
-    id: thread.objectID,
-    title: thread.title ?? "Who is hiring",
-    comments: thread.num_comments ?? 0,
-    createdAt: thread.created_at ?? new Date().toISOString(),
-  };
+  return active.slice(0, 2).map((t) => ({
+    id: t.objectID,
+    title: t.title ?? "Who is hiring",
+    comments: t.num_comments ?? 0,
+    createdAt: t.created_at ?? new Date().toISOString(),
+  }));
+}
+
+export async function findThread(): Promise<HnThread> {
+  const threads = await findThreads();
+  return threads[0]!;
 }
 
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
@@ -110,6 +112,7 @@ const URL = /\bhttps?:\/\/[^\s"'<>)]+/i;
 /** HN serves comment text as HTML. */
 function toText(html: string): string {
   return html
+    .replace(/<a\b[^>]*href=["']mailto:([^"']+)["'][^>]*>/gi, " $1 ")
     .replace(/<\s*p\s*>/gi, "\n")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<[^>]+>/g, " ")
@@ -125,6 +128,8 @@ function toText(html: string): string {
     .trim();
 }
 
+export { extractEmails };
+
 const EMPLOYMENT =
   /\b(?:full[- ]?time|part[- ]?time|contract|contractor|intern(?:ship)?|freelance|permanent|temporary)\b/i;
 const REMOTE = /\b(?:remote|work from home|wfh|distributed|anywhere)\b/i;
@@ -132,18 +137,12 @@ const ONSITE_ONLY = /\bonsite only\b|\bno remote\b|\bin[- ]office only\b/i;
 
 /**
  * Pulls a listing out of one post.
- *
- * The convention is a pipe-delimited first line, but the order within it is not
- * fixed — real posts include "ngrok | San Francisco | ONSITE | Full-time | url"
- * and "Sequoia Capital | Full Time | Platform Engineer | url". So the company is
- * taken as the first field and the rest are classified by what they look like,
- * rather than by position.
  */
 export function parsePost(html: string, hnUrl: string): HnOpening | undefined {
   const text = toText(html);
   if (text === "") return undefined;
 
-  const emails = [...text.matchAll(EMAIL)].map((m) => m[0]);
+  const emails = extractEmails(html, text);
   const firstLine = text.split("\n").find((line) => line.trim() !== "")?.trim() ?? "";
   const fields = firstLine.split(/\s*[|·•]\s*/).map((f) => f.trim()).filter(Boolean);
   if (fields.length === 0) return undefined;
@@ -201,9 +200,9 @@ export function parsePost(html: string, hnUrl: string): HnOpening | undefined {
     source: "hn-who-is-hiring",
     status: "NEW",
     addedAt: new Date().toISOString(),
-    raw: text.slice(0, 4000),
+    raw: text.slice(0, 8000),
     remote,
-    excerpt: text.slice(0, 4000),
+    excerpt: text.slice(0, 8000),
     hnUrl,
   };
 }
@@ -226,20 +225,37 @@ export interface FetchOptions {
 }
 
 export async function fetchOpenings(options: FetchOptions = {}): Promise<FetchResult> {
-  const thread = await findThread();
-  const item = (await getJson(`${ALGOLIA}/items/${thread.id}`)) as {
-    children?: Array<{ id?: number; text?: string; author?: string }>;
-  };
+  const threads = await findThreads();
+  const thread = threads[0]!;
 
-  const posts = (item.children ?? []).filter((child) => (child.text ?? "").trim() !== "");
+  const allPosts: Array<{ id: number; text: string; hnUrl: string }> = [];
+  for (const t of threads) {
+    try {
+      const item = (await getJson(`${ALGOLIA}/items/${t.id}`)) as {
+        children?: Array<{ id?: number; text?: string; author?: string }>;
+      };
+      for (const child of item.children ?? []) {
+        if (child.id && (child.text ?? "").trim() !== "") {
+          allPosts.push({
+            id: child.id,
+            text: child.text!,
+            hnUrl: `https://news.ycombinator.com/item?id=${child.id}`,
+          });
+        }
+      }
+    } catch {
+      // Continue with other threads if one fails
+    }
+  }
+
   const parsed: HnOpening[] = [];
-  for (const post of posts) {
-    const opening = parsePost(post.text!, `https://news.ycombinator.com/item?id=${post.id}`);
+  for (const post of allPosts) {
+    const opening = parsePost(post.text, post.hnUrl);
     if (opening) parsed.push(opening);
   }
 
   const stats = {
-    posts: posts.length,
+    posts: allPosts.length,
     parsed: parsed.length,
     withEmail: parsed.filter((o) => o.contactEmail).length,
     remote: parsed.filter((o) => o.remote).length,

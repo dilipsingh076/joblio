@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from "react";
+import { WorkPreferences } from "../components/WorkPreferences";
 import { api, type Health, type CvStatus, type Sender, type ResumeLibrary, type ResumeEntry } from "../api";
 import { useToast } from "../components/Toast";
+import { Badge, Button, Card, Field, IconButton, Input, Tabs } from "../primitives";
 
 interface ProfileViewProps {
   health?: Health;
@@ -205,87 +207,78 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
   };
 
   return (
-    <div className="space-y-6 animate-fade-in">
+    <div className={`grid gap-3 items-start animate-fade-in [&>:first-child]:col-span-full ${subTab === "candidate" ? "xl:grid-cols-[2fr_3fr]" : ""}`}>
       {/* Header Banner - Aura Light */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5 p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm backdrop-blur-xl">
+      <Card variant="elevated" radius="3xl" padding="panel" className="flex flex-col sm:flex-row sm:items-center justify-between gap-5 backdrop-blur-xl">
         <div className="flex items-center gap-4">
           <div className="size-16 rounded-2xl bg-gradient-to-tr from-indigo-600 via-violet-600 to-purple-600 flex items-center justify-center text-2xl font-black text-white shadow-md shadow-indigo-500/20 ring-4 ring-indigo-50">
-            {sender.name ? sender.name.split(" ").map(n => n[0]).slice(0, 2).join("").toUpperCase() : "DS"}
+            {sender.name ? sender.name.split(" ").map(n => n[0]).slice(0, 2).join("").toUpperCase() : "?"}
           </div>
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-2xl font-black tracking-tight text-slate-900">
-                {sender.name || "Dilip Singh"}
+                {sender.name || "Your name"}
               </h1>
               <span className="size-2 rounded-full bg-emerald-500 animate-pulse" />
             </div>
             <p className="text-xs text-slate-600 font-medium mt-0.5">
-              {cv?.resumeLabel || "Full Stack Web Developer"} · {sender.location || "Thane, Maharashtra"}
+              {[cv?.resumeLabel, sender.location].filter(Boolean).join(" · ") || "Add your details below"}
             </p>
             <div className="flex flex-wrap items-center gap-2 mt-2">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 shadow-xs">
-                <span className="size-1.5 rounded-full bg-emerald-500" />
-                Auto-Apply Armed (SMTP Ready)
-              </span>
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-purple-50 text-purple-700 border border-purple-200">
+              <Badge
+                tone={health?.sendingArmed ? "emerald" : "slate"}
+                size="pill-sm-bold"
+                bordered
+                className="inline-flex items-center gap-1.5 shadow-xs"
+              >
+                <span className={`size-1.5 rounded-full ${health?.sendingArmed ? "bg-emerald-500" : "bg-slate-400"}`} />
+                {health?.sendingArmed ? "Email sending on" : "Email sending off (test mode)"}
+              </Badge>
+              <Badge tone="purple" size="pill-sm-bold" bordered className="inline-flex items-center gap-1.5">
                 Ollama: {health?.ollama?.model || "llama3.2:latest"}
-              </span>
+              </Badge>
             </div>
           </div>
         </div>
 
         {/* Sub-navigation Tabs */}
-        <div className="flex flex-wrap gap-1.5 p-1.5 rounded-2xl bg-slate-100/90 border border-slate-200/80 shadow-inner">
-          <button
-            type="button"
+        <Tabs.List tone="indigo-panel">
+          <Tabs.Tab
+            tone="indigo-panel"
+            active={subTab === "candidate"}
             onClick={() => setSubTab("candidate")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
-              subTab === "candidate"
-                ? "bg-indigo-600 text-white shadow-sm"
-                : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
-            }`}
           >
             Candidate Info
-          </button>
-          <button
-            type="button"
+          </Tabs.Tab>
+          <Tabs.Tab
+            tone="indigo-panel"
+            active={subTab === "resumes"}
             onClick={() => setSubTab("resumes")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
-              subTab === "resumes"
-                ? "bg-indigo-600 text-white shadow-sm"
-                : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
-            }`}
           >
-            Resume & CV
-          </button>
-          <button
-            type="button"
+            Resume &amp; CV
+          </Tabs.Tab>
+          <Tabs.Tab
+            tone="indigo-panel"
+            active={subTab === "answers"}
             onClick={() => setSubTab("answers")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
-              subTab === "answers"
-                ? "bg-indigo-600 text-white shadow-sm"
-                : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
-            }`}
           >
-            Standing Facts (Q&A)
-          </button>
-          <button
-            type="button"
+            Standing Facts (Q&amp;A)
+          </Tabs.Tab>
+          <Tabs.Tab
+            tone="indigo-panel"
+            active={subTab === "engine"}
             onClick={() => setSubTab("engine")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
-              subTab === "engine"
-                ? "bg-indigo-600 text-white shadow-sm"
-                : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
-            }`}
           >
-            AI & SMTP Engine
-          </button>
-        </div>
-      </div>
+            AI &amp; SMTP Engine
+          </Tabs.Tab>
+        </Tabs.List>
+      </Card>
+
+      {subTab === "candidate" && <WorkPreferences onSaved={onRefresh} />}
 
       {/* Subtab 1: Candidate Info */}
       {subTab === "candidate" && (
-        <div className="p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm space-y-6">
+        <Card variant="elevated" radius="3xl" padding="panel" className="space-y-6">
           <div>
             <h2 className="text-lg font-black text-slate-900 tracking-tight">Candidate Profile & Sender Details</h2>
             <p className="text-xs text-slate-500 mt-1">
@@ -301,64 +294,59 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
           ) : (
             <form onSubmit={handleSaveSender} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Full Name
-                  </label>
-                  <input
+                <Field label="Full Name">
+                  <Input
                     type="text"
                     required
+                    variant="subtle"
+                    size="lg"
                     value={sender.name}
                     onChange={(e) => setSender({ ...sender, name: e.target.value })}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 text-slate-900 text-sm font-semibold focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none transition-all shadow-xs"
+                    className="font-semibold transition-all shadow-xs"
                   />
-                </div>
+                </Field>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Email Address (Gmail SMTP Sender)
-                  </label>
-                  <input
+                <Field label="Email Address (Gmail SMTP Sender)">
+                  <Input
                     type="email"
                     required
+                    variant="subtle-emerald"
+                    size="lg"
                     value={sender.email}
                     onChange={(e) => setSender({ ...sender, email: e.target.value })}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 text-emerald-700 font-mono text-sm font-bold focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none transition-all shadow-xs"
+                    className="font-mono font-bold transition-all shadow-xs"
                   />
-                </div>
+                </Field>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Phone Number
-                  </label>
-                  <input
+                <Field label="Phone Number">
+                  <Input
                     type="text"
+                    variant="subtle"
+                    size="lg"
                     value={sender.phone || ""}
                     onChange={(e) => setSender({ ...sender, phone: e.target.value })}
                     placeholder="+91 76651 35229"
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 text-slate-900 text-sm focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none transition-all shadow-xs"
+                    className="transition-all shadow-xs"
                   />
-                </div>
+                </Field>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Location
-                  </label>
-                  <input
+                <Field label="Location">
+                  <Input
                     type="text"
+                    variant="subtle"
+                    size="lg"
                     value={sender.location || ""}
                     onChange={(e) => setSender({ ...sender, location: e.target.value })}
                     placeholder="Thane, Maharashtra"
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 text-slate-900 text-sm focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none transition-all shadow-xs"
+                    className="transition-all shadow-xs"
                   />
-                </div>
+                </Field>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    LinkedIn Profile URL
-                  </label>
-                  <input
+                <Field label="LinkedIn Profile URL">
+                  <Input
                     type="url"
+                    variant="subtle"
+                    size="lg"
                     value={sender.links?.LinkedIn || ""}
                     onChange={(e) =>
                       setSender({
@@ -367,16 +355,15 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                       })
                     }
                     placeholder="https://linkedin.com/in/..."
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 text-slate-900 text-sm focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none transition-all shadow-xs"
+                    className="transition-all shadow-xs"
                   />
-                </div>
+                </Field>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    GitHub Profile URL
-                  </label>
-                  <input
+                <Field label="GitHub Profile URL">
+                  <Input
                     type="url"
+                    variant="subtle"
+                    size="lg"
                     value={sender.links?.GitHub || ""}
                     onChange={(e) =>
                       setSender({
@@ -385,35 +372,37 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                       })
                     }
                     placeholder="https://github.com/..."
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 text-slate-900 text-sm focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none transition-all shadow-xs"
+                    className="transition-all shadow-xs"
                   />
-                </div>
+                </Field>
               </div>
 
               <div className="flex justify-end pt-4 border-t border-slate-100">
-                <button
+                <Button
                   type="submit"
+                  variant="primary-strong"
+                  size="lg-wide"
                   disabled={savingSender}
-                  className="px-6 py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-md shadow-indigo-600/20 disabled:opacity-50 transition-all hover:scale-[1.02] active:scale-[0.98]"
+                  className="transition-all hover:scale-[1.02] active:scale-[0.98]"
                 >
                   {savingSender ? "Saving..." : "Save Candidate Info"}
-                </button>
+                </Button>
               </div>
             </form>
           )}
-        </div>
+        </Card>
       )}
 
       {/* Subtab 2: Resume & CV */}
       {subTab === "resumes" && (
         <div className="space-y-6">
           {/* Active Resume Showcase */}
-          <div className="p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm space-y-4">
+          <Card variant="elevated" radius="3xl" padding="panel" className="space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
-                <span className="px-3 py-1 rounded-full text-xs font-black uppercase tracking-wider bg-indigo-50 text-indigo-700 border border-indigo-200">
+                <Badge tone="indigo" size="pill-lg" bordered className="uppercase tracking-wider">
                   Active Resume
-                </span>
+                </Badge>
                 <h2 className="text-xl font-black text-slate-900 mt-1.5 tracking-tight">
                   {cv?.resumeLabel || "FULL STACK WEB DEVELOPER"}
                 </h2>
@@ -423,38 +412,39 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
               </div>
 
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
+                <Button
+                  variant="neutral"
+                  size="sm-tall"
                   onClick={() => setShowCvText(!showCvText)}
-                  className="px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition-all"
+                  className="transition-all"
                 >
                   {showCvText ? "Hide Markdown Text" : "View Markdown CV"}
-                </button>
+                </Button>
               </div>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
               <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/80">
-                <div className="text-[11px] font-bold text-slate-500">CV Length</div>
+                <div className="text-xs font-bold text-slate-500">CV Length</div>
                 <div className="text-sm font-black text-slate-900 mt-0.5 font-mono">
                   {cv?.chars ? `${(cv.chars / 1000).toFixed(1)}k chars` : "5.3k chars"}
                 </div>
               </div>
               <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/80">
-                <div className="text-[11px] font-bold text-slate-500">PDF Attachment</div>
+                <div className="text-xs font-bold text-slate-500">PDF Attachment</div>
                 <div className="text-sm font-black text-emerald-600 mt-0.5 flex items-center gap-1.5">
                   <span className="size-2 rounded-full bg-emerald-500 animate-pulse" />
                   cv.pdf Armed
                 </div>
               </div>
               <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/80">
-                <div className="text-[11px] font-bold text-slate-500">Grounding</div>
+                <div className="text-xs font-bold text-slate-500">Grounding</div>
                 <div className="text-sm font-black text-indigo-600 mt-0.5">
                   Anti-Hallucination
                 </div>
               </div>
               <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/80">
-                <div className="text-[11px] font-bold text-slate-500">Total Resumes</div>
+                <div className="text-xs font-bold text-slate-500">Total Resumes</div>
                 <div className="text-sm font-black text-slate-900 mt-0.5 font-mono">
                   {library?.resumes.length || 1} available
                 </div>
@@ -467,10 +457,10 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                 <pre className="whitespace-pre-wrap leading-relaxed">{cv?.preview || "No preview loaded."}</pre>
               </div>
             )}
-          </div>
+          </Card>
 
           {/* All Resumes in Library */}
-          <div className="p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm space-y-4">
+          <Card variant="elevated" radius="3xl" padding="panel" className="space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-black text-slate-900">Resume Library</h3>
               <label className="cursor-pointer px-4 py-2 rounded-xl text-xs font-black bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition-all flex items-center gap-2 hover:scale-[1.02] active:scale-[0.98]">
@@ -515,7 +505,7 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                           <div className="font-extrabold text-sm text-slate-900 flex items-center gap-2">
                             {r.label}
                             {isActive && (
-                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-indigo-600 text-white shadow-xs">
+                              <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-indigo-600 text-white shadow-xs">
                                 Active
                               </span>
                             )}
@@ -527,22 +517,24 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
+                        <Button
+                          variant="neutral"
+                          size="xs-xl"
                           onClick={() => void handleViewResumeText(r)}
                           disabled={loadingResumeTextId === r.id}
-                          className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors border border-slate-200"
+                          className="transition-colors"
                         >
                           {loadingResumeTextId === r.id ? "Loading..." : "View Text"}
-                        </button>
+                        </Button>
 
-                        <button
-                          type="button"
+                        <Button
+                          variant="neutral"
+                          size="xs-xl"
                           onClick={() => void handleRenameResume(r)}
-                          className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors border border-slate-200"
+                          className="transition-colors"
                         >
                           Rename
-                        </button>
+                        </Button>
 
                         {!isActive && (
                           <>
@@ -572,7 +564,7 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
             ) : (
               <p className="text-xs text-slate-500">No resumes stored in library.</p>
             )}
-          </div>
+          </Card>
 
           {/* Modal to view extracted resume text */}
           {viewingResumeText && (
@@ -589,26 +581,27 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                     <h3 className="font-black text-sm text-slate-900">
                       Extracted Text: {viewingResumeText.label}
                     </h3>
-                    <p className="text-[11px] text-slate-500">Grounding text utilized by Ollama for your applications</p>
+                    <p className="text-xs text-slate-500">Grounding text utilized by Ollama for your applications</p>
                   </div>
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
+                    <Button
+                      variant="soft-indigo"
+                      size="xs-xl"
                       onClick={() => {
                         navigator.clipboard.writeText(viewingResumeText.text);
                         toast("Resume text copied!", "success");
                       }}
-                      className="px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition-colors"
+                      className="transition-colors"
                     >
                       Copy Text
-                    </button>
-                    <button
-                      type="button"
+                    </Button>
+                    <IconButton
+                      variant="ghost-plain"
+                      size="sm"
                       onClick={() => setViewingResumeText(null)}
-                      className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
                     >
                       ✕
-                    </button>
+                    </IconButton>
                   </div>
                 </div>
 
@@ -623,7 +616,7 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
 
       {/* Subtab 3: Standing Answers (answers.md) */}
       {subTab === "answers" && (
-        <div className="p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm space-y-6">
+        <Card variant="elevated" radius="3xl" padding="panel" className="space-y-6">
           <div>
             <h2 className="text-lg font-black text-slate-900 tracking-tight">Standing Facts & Candidate Answers</h2>
             <p className="text-xs text-slate-500 mt-1">
@@ -645,10 +638,12 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                       <label className="text-xs font-black text-slate-900">
                         {ans.label}
                       </label>
-                      <span className="text-[11px] text-slate-500 font-mono">{ans.help}</span>
+                      <span className="text-xs text-slate-500 font-mono">{ans.help}</span>
                     </div>
-                    <input
+                    <Input
                       type="text"
+                      variant="white-ring"
+                      size="lg"
                       value={ans.value}
                       placeholder={ans.placeholder}
                       onChange={(e) => {
@@ -656,24 +651,26 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                         next[idx] = { ...ans, value: e.target.value };
                         setAnswers(next);
                       }}
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-slate-900 text-sm focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none mt-1 shadow-xs transition-all"
+                      className="mt-1 shadow-xs transition-all"
                     />
                   </div>
                 ))}
               </div>
 
               <div className="flex justify-end pt-4 border-t border-slate-100">
-                <button
+                <Button
                   type="submit"
+                  variant="primary-strong"
+                  size="lg-wide"
                   disabled={savingAnswers}
-                  className="px-6 py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-md shadow-indigo-600/20 disabled:opacity-50 transition-all hover:scale-[1.02] active:scale-[0.98]"
+                  className="transition-all hover:scale-[1.02] active:scale-[0.98]"
                 >
                   {savingAnswers ? "Saving Facts..." : "Save Standing Answers"}
-                </button>
+                </Button>
               </div>
             </form>
           )}
-        </div>
+        </Card>
       )}
 
       {/* Subtab 4: AI Engine & SMTP */}
@@ -696,28 +693,26 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                 </div>
               </div>
 
-              <span className={`px-3 py-1 rounded-full text-xs font-black ${
-                health?.ollama?.reachable ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-rose-50 text-rose-700 border border-rose-200"
-              }`}>
+              <Badge tone={health?.ollama?.reachable ? "emerald" : "rose"} size="pill-lg" bordered>
                 {health?.ollama?.reachable ? "ONLINE & READY" : "OFFLINE"}
-              </span>
+              </Badge>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
               <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/80">
-                <div className="text-[11px] font-bold text-slate-500">Model Name</div>
+                <div className="text-xs font-bold text-slate-500">Model Name</div>
                 <div className="text-sm font-black text-slate-900 mt-0.5 font-mono">
                   {health?.ollama?.model || "llama3.2:latest"}
                 </div>
               </div>
               <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/80">
-                <div className="text-[11px] font-bold text-slate-500">Host URL</div>
+                <div className="text-xs font-bold text-slate-500">Host URL</div>
                 <div className="text-sm font-black text-slate-900 mt-0.5 font-mono">
                   {health?.ollama?.host || "http://127.0.0.1:11434"}
                 </div>
               </div>
               <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/80">
-                <div className="text-[11px] font-bold text-slate-500">Available Models</div>
+                <div className="text-xs font-bold text-slate-500">Available Models</div>
                 <div className="text-sm font-black text-indigo-700 mt-0.5 truncate font-mono">
                   {health?.ollama?.models?.join(", ") || "llama3.2:latest"}
                 </div>
@@ -769,28 +764,26 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                 </div>
               </div>
 
-              <span className={`px-3 py-1 rounded-full text-xs font-black ${
-                health?.sendingArmed ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-amber-50 text-amber-700 border border-amber-200"
-              }`}>
+              <Badge tone={health?.sendingArmed ? "emerald" : "amber"} size="pill-lg" bordered>
                 {health?.sendingArmed ? "SENDING ARMED (ALLOW_SEND=1)" : "DRY RUN MODE"}
-              </span>
+              </Badge>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
               <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/80">
-                <div className="text-[11px] font-bold text-slate-500">Mailbox Account</div>
+                <div className="text-xs font-bold text-slate-500">Mailbox Account</div>
                 <div className="text-sm font-black text-emerald-700 mt-0.5 truncate font-mono">
                   {health?.smtp || "dilipsinghf@gmail.com"}
                 </div>
               </div>
               <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/80">
-                <div className="text-[11px] font-bold text-slate-500">Inter-Email Delay</div>
+                <div className="text-xs font-bold text-slate-500">Inter-Email Delay</div>
                 <div className="text-sm font-black text-slate-900 mt-0.5 font-mono">
                   {health?.defaultDelaySeconds || 20}s (Anti-Spam Pacing)
                 </div>
               </div>
               <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/80">
-                <div className="text-[11px] font-bold text-slate-500">Recipient Cooldown</div>
+                <div className="text-xs font-bold text-slate-500">Recipient Cooldown</div>
                 <div className="text-sm font-black text-slate-900 mt-0.5 font-mono">
                   {health?.addressCooldownDays || 7} Days
                 </div>

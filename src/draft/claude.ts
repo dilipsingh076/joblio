@@ -1,4 +1,5 @@
 import { readdirSync } from "node:fs";
+import { answersForJob } from "../claims.js";
 import { join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
@@ -298,7 +299,8 @@ async function callOnce(
 export async function draftWithClaude(job: JobRecord): Promise<Draft> {
   if (disabledReason) throw new ClaudeDraftError(disabledReason);
 
-  const profile = await loadProfile();
+  const loaded = await loadProfile();
+  const profile = { ...loaded, answers: answersForJob(loaded.answers, `${job.location ?? ""} ${job.role} ${job.raw ?? ""}`) };
   const system = buildSystemPrompt(profile);
 
   const maxAttempts = 3;

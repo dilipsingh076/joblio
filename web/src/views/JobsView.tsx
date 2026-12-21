@@ -1,11 +1,31 @@
 import React, { useState, useMemo, useEffect } from "react";
-import { api, type Job, type Health, type AutoFetchStatus } from "../api";
+import { filterCompanyJobs, matchesCompanyServices, rankCompanyJobs } from "@shared/relevance";
+import { api, MAX_DRAFT_BATCH_SIZE, normalizeFitScore, STRONG_MATCH, type Job, type Health, type AutoFetchStatus } from "../api";
 import { useToast } from "../components/Toast";
+import { AddLeadModal, ImportLeadsCsvModal } from "../components/CompanyLeadsModals";
+import {
+  BulkDraftProgress,
+  isDraftableJob,
+  useBulkDraft,
+} from "../components/BulkDraftControls";
+import { Badge, Button, Card, CheckChip, Tabs, type BadgeTone } from "../primitives";
+
+const STATUS_BADGE_TONE: Record<Job["status"], BadgeTone> = {
+  NEW: "slate",
+  DRAFTED: "purple",
+  SENT: "emerald",
+  REPLIED: "amber",
+  REJECTED: "rose",
+  GHOSTED: "slate",
+};
 
 interface JobsViewProps {
   jobs: Job[];
   health?: Health;
-  onSelectJob: (job: Job) => void;
+  isCompany?: boolean;
+  onSelectJob: (job: Job, queue?: Job[]) => void;
+  onReviewQueue?: (queue: Job[]) => void;
+  onOpenNoEmailDrafts?: () => void;
   onRefresh: () => void;
 }
 
@@ -18,16 +38,35 @@ interface DayGroup {
   avgScore: number;
 }
 
-export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: JobsViewProps) {
+export function JobsView({
+  jobs,
+  health: _health,
+  isCompany = false,
+  onSelectJob,
+  onReviewQueue,
+  onOpenNoEmailDrafts,
+  onRefresh,
+}: JobsViewProps) {
   const { toast } = useToast();
-  const [viewMode, setViewMode] = useState<"day-wise" | "flat">("day-wise");
-  const [filter, setFilter] = useState<"auto-apply" | "all" | "drafted" | "sent" | "high-fit">("auto-apply");
+  const [viewMode, setViewMode] = useState<"day-wise" | "flat">("flat");
+  const [filter, setFilter] = useState<"auto-apply" | "all" | "drafted" | "high-fit" | "poor-fit">(
+    isCompany ? "all" : "auto-apply",
+  );
+  const [companyScope, setCompanyScope] = useState<"matching" | "all">("matching");
+  const [companyFilter, setCompanyFilter] = useState<"all" | "contract" | "leads">("all");
+  const [hasEmailOnly, setHasEmailOnly] = useState<boolean>(isCompany);
+  const [fromSiteOnly, setFromSiteOnly] = useState(false);
+  const [addLeadOpen, setAddLeadOpen] = useState(false);
+  const [importCsvOpen, setImportCsvOpen] = useState(false);
   const [search, setSearch] = useState("");
-  const [sortBy, setSortBy] = useState<"newest" | "score" | "company" | "role" | "status">("newest");
-  const [fetching, setFetching] = useState(false);
+  const [sortBy, setSortBy] = useState<"newest" | "score" | "company" | "role" | "status">("score");
+  const [showOld, setShowOld] = useState(false);
+  const [showRepeats, setShowRepeats] = useState(false);
   const [draftingId, setDraftingId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [redraft, setRedraft] = useState(false);
   const [bulkActing, setBulkActing] = useState(false);
+  const bulkDraft = useBulkDraft(onRefresh);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [collapsedDays, setCollapsedDays] = useState<Set<string>>(new Set());
@@ -35,9 +74,11 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
   // Auto-Fetch background engine state
   const [autoFetch, setAutoFetch] = useState<AutoFetchStatus | null>(null);
   const [syncingAutoFetch, setSyncingAutoFetch] = useState(false);
+  const [readingAlerts, setReadingAlerts] = useState(false);
 
-  // Load auto-fetch status
+  // Load auto-fetch status (personal profile only)
   const loadAutoFetchStatus = async () => {
+    if (isCompany) return;
     try {
       const status = await api.getAutoFetch();
       setAutoFetch(status);
@@ -47,33 +88,91 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
   };
 
   useEffect(() => {
+    if (isCompany) {
+      setAutoFetch(null);
+      setFilter("all");
+      setCompanyScope("matching");
+      setCompanyFilter("all");
+      setHasEmailOnly(true);
+      setViewMode("flat");
+      return;
+    }
+    setFilter("auto-apply");
+    setHasEmailOnly(false);
     void loadAutoFetchStatus();
-  }, []);
+  }, [isCompany]);
 
   // Counts for each filter tab
-  const emailJobsCount = useMemo(() => jobs.filter((j) => !!j.contactEmail).length, [jobs]);
-  const draftedJobsCount = useMemo(() => jobs.filter((j) => j.status === "DRAFTED").length, [jobs]);
-  const sentJobsCount = useMemo(() => jobs.filter((j) => j.status === "SENT").length, [jobs]);
-  const highFitCount = useMemo(() => jobs.filter((j) => (j.fit?.score || 0) >= 40).length, [jobs]);
+  const fromSiteCount = useMemo(() => jobs.filter((j) => j.contactEmailSource === "company-site").length, [jobs]);
+  const staleCount = useMemo(() => jobs.filter((j) => j.stale).length, [jobs]);
+  const repeatCount = useMemo(() => jobs.filter((j) => j.appliedBefore).length, [jobs]);
+  const visible = useMemo(() => jobs.filter((j) => (showOld || !j.stale) && (showRepeats || !j.appliedBefore)), [jobs, showOld, showRepeats]);
+  const companyScoped = useMemo(
+    () => (isCompany ? filterCompanyJobs(visible, companyScope) : visible),
+    [isCompany, visible, companyScope],
+  );
+  const companyMatchingCount = useMemo(
+    () => (isCompany ? visible.filter(matchesCompanyServices).length : 0),
+    [isCompany, visible],
+  );
+  const emailJobsCount = useMemo(() => visible.filter((j) => !!j.contactEmail).length, [visible]);
+  const contractJobsCount = useMemo(
+    () => companyScoped.filter((j) => j.kind === "contract" || j.kind === "project").length,
+    [companyScoped],
+  );
+  const myLeadsCount = useMemo(
+    () => companyScoped.filter((j) => j.kind === "lead").length,
+    [companyScoped],
+  );
+  const companyFilteredEmailCount = useMemo(() => {
+    if (!isCompany) return 0;
+    return companyScoped.filter((j) => {
+      if (companyFilter === "contract" && j.kind !== "contract" && j.kind !== "project") return false;
+      if (companyFilter === "leads" && j.kind !== "lead") return false;
+      return Boolean(j.contactEmail);
+    }).length;
+  }, [isCompany, companyScoped, companyFilter]);
+  const draftedJobsCount = useMemo(() => visible.filter((j) => j.status === "DRAFTED").length, [visible]);
+  const highFitCount = useMemo(() => visible.filter((j) => (j.fit?.score || 0) >= STRONG_MATCH).length, [visible]);
+  // New jobs not worth keeping: a weak match, another kind of role, or somewhere you can't work.
+  const isPoorFit = (j: Job) =>
+    j.status === "NEW" && ((j.fit?.score ?? 0) < 35 || !!j.fit?.likelyMismatch || j.fit?.location?.ok === false);
+  const poorFitCount = useMemo(() => visible.filter(isPoorFit).length, [visible]);
 
   // Filtered & Sorted jobs
   const processed = useMemo(() => {
-    const list = jobs.filter((job) => {
-      if (filter === "auto-apply" && !job.contactEmail) return false;
-      if (filter === "drafted" && job.status !== "DRAFTED") return false;
-      if (filter === "sent" && job.status !== "SENT") return false;
-      if (filter === "high-fit" && (job.fit?.score || 0) < 40) return false;
+    const q = search.trim().toLowerCase();
+    const baseList = isCompany ? companyScoped : visible;
+    const list = baseList.filter((job) => {
+      if (fromSiteOnly && job.contactEmailSource !== "company-site") return false;
+      if (isCompany) {
+        if (companyFilter === "contract" && job.kind !== "contract" && job.kind !== "project") return false;
+        if (companyFilter === "leads" && job.kind !== "lead") return false;
+        if (hasEmailOnly && !job.contactEmail) return false;
+      } else {
+        if (filter === "auto-apply" && !job.contactEmail) return false;
+        if (filter === "drafted" && job.status !== "DRAFTED") return false;
+        if (filter === "high-fit" && (job.fit?.score || 0) < STRONG_MATCH) return false;
+        if (filter === "poor-fit" && !isPoorFit(job)) return false;
+        if (hasEmailOnly && !job.contactEmail) return false;
+      }
 
-      if (!search.trim()) return true;
-      const q = search.toLowerCase();
+      if (!q) return true;
       return (
-        job.role.toLowerCase().includes(q) ||
-        job.company.toLowerCase().includes(q) ||
+        (job.role || "").toLowerCase().includes(q) ||
+        (job.company || "").toLowerCase().includes(q) ||
         (job.contactEmail && job.contactEmail.toLowerCase().includes(q)) ||
         (job.location && job.location.toLowerCase().includes(q)) ||
-        (job.notes && job.notes.toLowerCase().includes(q))
+        (job.notes && job.notes.toLowerCase().includes(q)) ||
+        (isCompany &&
+          ((job.relevance?.services ?? []).some((s) => s.toLowerCase().includes(q)) ||
+            (job.relevance?.industries ?? []).some((i) => i.toLowerCase().includes(q))))
       );
     });
+
+    if (isCompany && sortBy === "score") {
+      return rankCompanyJobs(list);
+    }
 
     return list.sort((a, b) => {
       if (sortBy === "newest") {
@@ -81,13 +180,17 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
         const timeB = b.addedAt ? Date.parse(b.addedAt) : 0;
         return timeB - timeA;
       }
-      if (sortBy === "score") return (b.fit?.score || 0) - (a.fit?.score || 0);
-      if (sortBy === "company") return a.company.localeCompare(b.company);
-      if (sortBy === "role") return a.role.localeCompare(b.role);
+      if (sortBy === "score") {
+        const scoreA = a.fit ? a.fit.score : -1;
+        const scoreB = b.fit ? b.fit.score : -1;
+        return scoreB - scoreA;
+      }
+      if (sortBy === "company") return (a.company || "").localeCompare(b.company || "");
+      if (sortBy === "role") return (a.role || "").localeCompare(b.role || "");
       if (sortBy === "status") return a.status.localeCompare(b.status);
       return 0;
     });
-  }, [jobs, filter, search, sortBy]);
+  }, [visible, companyScoped, isCompany, companyFilter, hasEmailOnly, fromSiteOnly, filter, search, sortBy]);
 
   // Format a date key into user-friendly title
   const formatDayTitle = (dateKey: string): string => {
@@ -121,8 +224,9 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
     });
   };
 
-  // Group processed jobs by day (YYYY-MM-DD)
+  // Group processed jobs by day (YYYY-MM-DD) — skipped in company/flat mode to keep ~3200 rows responsive.
   const dayGroups = useMemo<DayGroup[]>(() => {
+    if (isCompany || viewMode !== "day-wise") return [];
     const groupsMap = new Map<string, Job[]>();
 
     for (const job of processed) {
@@ -142,10 +246,11 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
       const dayJobs = groupsMap.get(key)!;
       const emailCount = dayJobs.filter((j) => !!j.contactEmail).length;
       const draftedCount = dayJobs.filter((j) => j.status === "DRAFTED").length;
+      const scored = dayJobs.filter((j) => !isCompany || j.fit != null);
       const avgScore =
-        dayJobs.length > 0
-          ? Math.round(dayJobs.reduce((acc, j) => acc + (j.fit?.score || 0), 0) / dayJobs.length)
-          : 0;
+        scored.length > 0
+          ? Math.round(scored.reduce((acc, j) => acc + normalizeFitScore(j.fit?.score), 0) / scored.length)
+          : -1;
 
       return {
         dateKey: key,
@@ -156,12 +261,12 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
         avgScore,
       };
     });
-  }, [processed]);
+  }, [processed, isCompany, viewMode]);
 
   // Reset to page 1 on filter or search change
   useEffect(() => {
     setPage(1);
-  }, [filter, search, sortBy, pageSize]);
+  }, [filter, companyScope, companyFilter, hasEmailOnly, showOld, showRepeats, search, sortBy, pageSize]);
 
   const totalPages = Math.max(1, Math.ceil(processed.length / pageSize));
   const paginatedJobs = useMemo(() => {
@@ -170,19 +275,6 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
   }, [processed, page, pageSize]);
 
   // Fetch manually
-  const handleFetchEmailJobs = async () => {
-    setFetching(true);
-    try {
-      const res = await api.fetchSources({ keys: [], emailOnly: true, save: true });
-      toast(`Fetched ${res.saved?.added || 0} new auto-applicable email jobs!`, "success");
-      onRefresh();
-      void loadAutoFetchStatus();
-    } catch (err) {
-      toast((err as Error).message || "Fetch failed", "error");
-    } finally {
-      setFetching(false);
-    }
-  };
 
   // Trigger background auto-fetch cycle immediately
   const handleTriggerAutoFetch = async () => {
@@ -196,6 +288,35 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
       toast((err as Error).message || "Auto-fetch cycle failed", "error");
     } finally {
       setSyncingAutoFetch(false);
+    }
+  };
+
+  // Read LinkedIn/Indeed job alert emails after explicit consent, then save via the alerts source.
+  const handleReadAlerts = async () => {
+    if (
+      !confirm(
+        "Read your job alert emails? Only LinkedIn and Indeed alert mail is opened (read-only), and only the listings are kept.",
+      )
+    ) {
+      return;
+    }
+    setReadingAlerts(true);
+    try {
+      const scan = await api.readAlerts();
+      const fetched = await api.fetchSources({
+        keys: ["alerts"],
+        consent: true,
+        save: true,
+        emailOnly: false,
+      });
+      const added = fetched.saved?.added ?? 0;
+      toast(`Read ${scan.messages} alert email(s): ${added} new job(s) added.`, "success");
+      if (added > 0) setFilter("all");
+      onRefresh();
+    } catch (err) {
+      toast((err as Error).message || "Could not read job alerts", "error");
+    } finally {
+      setReadingAlerts(false);
     }
   };
 
@@ -238,6 +359,27 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
     }
   };
 
+  const draftableWithEmail = useMemo(
+    () => processed.filter((j) => isDraftableJob(j) && Boolean(j.contactEmail)),
+    [processed],
+  );
+
+  const readyDraftedQueue = useMemo(
+    () => processed.filter((j) => j.status === "DRAFTED" && Boolean(j.contactEmail) && !j.blockedReason && !j.sentAt),
+    [processed],
+  );
+
+  const selectAllWithEmail = () => {
+    if (draftableWithEmail.length === 0) {
+      toast("No draftable jobs with email match the current filters.", "info");
+      return;
+    }
+    setSelectedIds(new Set(draftableWithEmail.slice(0, MAX_DRAFT_BATCH_SIZE).map((j) => j.id)));
+    if (draftableWithEmail.length > MAX_DRAFT_BATCH_SIZE) {
+      toast(`Selected the first ${MAX_DRAFT_BATCH_SIZE} of ${draftableWithEmail.length} jobs with email (bulk draft limit).`, "info");
+    }
+  };
+
   const toggleSelectDay = (dayJobs: Job[]) => {
     const allSelected = dayJobs.every((j) => selectedIds.has(j.id));
     setSelectedIds((prev) => {
@@ -259,20 +401,29 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
     });
   };
 
+  const jobsById = useMemo(() => new Map(jobs.map((j) => [j.id, j])), [jobs]);
+  const selectedDraftableIds = useMemo(
+    () =>
+      [...selectedIds].filter((id) => {
+        const job = jobsById.get(id);
+        return job !== undefined && isDraftableJob(job);
+      }),
+    [selectedIds, jobsById],
+  );
+  const selectedAlreadyDraftedCount = useMemo(
+    () =>
+      selectedDraftableIds.filter((id) => {
+        const job = jobsById.get(id);
+        return job !== undefined && (job.hasDraft || job.status === "DRAFTED");
+      }).length,
+    [selectedDraftableIds, jobsById],
+  );
+
   // Bulk actions
   const handleBulkDraft = async () => {
-    if (selectedIds.size === 0) return;
-    setBulkActing(true);
-    try {
-      await api.draft({ jobIds: Array.from(selectedIds), force: true });
-      toast(`Started batch drafting for ${selectedIds.size} jobs!`, "success");
-      setSelectedIds(new Set());
-      onRefresh();
-    } catch (err) {
-      toast((err as Error).message || "Bulk drafting failed", "error");
-    } finally {
-      setBulkActing(false);
-    }
+    if (selectedDraftableIds.length === 0) return;
+    const started = await bulkDraft.startDraft(selectedDraftableIds, { force: redraft });
+    if (started) setSelectedIds(new Set());
   };
 
   const handleBulkMarkSent = async () => {
@@ -290,418 +441,409 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
     }
   };
 
+  const handleBulkDelete = async () => {
+    if (selectedIds.size === 0) return;
+    const n = selectedIds.size;
+    if (!confirm(`Delete ${n} job(s)? Their drafts are deleted too, and the next fetch won't add them back.`)) return;
+    setBulkActing(true);
+    try {
+      const { removed } = await api.deleteJobs(Array.from(selectedIds));
+      toast(`Deleted ${removed} job(s)`, "success");
+      setSelectedIds(new Set());
+      onRefresh();
+    } catch (err) {
+      toast((err as Error).message || "Could not delete", "error");
+    } finally {
+      setBulkActing(false);
+    }
+  };
+
+  const handleDeleteOne = async (e: React.MouseEvent, job: Job) => {
+    e.stopPropagation();
+    if (!confirm(`Delete "${job.role}" at ${job.company}? The next fetch won't add it back.`)) return;
+    try {
+      await api.deleteJob(job.id);
+      toast(`Deleted ${job.company}`, "success");
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(job.id);
+        return next;
+      });
+      onRefresh();
+    } catch (err) {
+      toast((err as Error).message || "Could not delete", "error");
+    }
+  };
+
   // Render a single Job Card with high visual hierarchy
   const renderJobCard = (job: Job) => {
     const isDraftingThis = draftingId === job.id;
     const isSelected = selectedIds.has(job.id);
-    const score = job.fit?.score || 0;
+    const hasScore = !isCompany || job.fit != null;
+    const score = hasScore ? normalizeFitScore(job.fit?.score) : null;
+    const displayTitle = isCompany
+      ? job.role || job.company || job.contactEmail || job.applyUrl || "Unnamed lead"
+      : job.role;
+    const kindLabel =
+      isCompany && job.kind
+        ? job.kind.charAt(0).toUpperCase() + job.kind.slice(1)
+        : null;
+    const metaParts = isCompany
+      ? [job.role ? job.company : "", job.location, job.source].filter(Boolean)
+      : [job.company, job.location].filter(Boolean);
 
-    const avatarGradients = [
-      "from-indigo-500 via-violet-600 to-purple-600",
-      "from-emerald-500 via-teal-600 to-cyan-600",
-      "from-violet-500 via-fuchsia-600 to-pink-600",
-      "from-amber-500 via-orange-600 to-red-600",
-      "from-blue-500 via-indigo-600 to-violet-600",
-      "from-rose-500 via-pink-600 to-purple-600",
-    ];
-    const gradientIndex =
-      Math.abs((job.company || "Direct").split("").reduce((acc, c) => acc + c.charCodeAt(0), 0)) %
-      avatarGradients.length;
-    const avatarBg = avatarGradients[gradientIndex];
-    const companyInitials = (job.company || "Job")
-      .split(" ")
-      .map((w) => w[0])
-      .filter(Boolean)
-      .slice(0, 2)
-      .join("")
-      .toUpperCase();
+    const label = job.deadAddress ? "Dead address" : job.blockedReason ? "Needs fixing" : job.status.charAt(0) + job.status.slice(1).toLowerCase();
+    const statusTone: BadgeTone = job.blockedReason || job.deadAddress
+      ? "rose"
+      : STATUS_BADGE_TONE[job.status];
 
     return (
-      <div
+      <Card
         key={job.id}
+        variant={isSelected ? "selected" : "default"}
+        radius="xl"
+        padding="sm"
+        interactive
         onClick={() => onSelectJob(job)}
-        className={`group p-4.5 sm:p-5 rounded-2xl border transition-all cursor-pointer flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${
-          isSelected
-            ? "bg-indigo-50/70 border-indigo-400 shadow-md ring-1 ring-indigo-300"
-            : "bg-white border-slate-200/90 hover:border-indigo-400 hover:shadow-lg hover:-translate-y-0.5"
-        }`}
+        className="flex flex-col gap-1.5 min-w-0"
       >
-        {/* Left: Checkbox + Avatar + Role & Core Details */}
-        <div className="flex items-start gap-3.5 sm:gap-4 min-w-0 flex-1">
-          {/* Select Checkbox */}
-          <div onClick={(e) => toggleSelect(e, job.id)} className="pt-1.5 shrink-0">
-            <input
-              type="checkbox"
-              checked={isSelected}
-              readOnly
-              className="size-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer border-slate-300 bg-white"
-            />
-          </div>
-
-          {/* Company Monogram Avatar */}
-          <div
-            className={`size-11 sm:size-12 shrink-0 rounded-2xl bg-gradient-to-tr ${avatarBg} flex items-center justify-center font-black text-xs sm:text-sm text-white shadow-sm ring-2 ring-white group-hover:scale-105 transition-transform`}
+        <div className="flex items-start gap-2 min-w-0">
+          <input
+            type="checkbox"
+            checked={isSelected}
+            readOnly
+            aria-label={`Select ${displayTitle}`}
+            onClick={(e) => toggleSelect(e, job.id)}
+            className="mt-0.5 size-4 shrink-0 cursor-pointer"
+          />
+          <h3 className="flex-1 min-w-0 truncate text-sm font-semibold text-slate-900" title={displayTitle}>
+            {displayTitle}
+          </h3>
+          {kindLabel && (
+            <Badge tone="indigo" size="card" className="shrink-0">
+              {kindLabel}
+            </Badge>
+          )}
+          <Badge
+            tone={job.contactEmail ? "emerald" : "slate"}
+            size="card"
+            bordered
+            className="shrink-0"
           >
-            {companyInitials || "JO"}
-          </div>
-
-          <div className="space-y-1.5 min-w-0 flex-1">
-            {/* Primary Row: Job Role Title & Mobile Status */}
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <h3 className="text-base sm:text-lg font-black text-slate-900 group-hover:text-indigo-600 transition-colors tracking-tight leading-snug line-clamp-1">
-                  {job.role}
-                </h3>
-                {/* Company Name & Location Subtitle */}
-                <div className="flex items-center gap-2 text-xs text-slate-600 font-medium mt-0.5 flex-wrap">
-                  <span className="font-extrabold text-indigo-600 tracking-tight">{job.company}</span>
-                  {job.location && (
-                    <>
-                      <span className="text-slate-300">·</span>
-                      <span className="text-slate-500 flex items-center gap-1">📍 {job.location}</span>
-                    </>
-                  )}
-                  {job.location?.toLowerCase().includes("remote") && (
-                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-cyan-50 text-cyan-700 border border-cyan-200">
-                      Remote
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Status Tag (mobile view) */}
-              <span
-                className={`shrink-0 lg:hidden px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider ${
-                  job.status === "DRAFTED"
-                    ? "bg-purple-50 text-purple-700 border border-purple-200"
-                    : job.status === "SENT"
-                    ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                    : job.status === "REPLIED"
-                    ? "bg-amber-50 text-amber-700 border border-amber-200"
-                    : job.status === "REJECTED"
-                    ? "bg-rose-50 text-rose-700 border border-rose-200"
-                    : "bg-slate-100 text-slate-600 border border-slate-200"
-                }`}
-              >
-                {job.status === "DRAFTED" ? "⚡ Draft Ready" : job.status}
-              </span>
-            </div>
-
-            {/* Metadata Strip: Match Score + Email/Portal Route */}
-            <div className="flex items-center gap-2 flex-wrap pt-0.5">
-              {/* Match Score Badge */}
-              <div
-                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-xl text-xs font-bold ${
-                  score >= 50
-                    ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                    : score >= 40
-                    ? "bg-indigo-50 text-indigo-700 border border-indigo-200"
-                    : "bg-slate-100 text-slate-600 border border-slate-200"
-                }`}
-              >
-                <span
-                  className={`size-1.5 rounded-full ${
-                    score >= 50 ? "bg-emerald-500" : score >= 40 ? "bg-indigo-500" : "bg-slate-400"
-                  }`}
-                />
-                <span>{score}% Match</span>
-              </div>
-
-              {/* Application Route Pill */}
-              {job.contactEmail ? (
-                <div
-                  onClick={(e) => handleCopyEmail(e, job.contactEmail!)}
-                  className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-xl text-xs font-mono font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 hover:border-emerald-300 transition-all cursor-pointer"
-                  title="Direct Recruiter Email: Click to copy"
-                >
-                  <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  <span>Direct: {job.contactEmail}</span>
-                  <svg className="w-3 h-3 opacity-60 group-hover:opacity-100" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
-                  </svg>
-                </div>
-              ) : (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-xl text-xs text-slate-500 bg-slate-100 border border-slate-200">
-                  🌐 External Portal
-                </span>
-              )}
-
-              {/* Ingestion Source */}
-              {job.source && (
-                <span className="text-[10px] text-slate-500 font-mono">
-                  via {job.source === "hn" || job.source === "hn-who-is-hiring" ? "Hacker News" : job.source}
-                </span>
-              )}
-            </div>
-          </div>
+            {job.contactEmail ? "Email" : "No email"}
+          </Badge>
+          <Badge tone={statusTone} size="card" className="shrink-0">{label}</Badge>
         </div>
 
-        {/* Right: Status Pill & Action Buttons */}
-        <div className="flex items-center justify-between lg:justify-end gap-3 shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-slate-100">
-          {/* Desktop Status Tag */}
-          <span
-            className={`hidden lg:inline-flex px-3 py-1 rounded-xl text-[11px] font-black uppercase tracking-wider ${
-              job.status === "DRAFTED"
-                ? "bg-purple-50 text-purple-700 border border-purple-200"
-                : job.status === "SENT"
-                ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                : job.status === "REPLIED"
-                ? "bg-amber-50 text-amber-700 border border-amber-200"
-                : job.status === "REJECTED"
-                ? "bg-rose-50 text-rose-700 border border-rose-200"
-                : "bg-slate-100 text-slate-600 border border-slate-200"
-            }`}
-          >
-            {job.status === "DRAFTED" ? "⚡ Draft Ready" : job.status}
-          </span>
-
-          {/* Primary Action Button (State Aware) */}
-          <div className="flex items-center gap-2">
-            {job.status === "NEW" && (
-              <button
-                type="button"
-                onClick={(e) => handleQuickDraft(e, job)}
-                disabled={isDraftingThis}
-                className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-purple-600 hover:from-violet-500 hover:to-purple-500 text-white text-xs font-black shadow-md shadow-indigo-500/20 hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50 transition-all flex items-center gap-1.5 cursor-pointer"
-              >
-                {isDraftingThis ? (
-                  <>
-                    <svg className="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                    </svg>
-                    <span>Writing...</span>
-                  </>
-                ) : (
-                  <>
-                    <svg className="w-3.5 h-3.5 text-amber-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
-                    </svg>
-                    <span>Draft with Ollama</span>
-                  </>
-                )}
-              </button>
+        <p className="truncate text-xs text-slate-600">
+          {score !== null && (
+            <span className={score >= STRONG_MATCH ? "font-bold text-emerald-700" : "font-bold text-indigo-700"}>{score}%</span>
+          )}
+          {metaParts.map((part, idx) => (score !== null || idx > 0 ? ` · ${part}` : part))}
+          {isCompany && job.contactName ? `${score !== null || metaParts.length > 0 ? " · " : ""}${job.contactName}` : ""}
+        </p>
+        {isCompany && job.relevance && (job.relevance.services.length > 0 || job.relevance.industries.length > 0 || !job.relevance.relevant) && (
+          <div className="flex flex-wrap gap-1">
+            {job.relevance.services.map((svc) => (
+              <Badge key={`svc-${svc}`} tone="sky" size="tag" bordered>
+                {svc}
+              </Badge>
+            ))}
+            {job.relevance.industries.map((ind) => {
+              const matched = job.relevance?.companyIndustries?.some(
+                (ci) => ci.toLowerCase() === ind.toLowerCase(),
+              );
+              return (
+                <Badge
+                  key={`ind-${ind}`}
+                  tone={matched ? "emerald" : "slate"}
+                  size="tag"
+                  className={
+                    matched
+                      ? "font-bold border border-emerald-300"
+                      : "border border-slate-200/70"
+                  }
+                >
+                  {ind}
+                </Badge>
+              );
+            })}
+            {!job.relevance.relevant && job.kind !== "lead" && (
+              <Badge tone="amber" size="tag" bordered>
+                Off-field
+              </Badge>
             )}
+          </div>
+        )}
+        {!isCompany && (
+          job.fit?.location?.ok === false ? (
+            <p className="truncate text-xs text-rose-700">{job.fit.location.note}</p>
+          ) : job.fit?.likelyMismatch ? (
+            <p className="truncate text-xs text-slate-500">Different kind of role</p>
+          ) : null
+        )}
 
-            {job.status === "DRAFTED" && (
-              <button
-                type="button"
-                onClick={() => onSelectJob(job)}
-                className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-black shadow-md shadow-emerald-500/20 hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center gap-1.5 cursor-pointer"
-              >
-                <span>🚀 Review & Send</span>
-              </button>
-            )}
-
-            {job.status === "SENT" && (
-              <span className="px-3 py-1.5 rounded-xl text-xs font-black bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1.5">
-                <span>✅ Sent via SMTP</span>
-              </span>
-            )}
-
-            {job.status === "REPLIED" && (
-              <span className="px-3 py-1.5 rounded-xl text-xs font-black bg-amber-50 text-amber-700 border border-amber-200 flex items-center gap-1.5">
-                <span>📬 Replied</span>
-              </span>
-            )}
-
-            {job.status === "REJECTED" && (
-              <span className="px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200 flex items-center gap-1.5">
-                <span>❌ Closed</span>
-              </span>
-            )}
-
-            {/* Secondary Details Button */}
+        <div className="mt-auto flex items-center gap-2 min-w-0">
+          {job.contactEmail ? (
             <button
               type="button"
-              onClick={() => onSelectJob(job)}
-              className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-900 text-xs font-bold transition-all border border-slate-200 flex items-center gap-1 cursor-pointer"
-              title="Open full application details"
+              onClick={(e) => handleCopyEmail(e, job.contactEmail!)}
+              className="min-w-0 flex-1 truncate text-left text-xs text-slate-500 hover:text-indigo-700 cursor-pointer"
+              title="Click to copy"
             >
-              <span>Details</span>
-              <span className="text-[10px]">→</span>
+              {job.contactEmail}
+              {job.contactEmailSource === "company-site" && (
+                <Badge tone="sky" size="micro" strong className="ml-1.5" title="Email read from the company's own website">
+                  site
+                </Badge>
+              )}
             </button>
-          </div>
+          ) : isCompany ? (
+            <span className="flex-1 truncate text-xs text-slate-500">{job.applyUrl || "No email"}</span>
+          ) : (
+            <span className="flex-1 truncate text-xs text-slate-500">{job.companyUrl ? "Apply on website · company site found" : "Apply on website"}</span>
+          )}
+          <Button
+            variant="danger-text"
+            size="xs"
+            onClick={(e) => void handleDeleteOne(e, job)}
+            aria-label={`Delete ${displayTitle}`}
+          >
+            Delete
+          </Button>
+          {job.status === "DRAFTED" ? (
+            <Button
+              variant={job.contactEmail ? "success" : "dark"}
+              size="xs"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectJob(job, job.contactEmail && !job.blockedReason ? readyDraftedQueue : undefined);
+              }}
+            >
+              {job.contactEmail ? "Review & send" : "Open draft"}
+            </Button>
+          ) : !isCompany && job.status === "NEW" ? (
+            <Button
+              variant="primary"
+              size="xs"
+              loading={isDraftingThis}
+              onClick={(e) => handleQuickDraft(e, job)}
+            >
+              {isDraftingThis ? "Writing…" : "Write letter"}
+            </Button>
+          ) : (
+            <>
+              {isCompany && job.status === "NEW" && (
+                <Button
+                  variant="primary"
+                  size="xs"
+                  loading={isDraftingThis}
+                  onClick={(e) => handleQuickDraft(e, job)}
+                >
+                  {isDraftingThis ? "Drafting…" : "Draft pitch"}
+                </Button>
+              )}
+              <Button variant="dark" size="xs">
+                Open
+              </Button>
+            </>
+          )}
         </div>
-      </div>
+      </Card>
     );
   };
 
   return (
-    <div className="space-y-6 animate-fade-in relative pb-16">
-      {/* Top Banner with Auto-Fetch Engine Live Status */}
-      <div className="p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <span className="text-xl">🎯</span>
-              <h1 className="text-2xl font-black text-slate-900 tracking-tight">
-                Auto-Apply Jobs Hub
-              </h1>
-              <span className="px-3 py-0.5 rounded-full text-xs font-extrabold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                {emailJobsCount} with Direct Recruiter Email
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 mt-1">
-              Automated background lead ingestion with day-wise tracking and 1-click SMTP application delivery.
-            </p>
+    <div className="space-y-3 animate-fade-in relative pb-16">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900 leading-tight">{isCompany ? "Jobs & Leads" : "Jobs"}</h1>
+          <p className="text-xs text-slate-600 mt-0.5">
+            {isCompany ? (
+              `${visible.length} total, ${emailJobsCount} have an email address.`
+            ) : (
+              <>
+                {emailJobsCount} have an email address. New jobs are fetched
+                {autoFetch?.intervalHours ? ` every ${autoFetch.intervalHours} hours` : ` daily at ${autoFetch?.fetchAt ?? "09:00"}`}.
+              </>
+            )}
+          </p>
+        </div>
+        {isCompany ? (
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="md" onClick={() => setImportCsvOpen(true)}>
+              Import CSV
+            </Button>
+            <Button variant="primary" size="md" onClick={() => setAddLeadOpen(true)}>
+              Add lead
+            </Button>
           </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleFetchEmailJobs}
-              disabled={fetching}
-              className="px-4 py-2.5 rounded-2xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-black transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50"
+        ) : (
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="md"
+              loading={readingAlerts}
+              disabled={syncingAutoFetch || autoFetch?.running}
+              onClick={handleReadAlerts}
             >
-              <svg className={`w-4 h-4 ${fetching ? "animate-spin" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-              </svg>
-              <span>{fetching ? "Scanning..." : "Manual Fetch"}</span>
-            </button>
+              {readingAlerts ? "Reading…" : "Read job alerts"}
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              loading={syncingAutoFetch}
+              disabled={autoFetch?.running}
+              onClick={handleTriggerAutoFetch}
+            >
+              {syncingAutoFetch ? "Fetching…" : "Fetch new jobs"}
+            </Button>
           </div>
-        </div>
-
-        {/* Regular Auto-Fetch Background Engine Bar */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 px-4.5 rounded-2xl bg-gradient-to-r from-emerald-50/90 via-teal-50/60 to-indigo-50/50 border border-emerald-200/90 text-xs">
-          <div className="flex items-center gap-3">
-            <span className="relative flex h-2.5 w-2.5 shrink-0">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500" />
-            </span>
-            <div>
-              <span className="font-black text-emerald-950">
-                Automatic Lead Ingestion: Active
-              </span>
-              <span className="text-emerald-800 ml-2 font-medium">
-                (Runs every {autoFetch?.intervalHours ?? 4} hours automatically)
-              </span>
-              {autoFetch?.lastRunAt && (
-                <div className="text-[11px] text-emerald-700 mt-0.5">
-                  Last cycle: {new Date(autoFetch.lastRunAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · Added {autoFetch.lastAdded} leads ({autoFetch.totalRuns} cycles completed)
-                </div>
-              )}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleTriggerAutoFetch}
-            disabled={syncingAutoFetch || autoFetch?.running}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs shadow-md shadow-emerald-500/20 hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
-          >
-            <svg className={`w-3.5 h-3.5 ${syncingAutoFetch ? "animate-spin" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-            </svg>
-            <span>{syncingAutoFetch ? "Ingesting..." : "⚡ Run Auto-Fetch Now"}</span>
-          </button>
-        </div>
+        )}
       </div>
 
       {/* Filter Tabs, Search Bar, Day-Wise Toggle, and Sort Controls */}
-      <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         {/* Filter Pills */}
-        <div className="flex items-center gap-1.5 p-1.5 rounded-2xl bg-slate-100/90 border border-slate-200/80 shadow-xs backdrop-blur-md overflow-x-auto">
-          <button
-            type="button"
+        {isCompany ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Tabs.List tone="indigo">
+              <Tabs.Tab
+                tone="indigo"
+                active={companyScope === "matching"}
+                onClick={() => setCompanyScope("matching")}
+                count={companyMatchingCount}
+              >
+                Matching our services
+              </Tabs.Tab>
+              <Tabs.Tab
+                active={companyScope === "all"}
+                onClick={() => setCompanyScope("all")}
+                count={visible.length}
+              >
+                All posts
+              </Tabs.Tab>
+            </Tabs.List>
+
+            <Tabs.List>
+              <Tabs.Tab
+                active={companyFilter === "all"}
+                onClick={() => setCompanyFilter("all")}
+                count={companyScoped.length}
+              >
+                All
+              </Tabs.Tab>
+              <Tabs.Tab
+                active={companyFilter === "contract"}
+                onClick={() => setCompanyFilter("contract")}
+                count={contractJobsCount}
+              >
+                Contract or freelance
+              </Tabs.Tab>
+              <Tabs.Tab
+                active={companyFilter === "leads"}
+                onClick={() => setCompanyFilter("leads")}
+                count={myLeadsCount}
+              >
+                My leads
+              </Tabs.Tab>
+            </Tabs.List>
+
+            <CheckChip
+              tone="emerald"
+              size="md"
+              checked={hasEmailOnly}
+              onChange={(e) => setHasEmailOnly(e.target.checked)}
+              count={companyFilteredEmailCount}
+            >
+              Has email
+            </CheckChip>
+          </div>
+        ) : (
+        <Tabs.List>
+          <Tabs.Tab
+            active={filter === "auto-apply"}
             onClick={() => setFilter("auto-apply")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 cursor-pointer ${
-              filter === "auto-apply"
-                ? "bg-white text-slate-900 shadow-sm font-black"
-                : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
-            }`}
+            badge={
+              <Badge
+                tone={filter === "auto-apply" ? "emerald" : "slate"}
+                size="pill"
+                bordered={filter === "auto-apply"}
+                strong={filter !== "auto-apply"}
+              >
+                {emailJobsCount}
+              </Badge>
+            }
           >
-            <span>🎯 100% Auto-Apply</span>
-            <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
-                filter === "auto-apply"
-                  ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                  : "bg-slate-200/80 text-slate-700"
-              }`}
-            >
-              {emailJobsCount}
-            </span>
-          </button>
+            ✉️ Has email
+          </Tabs.Tab>
 
-          <button
-            type="button"
+          <Tabs.Tab
+            active={filter === "all"}
             onClick={() => setFilter("all")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 cursor-pointer ${
-              filter === "all"
-                ? "bg-white text-slate-900 shadow-sm font-black"
-                : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
-            }`}
+            count={visible.length}
           >
-            <span>All Openings</span>
-            <span className="text-[10px] opacity-75 font-mono">({jobs.length})</span>
-          </button>
+            All Openings
+          </Tabs.Tab>
 
-          <button
-            type="button"
+          <Tabs.Tab
+            active={filter === "drafted"}
             onClick={() => setFilter("drafted")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 cursor-pointer ${
-              filter === "drafted"
-                ? "bg-white text-slate-900 shadow-sm font-black"
-                : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
-            }`}
+            badge={
+              <Badge
+                tone={filter === "drafted" ? "purple" : "slate"}
+                size="pill"
+                bordered={filter === "drafted"}
+                strong={filter !== "drafted"}
+              >
+                {draftedJobsCount}
+              </Badge>
+            }
           >
-            <span>Drafted</span>
-            <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
-                filter === "drafted"
-                  ? "bg-purple-50 text-purple-700 border border-purple-200"
-                  : "bg-slate-200/80 text-slate-700"
-              }`}
-            >
-              {draftedJobsCount}
-            </span>
-          </button>
+            Drafted
+          </Tabs.Tab>
 
-          <button
-            type="button"
-            onClick={() => setFilter("sent")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 cursor-pointer ${
-              filter === "sent"
-                ? "bg-white text-slate-900 shadow-sm font-black"
-                : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
-            }`}
-          >
-            <span>Sent</span>
-            <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
-                filter === "sent"
-                  ? "bg-indigo-50 text-indigo-700 border border-indigo-200"
-                  : "bg-slate-200/80 text-slate-700"
-              }`}
-            >
-              {sentJobsCount}
-            </span>
-          </button>
-
-          <button
-            type="button"
+          <Tabs.Tab
+            active={filter === "high-fit"}
             onClick={() => setFilter("high-fit")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 cursor-pointer ${
-              filter === "high-fit"
-                ? "bg-white text-slate-900 shadow-sm font-black"
-                : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
-            }`}
+            badge={
+              <Badge
+                tone={filter === "high-fit" ? "emerald" : "slate"}
+                size="pill"
+                bordered={filter === "high-fit"}
+                strong={filter !== "high-fit"}
+              >
+                {highFitCount}
+              </Badge>
+            }
           >
-            <span>High Fit (40%+)</span>
-            <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
-                filter === "high-fit"
-                  ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                  : "bg-slate-200/80 text-slate-700"
-              }`}
-            >
-              {highFitCount}
-            </span>
-          </button>
-        </div>
+            Strong ({STRONG_MATCH}%+)
+          </Tabs.Tab>
+
+          <Tabs.Tab
+            active={filter === "poor-fit"}
+            onClick={() => setFilter("poor-fit")}
+            title="New jobs under 35%, another kind of role, or somewhere you can't work. Select all and delete to clean up."
+            badge={
+              <Badge
+                tone={filter === "poor-fit" ? "rose" : "slate"}
+                size="pill"
+                bordered={filter === "poor-fit"}
+                strong={filter !== "poor-fit"}
+              >
+                {poorFitCount}
+              </Badge>
+            }
+          >
+            Poor fit
+          </Tabs.Tab>
+        </Tabs.List>
+        )}
 
         {/* View Mode Toggle + Search & Sort Controls */}
         <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
-          {/* Day-Wise vs Flat View Switcher */}
+          {/* Day-Wise vs Flat View Switcher (personal view only; company stays paged) */}
+          {!isCompany && (
           <div className="flex items-center p-1 rounded-xl bg-slate-100 border border-slate-200 text-xs font-bold shrink-0">
             <button
               type="button"
@@ -713,7 +855,7 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
               }`}
             >
               <span>📅 Day-Wise</span>
-              <span className="text-[10px] opacity-75 font-mono">({dayGroups.length}d)</span>
+              <span className="text-xs opacity-75 font-mono">({dayGroups.length}d)</span>
             </button>
             <button
               type="button"
@@ -727,6 +869,7 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
               <span>📋 Flat List</span>
             </button>
           </div>
+          )}
 
           {/* Sort Selector */}
           <div className="relative shrink-0">
@@ -769,50 +912,125 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
         </div>
       </div>
 
+
       {/* Select All Toggle Strip */}
       {processed.length > 0 && (
-        <div className="flex items-center justify-between text-xs text-slate-500 px-1">
-          <button
-            type="button"
-            onClick={selectAllShown}
-            className="flex items-center gap-2 font-semibold hover:text-slate-900 transition-colors cursor-pointer"
-          >
-            <input
-              type="checkbox"
-              readOnly
-              checked={selectedIds.size > 0 && selectedIds.size === processed.length}
-              className="rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-            />
-            <span>
-              {selectedIds.size === processed.length ? "Deselect all" : `Select all ${processed.length} shown`}
-            </span>
-          </button>
-          <span className="font-mono text-[11px] text-slate-500">
-            Showing {processed.length} openings {viewMode === "day-wise" && `across ${dayGroups.length} discovery days`}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 px-1">
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={selectAllShown}
+              className="flex items-center gap-2 font-semibold hover:text-slate-900 transition-colors cursor-pointer"
+            >
+              <input
+                type="checkbox"
+                readOnly
+                checked={selectedIds.size > 0 && selectedIds.size === processed.length}
+                className="rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+              />
+              <span>
+                {selectedIds.size === processed.length ? "Deselect all" : `Select all ${processed.length} shown`}
+              </span>
+            </button>
+            {draftableWithEmail.length > 0 && (
+              <Button
+                variant="soft-emerald-chip"
+                size="none"
+                onClick={selectAllWithEmail}
+                className="px-2.5 py-1 rounded-lg font-bold"
+              >
+                Select all with email (
+                {draftableWithEmail.length > MAX_DRAFT_BATCH_SIZE
+                  ? `first ${MAX_DRAFT_BATCH_SIZE} of ${draftableWithEmail.length}`
+                  : draftableWithEmail.length}
+                )
+              </Button>
+            )}
+            {!isCompany && filter !== "auto-apply" && (
+              <CheckChip
+                tone="emerald"
+                checked={hasEmailOnly}
+                onChange={(e) => setHasEmailOnly(e.target.checked)}
+              >
+                Has email
+              </CheckChip>
+            )}
+            {staleCount > 0 && (
+              <label className="flex items-center gap-1.5 text-slate-600 cursor-pointer select-none">
+                <input type="checkbox" checked={showOld} onChange={(e) => setShowOld(e.target.checked)} />
+                {staleCount} older than 60 days
+              </label>
+            )}
+            {repeatCount > 0 && (
+              <label className="flex items-center gap-1.5 text-slate-600 cursor-pointer select-none">
+                <input type="checkbox" checked={showRepeats} onChange={(e) => setShowRepeats(e.target.checked)} />
+                {repeatCount} at places already applied to
+              </label>
+            )}
+            {fromSiteCount > 0 && (
+              <CheckChip
+                tone="sky"
+                checked={fromSiteOnly}
+                onChange={(e) => setFromSiteOnly(e.target.checked)}
+                title="Contact email was read from the company's own website"
+              >
+                Email from company site ({fromSiteCount})
+              </CheckChip>
+            )}
+          </div>
+          <span className="font-mono text-xs text-slate-500">
+            Showing {processed.length} {isCompany ? "items" : "openings"} {!isCompany && viewMode === "day-wise" && `across ${dayGroups.length} discovery days`}
           </span>
         </div>
       )}
 
+      <BulkDraftProgress
+        batchState={bulkDraft.batchState}
+        jobs={jobs}
+        isCompany={isCompany}
+        cancelling={bulkDraft.cancelling}
+        onCancel={() => void bulkDraft.cancel()}
+        onDismiss={bulkDraft.dismiss}
+        onReviewQueue={onReviewQueue}
+        onOpenNoEmailDrafts={onOpenNoEmailDrafts}
+      />
+
       {/* Main Openings Content */}
       {processed.length === 0 ? (
-        <div className="p-12 text-center rounded-3xl bg-white border border-slate-200 space-y-4 shadow-sm">
+        <Card radius="3xl" padding="lg" className="text-center space-y-4 shadow-sm">
           <div className="size-14 rounded-2xl bg-indigo-50 text-indigo-600 border border-indigo-100 mx-auto flex items-center justify-center text-xl shadow-xs">
             🔍
           </div>
-          <h3 className="font-black text-slate-900 text-lg tracking-tight">No openings match your filter criteria</h3>
+          <h3 className="font-black text-slate-900 text-lg tracking-tight">
+            {isCompany ? "No jobs or leads match your filter criteria" : "No openings match your filter criteria"}
+          </h3>
           <p className="text-xs text-slate-500 max-w-sm mx-auto">
-            Try switching to "100% Auto-Apply" or "All Openings", clearing search terms, or triggering an auto-fetch scan.
+            {isCompany
+              ? "Add a lead by hand, import a CSV file, or clear your search and filters."
+              : "Try switching to \"Has email\" or \"All Openings\", clearing search terms, or triggering an auto-fetch scan."}
           </p>
-          <button
-            type="button"
-            onClick={handleTriggerAutoFetch}
-            disabled={syncingAutoFetch}
-            className="px-5 py-2.5 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-xs font-extrabold shadow-md shadow-indigo-500/20 transition-all inline-flex items-center gap-2 cursor-pointer"
-          >
-            ⚡ Scan for New Openings
-          </button>
-        </div>
-      ) : viewMode === "day-wise" ? (
+          {isCompany ? (
+            <div className="flex items-center justify-center gap-2">
+              <Button variant="outline" size="compact" onClick={() => setImportCsvOpen(true)}>
+                Import CSV
+              </Button>
+              <Button variant="primary" size="compact" onClick={() => setAddLeadOpen(true)}>
+                Add lead
+              </Button>
+            </div>
+          ) : (
+            <Button
+              variant="gradient"
+              size="lg"
+              loading={syncingAutoFetch}
+              onClick={handleTriggerAutoFetch}
+              className="transition-all inline-flex items-center gap-2"
+            >
+              ⚡ Scan for New Openings
+            </Button>
+          )}
+        </Card>
+      ) : !isCompany && viewMode === "day-wise" ? (
         /* Day-Wise Grouped View */
         <div className="space-y-6">
           {dayGroups.map((day) => {
@@ -832,18 +1050,22 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
                           {day.title}
                         </h2>
                         {day.dateKey !== "unknown" && (
-                          <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[10px] font-mono text-slate-500">
+                          <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-xs font-mono text-slate-500">
                             {day.dateKey}
                           </span>
                         )}
-                        <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-indigo-100 text-indigo-800">
+                        <Badge tone="indigo" size="pill-md" strong>
                           {day.jobs.length} leads
-                        </span>
+                        </Badge>
                       </div>
-                      <div className="flex items-center gap-2 text-[11px] text-slate-500 font-medium mt-0.5">
-                        <span className="text-emerald-700 font-bold">✉️ {day.emailCount} Direct Recruiter Emails</span>
-                        <span>·</span>
-                        <span>Avg Fit: {day.avgScore}%</span>
+                      <div className="flex items-center gap-2 text-xs text-slate-500 font-medium mt-0.5">
+                        <span className="text-emerald-700 font-bold">✉️ {day.emailCount} Direct Emails</span>
+                        {day.avgScore >= 0 && (
+                          <>
+                            <span>·</span>
+                            <span>Avg Fit: {day.avgScore}%</span>
+                          </>
+                        )}
                         {day.draftedCount > 0 && (
                           <>
                             <span>·</span>
@@ -855,22 +1077,20 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
                   </div>
 
                   <div className="flex items-center gap-2 self-end sm:self-auto shrink-0">
-                    <button
-                      type="button"
+                    <Button
+                      variant={isDayAllSelected ? "primary-bordered" : "outline-subtle"}
+                      size="none"
                       onClick={() => toggleSelectDay(day.jobs)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all border cursor-pointer ${
-                        isDayAllSelected
-                          ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
-                          : "bg-white hover:bg-slate-100 text-slate-700 border-slate-200 shadow-xs"
-                      }`}
+                      className="px-3 py-1.5 rounded-xl text-xs font-bold transition-all"
                     >
                       {isDayAllSelected ? "Deselect Day" : `Select Day (${day.jobs.length})`}
-                    </button>
+                    </Button>
 
-                    <button
-                      type="button"
+                    <Button
+                      variant="outline-muted"
+                      size="icon-sm"
                       onClick={() => toggleCollapseDay(day.dateKey)}
-                      className="p-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 text-xs transition-all shadow-xs cursor-pointer"
+                      className="transition-all"
                       title={isCollapsed ? "Expand Day" : "Collapse Day"}
                     >
                       <svg
@@ -881,13 +1101,13 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
                       >
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
                       </svg>
-                    </button>
+                    </Button>
                   </div>
                 </div>
 
                 {/* Day Job Cards */}
                 {!isCollapsed && (
-                  <div className="space-y-3 pl-2 sm:pl-4 border-l-2 border-indigo-100/80">
+                  <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
                     {day.jobs.map(renderJobCard)}
                   </div>
                 )}
@@ -897,14 +1117,14 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
         </div>
       ) : (
         /* Flat Paginated View */
-        <div className="space-y-3.5">
-          {paginatedJobs.map(renderJobCard)}
+        <div className="space-y-3">
+          <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">{paginatedJobs.map(renderJobCard)}</div>
 
           {/* Pagination Controls */}
-          <div className="p-4 rounded-2xl bg-white border border-slate-200/80 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs">
+          <Card variant="flat" radius="2xl" padding="md" className="flex flex-col sm:flex-row items-center justify-between gap-4 text-xs">
             <div className="text-slate-500 flex items-center gap-3 font-mono">
               <span>
-                Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, processed.length)} of {processed.length} openings
+                Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, processed.length)} of {processed.length} {isCompany ? "items" : "openings"}
               </span>
               <div className="flex items-center gap-1.5 font-sans">
                 <span>Per page:</span>
@@ -921,74 +1141,127 @@ export function JobsView({ jobs, health: _health, onSelectJob, onRefresh }: Jobs
             </div>
 
             <div className="flex items-center gap-2 self-end sm:self-auto">
-              <button
-                type="button"
+              <Button
+                variant="subtle"
+                size="sm"
                 onClick={() => setPage((p) => Math.max(1, p - 1))}
                 disabled={page <= 1}
-                className="px-3.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 font-bold disabled:opacity-30 hover:bg-slate-100 hover:text-slate-900 transition-all cursor-pointer"
+                className="transition-all"
               >
                 ← Previous
-              </button>
+              </Button>
 
               <span className="px-3 py-1.5 font-bold text-slate-900 font-mono">
                 Page {page} of {totalPages}
               </span>
 
-              <button
-                type="button"
+              <Button
+                variant="subtle"
+                size="sm"
                 onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                 disabled={page >= totalPages}
-                className="px-3.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 font-bold disabled:opacity-30 hover:bg-slate-100 hover:text-slate-900 transition-all cursor-pointer"
+                className="transition-all"
               >
                 Next →
-              </button>
+              </Button>
             </div>
-          </div>
+          </Card>
         </div>
       )}
 
       {/* Floating Bulk Action Bar */}
       {selectedIds.size > 0 && (
-        <div className="fixed bottom-6 inset-x-0 mx-auto max-w-lg z-40 animate-fade-in px-4">
-          <div className="p-3 rounded-2xl bg-white text-slate-900 shadow-2xl border border-indigo-200 shadow-indigo-200/50 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 pl-2">
+        <div className="fixed bottom-6 inset-x-0 mx-auto max-w-3xl z-40 animate-fade-in px-4">
+          <div className="p-3 rounded-2xl bg-white text-slate-900 shadow-2xl border border-indigo-200 shadow-indigo-200/50 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 pl-2">
               <span className="size-2 rounded-full bg-indigo-600 animate-ping" />
               <span className="text-xs font-black tracking-tight text-slate-900">
-                {selectedIds.size} opening(s) selected
+                {selectedIds.size} selected
               </span>
+              {selectedDraftableIds.length > MAX_DRAFT_BATCH_SIZE && (
+                <span className="text-xs font-bold text-rose-700">
+                  (Max {MAX_DRAFT_BATCH_SIZE} per bulk draft)
+                </span>
+              )}
             </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleBulkDraft}
-                disabled={bulkActing}
-                className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white text-xs font-black shadow-md shadow-indigo-500/20 transition-all flex items-center gap-1.5 cursor-pointer"
+            <div className="flex flex-wrap items-center gap-2">
+              <label
+                className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 cursor-pointer select-none px-1"
+                title="By default, jobs that already have a draft are skipped."
               >
-                <span>⚡ Batch Ollama</span>
-              </button>
+                <input
+                  type="checkbox"
+                  checked={redraft}
+                  onChange={(e) => setRedraft(e.target.checked)}
+                  className="size-3.5 accent-indigo-600 cursor-pointer"
+                />
+                <span>
+                  Redraft
+                  {selectedAlreadyDraftedCount > 0 && !redraft
+                    ? ` (${selectedAlreadyDraftedCount} skip)`
+                    : ""}
+                </span>
+              </label>
 
-              <button
-                type="button"
+              <Button
+                variant="gradient-violet"
+                size="none"
+                onClick={() => void handleBulkDraft()}
+                disabled={
+                  bulkActing ||
+                  bulkDraft.running ||
+                  selectedDraftableIds.length === 0 ||
+                  selectedDraftableIds.length > MAX_DRAFT_BATCH_SIZE
+                }
+                className="px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5"
+              >
+                <span>Draft selected ({selectedDraftableIds.length})</span>
+              </Button>
+
+              <Button
+                variant="soft-emerald"
+                size="none"
                 onClick={handleBulkMarkSent}
                 disabled={bulkActing}
-                className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-bold transition-all cursor-pointer"
+                className="px-3.5 py-2 rounded-xl text-xs font-bold transition-all"
               >
                 Mark Sent
-              </button>
+              </Button>
 
-              <button
-                type="button"
+              <Button
+                variant="soft-danger"
+                size="none"
+                onClick={handleBulkDelete}
+                disabled={bulkActing}
+                className="px-3.5 py-2 rounded-xl text-xs font-bold transition-all"
+              >
+                Delete
+              </Button>
+
+              <Button
+                variant="ghost"
+                size="icon"
                 onClick={() => setSelectedIds(new Set())}
-                className="p-2 text-slate-400 hover:text-slate-700 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer"
+                className="transition-colors"
                 title="Clear selection"
               >
                 ✕
-              </button>
+              </Button>
             </div>
           </div>
         </div>
       )}
+      <AddLeadModal
+        open={addLeadOpen}
+        onClose={() => setAddLeadOpen(false)}
+        onSaved={onRefresh}
+      />
+      <ImportLeadsCsvModal
+        open={importCsvOpen}
+        onClose={() => setImportCsvOpen(false)}
+        onImported={onRefresh}
+      />
     </div>
   );
 }
