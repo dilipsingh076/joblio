@@ -14,7 +14,13 @@ import * as followup from "./followup.js";
 import * as inbox from "./inbox.js";
 import { defaultMailboxFor } from "./mailboxes.js";
 import { loadProfile } from "./profile.js";
-import { assertProfileExists, readCompanyData } from "./profiles.js";
+import { assertProfileExists, isCompanyProfile, readCompanyData } from "./profiles.js";
+import {
+  CompanyReplyError,
+  companyFollowUpsDue,
+  companyFollowUpText,
+  sendCompanyMessage,
+} from "./company-reply.js";
 import { matchJob } from "../shared/match.js";
 import { loadPreferences } from "./preferences.js";
 import { holdReasons } from "../shared/requirements.js";
@@ -98,7 +104,8 @@ export interface Batch {
   profileId?: string;
   createdAt: string;
   finishedAt?: string;
-  status: "running" | "done" | "cancelled";
+  /** "interrupted": the app was closed part-way. Only ever seen when reading history. */
+  status: "running" | "done" | "cancelled" | "interrupted";
   /**
    * Set the moment cancel is requested. The loop can only stop between items —
    * an in-flight draft takes ~13 s — so without this the UI looks frozen after
@@ -176,9 +183,9 @@ export function cancel(id: string, profileId?: string): boolean {
 
 // ------------------------------------------------------------------ history
 
-async function loadHistory(profileId = DEFAULT_PROFILE_ID): Promise<Batch[]> {
+async function loadHistory(file: string): Promise<Batch[]> {
   try {
-    const text = await readFile(batchesFile(profileId), "utf8");
+    const text = await readFile(file, "utf8");
     const parsed: unknown = JSON.parse(text);
     return Array.isArray(parsed) ? (parsed as Batch[]) : [];
   } catch (error) {
@@ -187,15 +194,37 @@ async function loadHistory(profileId = DEFAULT_PROFILE_ID): Promise<Batch[]> {
   }
 }
 
-async function saveHistory(batches: Batch[], profileId = DEFAULT_PROFILE_ID): Promise<void> {
-  await writeJsonAtomic(batchesFile(profileId), batches.slice(0, MAX_HISTORY));
+async function saveHistory(batches: Batch[], file: string): Promise<void> {
+  await writeJsonAtomic(file, batches.slice(0, MAX_HISTORY));
+}
+
+/** A batch saved as running that no longer runs here was cut off when the app closed. */
+export function settleInterrupted(batch: Batch): Batch {
+  if (batch.status !== "running") return batch;
+  const items = batch.items.map((item): BatchItem => {
+    if (item.status === "pending") {
+      return { ...item, status: "skipped", detail: "the app closed before this was reached" };
+    }
+    if (item.status === "running") {
+      return {
+        ...item,
+        status: "failed",
+        detail: "the app closed while this was in progress — check the job before trying again",
+      };
+    }
+    return item;
+  });
+  const finishedAt = items.map((item) => item.finishedAt ?? "").sort().at(-1) || batch.createdAt;
+  return { ...batch, status: "interrupted", finishedAt, items };
 }
 
 /** Newest first. Includes any batch still running for the requested profile. */
 export async function listBatches(
   profileId = DEFAULT_PROFILE_ID,
 ): Promise<Batch[]> {
-  const history = await loadHistory(profileId);
+  const history = (await loadHistory(batchesFile(profileId))).map(
+    (batch) => live.get(batch.id)?.batch ?? settleInterrupted(batch),
+  );
   const running = [...live.values()]
     .map((entry) => entry.batch)
     .filter((batch) => batch.status === "running" && canAccessBatch(batch, profileId));
@@ -212,11 +241,22 @@ export async function listBatches(
  * a unit.
  */
 async function persist(batch: Batch): Promise<void> {
-  const owner = batchOwner(batch);
-  const file = batchesFile(owner);
+  // Worked out once: if the folder setting changed between the read and the write, an empty
+  // history would be read from one place and written over the real one in the other.
+  const file = batchesFile(batchOwner(batch));
   await withFileLock(file, async () => {
-    const history = await loadHistory(owner);
-    await saveHistory([batch, ...history.filter((entry) => entry.id !== batch.id)], owner);
+    const history = await loadHistory(file);
+    await saveHistory([batch, ...history.filter((entry) => entry.id !== batch.id)], file);
+  });
+}
+
+export const persistForTesting = persist;
+
+/** Keeps history current while a run is going. Failing to write it must not stop the run. */
+async function saveProgress(batch: Batch): Promise<void> {
+  if (batch.dryRun) return; // nothing happened that is worth recovering
+  await persist(batch).catch((error: unknown) => {
+    console.error(`[batch] could not save progress: ${(error as Error).message}`);
   });
 }
 
@@ -1012,6 +1052,7 @@ async function run(id: string, options: RegisterOptions): Promise<void> {
   const entry = live.get(id);
   if (!entry) return;
   const { batch } = entry;
+  await saveProgress(batch);
 
   // Verify SMTP once rather than per item, and only if a real email is queued.
   const needsSmtp =
@@ -1061,6 +1102,10 @@ async function run(id: string, options: RegisterOptions): Promise<void> {
     try {
       if (item.kind === "draft") {
         outcome = await runDraftItem(job, item, options);
+      } else if (options.companyProfile && item.kind === "followup") {
+        const res = await runCompanyFollowUpItem(job, item, options);
+        outcome = res.status;
+        stopReason = res.stopReason;
       } else if (options.companyProfile && item.kind === "email") {
         const res = await runCompanySendItem(job, item, options);
         outcome = res.status;
@@ -1084,6 +1129,7 @@ async function run(id: string, options: RegisterOptions): Promise<void> {
       }
     }
     publish(id);
+    if (outcome !== "skipped") await saveProgress(batch);
 
     if (stopReason) {
       for (const rest of batch.items) {
@@ -1192,6 +1238,34 @@ async function runCompanySendItem(
   }
 }
 
+async function runCompanyFollowUpItem(
+  job: JobRecord,
+  item: BatchItem,
+  options: RegisterOptions,
+): Promise<{ status: ItemStatus; stopReason?: string }> {
+  const profileId = options.profileId!;
+  const env = options.env ?? process.env;
+  const { company } = await readCompanyData(profileId);
+  if (options.dryRun) {
+    finishItem(item, "skipped", `dry run — would follow up with ${job.contactEmail}`);
+    return { status: "skipped" };
+  }
+  const { subject, body } = companyFollowUpText(job, company.name);
+  try {
+    // Checks again that it is due, reserves the address and the daily limit, then sends.
+    const sent = await sendCompanyMessage({ profileId, jobId: job.id, kind: "followup", subject, body, confirm: true, env });
+    finishItem(item, "sent", sent.messageId);
+    return { status: "sent" };
+  } catch (error) {
+    // A refusal is not a failure: the reply, opt-out or limit arrived since the list was made.
+    if (!(error instanceof CompanyReplyError) || error.status !== 409) throw error;
+    finishItem(item, "skipped", error.message);
+    return isDailyLimitError(error.message)
+      ? { status: "skipped", stopReason: error.message }
+      : { status: "skipped" };
+  }
+}
+
 async function runSendItem(
   job: JobRecord,
   item: BatchItem,
@@ -1297,10 +1371,15 @@ export async function startFollowUpBatch(request: {
   delaySeconds?: number;
   account?: string;
   profileId?: string;
+  /** Explicit confirmation, required for a live company run. */
+  confirm?: boolean;
   env?: NodeJS.ProcessEnv;
+  /** Replaces the mailbox check in tests, so no IMAP connection is made. */
+  ensureFresh?: () => Promise<void>;
 }): Promise<Batch> {
   const profileId = request.profileId ?? DEFAULT_PROFILE_ID;
   const env = request.env ?? process.env;
+  if (isCompanyProfile(profileId)) return startCompanyFollowUpBatch({ ...request, profileId, env });
   const account =
     request.account?.trim() || (defaultMailboxFor(profileId, env)?.id ?? "");
   if (!request.dryRun && (!account || !mail.sendingAllowed(env, account, profileId))) {
@@ -1338,6 +1417,42 @@ export async function startFollowUpBatch(request: {
       items.length * (followup.useModel() ? 8 : 2) + Math.max(0, items.length - 1) * delaySeconds,
     ),
     items,
+  });
+}
+
+async function startCompanyFollowUpBatch(request: {
+  dryRun: boolean;
+  confirm?: boolean;
+  delaySeconds?: number;
+  profileId: string;
+  env: NodeJS.ProcessEnv;
+  ensureFresh?: () => Promise<void>;
+}): Promise<Batch> {
+  const { profileId, env, dryRun } = request;
+  if (!dryRun) {
+    if (request.confirm !== true) {
+      throw new BatchError("Explicit confirmation (confirm: true) is required before sending.");
+    }
+    const { company } = await readCompanyData(profileId);
+    const mailbox = mail.companyMailboxStatus(company.mailboxId, env, profileId);
+    if (!mailbox.ok || !mailbox.id) {
+      throw new BatchError(mailbox.problem ?? "Company mailbox is not configured.");
+    }
+    // Look for replies and opt-outs first, so nobody who answered gets chased.
+    await ensureCompanySendReady(mailbox.id, profileId, { env, ensureFresh: request.ensureFresh });
+  }
+  const due = await companyFollowUpsDue(profileId);
+  if (due.length === 0) throw new BatchError("nothing is due a follow-up");
+  const delaySeconds = request.delaySeconds ?? mail.sendDelaySeconds(env);
+  return register({
+    kind: "send",
+    profileId,
+    companyProfile: true,
+    env,
+    dryRun,
+    delaySeconds,
+    etaSeconds: Math.max(1, due.length * 2 + (due.length - 1) * delaySeconds),
+    items: due.map(({ job }) => ({ ...newItem(job, "followup"), to: job.contactEmail })),
   });
 }
 

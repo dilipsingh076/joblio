@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { api, type Job, type JobDetail, type Health, type CvStatus, type FormAnswers } from "../api";
 import { useToast } from "./Toast";
 import { AccountSelect, useAccount } from "./AccountSelect";
@@ -106,6 +106,9 @@ export function JobDrawer({
 
   // Load job details
   const jobId = job?.id;
+  // A slow answer for one job must not land on the job opened after it.
+  const openJobIdRef = useRef(jobId);
+  openJobIdRef.current = jobId;
   useEffect(() => {
     if (!jobId) {
       setDetail(null);
@@ -118,6 +121,23 @@ export function JobDrawer({
     setJustSentTo(null);
     setRecipientEmailInput("");
     setRecipientEmailError(null);
+    // Nothing written, answered or in progress for the last job may show on this one.
+    setSubject("");
+    setEmailBody("");
+    setInstructions("");
+    setFormAnswers(null);
+    setCopiedField(null);
+    setLoadingAnswers(false);
+    setDrafting(false);
+    setDraftingCover(false);
+    setSavingDraft(false);
+    setPreviewing(false);
+    setSending(false);
+    setSavingRecipientEmail(false);
+    setMarkingApplied(false);
+    setSendingTest(false);
+    setSendingFollowUp(false);
+    setDeleting(false);
     async function load() {
       setLoading(true);
       try {
@@ -160,6 +180,9 @@ export function JobDrawer({
 
   if (!job) return null;
 
+  const stillOpen = () => openJobIdRef.current === job.id;
+  const dryRunOrMoved = (res: { dryRun?: boolean; messageId?: string }) =>
+    Boolean(res.dryRun) || !res.messageId || !stillOpen();
   const activeJob = detail?.job && detail.job.id === job.id ? detail.job : job;
   const activeDetail = detail && detail.job.id === job.id ? detail : null;
   const isDraftEdited = Boolean(
@@ -178,21 +201,22 @@ export function JobDrawer({
         force: true,
         instructions: isCompany ? undefined : instructions.trim() || undefined,
       });
+      toast(isCompany ? "Pitch letter written." : "Letter written.", "success");
+      onUpdated();
+      if (!stillOpen()) return;
       if (res.draft) {
         setSubject(res.draft.subject);
         setEmailBody(res.draft.emailBody);
       }
       setCompanyPreview(null);
-      toast(isCompany ? "Pitch letter written." : "Letter written.", "success");
       setDetail(res);
       if (isCompany) setActiveViewTab("email");
-      onUpdated();
     } catch (err) {
       const message = (err as Error).message || "Drafting failed";
-      setDraftError(message);
+      if (stillOpen()) setDraftError(message);
       toast(message, "error");
     } finally {
-      setDrafting(false);
+      if (stillOpen()) setDrafting(false);
     }
   };
 
@@ -201,16 +225,17 @@ export function JobDrawer({
     setDraftError(null);
     try {
       const res = await api.writeCover(job.id);
-      setDetail(res);
       toast("Cover letter written.", "success");
-      setActiveViewTab("cover");
       onUpdated();
+      if (!stillOpen()) return;
+      setDetail(res);
+      setActiveViewTab("cover");
     } catch (err) {
       const message = (err as Error).message || "Cover letter drafting failed";
-      setDraftError(message);
+      if (stillOpen()) setDraftError(message);
       toast(message, "error");
     } finally {
-      setDraftingCover(false);
+      if (stillOpen()) setDraftingCover(false);
     }
   };
 
@@ -219,20 +244,21 @@ export function JobDrawer({
     setDraftError(null);
     try {
       const res = await api.saveDraft(job.id, { subject, emailBody });
+      toast(isCompany ? "Pitch edits saved!" : "Draft edits saved!", "success");
+      onUpdated();
+      if (!stillOpen()) return;
       setDetail(res);
       if (res.draft) {
         setSubject(res.draft.subject);
         setEmailBody(res.draft.emailBody);
       }
       setCompanyPreview(null);
-      toast(isCompany ? "Pitch edits saved!" : "Draft edits saved!", "success");
-      onUpdated();
     } catch (err) {
       const message = (err as Error).message || "Failed to save draft";
-      if (isCompany) setDraftError(message);
+      if (isCompany && stillOpen()) setDraftError(message);
       toast(message, "error");
     } finally {
-      setSavingDraft(false);
+      if (stillOpen()) setSavingDraft(false);
     }
   };
 
@@ -248,6 +274,7 @@ export function JobDrawer({
         await api.saveDraft(activeJob.id, { subject, emailBody });
       }
       const res = await api.sendEmail(activeJob.id, true);
+      if (!stillOpen()) return;
       if (res.preview && res.previewHash && res.from && res.to && res.account) {
         setCompanyPreview({
           preview: res.preview,
@@ -262,11 +289,13 @@ export function JobDrawer({
       }
     } catch (err) {
       const message = (err as Error).message || "Could not build preview";
-      setCompanyPreview(null);
-      setDraftError(message);
+      if (stillOpen()) {
+        setCompanyPreview(null);
+        setDraftError(message);
+      }
       toast(message, "error");
     } finally {
-      setPreviewing(false);
+      if (stillOpen()) setPreviewing(false);
     }
   };
 
@@ -285,6 +314,8 @@ export function JobDrawer({
       });
       if (!res.dryRun && res.messageId) {
         toast(`Pitch sent to ${companyPreview.to}!`, "success");
+      }
+      if (!dryRunOrMoved(res)) {
         setJustSentTo(companyPreview.to);
         setCurrentStatus("SENT");
         setDetail((prev) =>
@@ -299,13 +330,13 @@ export function JobDrawer({
         setCompanyPreview(null);
       }
       onUpdated();
-      if (!inReviewQueue) onClose();
+      if (!inReviewQueue && stillOpen()) onClose();
     } catch (err) {
       const message = (err as Error).message || "Failed to send pitch";
-      setDraftError(message);
+      if (stillOpen()) setDraftError(message);
       toast(message, "error");
     } finally {
-      setSending(false);
+      if (stillOpen()) setSending(false);
     }
   };
 
@@ -326,6 +357,10 @@ export function JobDrawer({
       const res = await api.sendEmail(activeJob.id, false, account);
       if (!res.dryRun && res.messageId) {
         toast(`Application sent to ${activeJob.contactEmail}!`, "success");
+      } else {
+        toast(res.dryRun ? "Dry run preview generated" : "Send completed", "info");
+      }
+      if (!dryRunOrMoved(res)) {
         setJustSentTo(activeJob.contactEmail);
         setCurrentStatus("SENT");
         setDetail((prev) =>
@@ -337,15 +372,13 @@ export function JobDrawer({
               }
             : prev,
         );
-      } else {
-        toast(res.dryRun ? "Dry run preview generated" : "Send completed", "info");
       }
       onUpdated();
-      if (!inReviewQueue) onClose();
+      if (!inReviewQueue && stillOpen()) onClose();
     } catch (err) {
       toast((err as Error).message || "Failed to send application", "error");
     } finally {
-      setSending(false);
+      if (stillOpen()) setSending(false);
     }
   };
 
@@ -364,6 +397,10 @@ export function JobDrawer({
     setDraftError(null);
     try {
       const updated = await api.saveJob(activeJob.id, { contactEmail: trimmed.toLowerCase() });
+      if (!stillOpen()) {
+        onUpdated();
+        return;
+      }
       setDetail(updated);
       setCurrentStatus(updated.job.status);
       setRecipientEmailInput("");
@@ -389,10 +426,10 @@ export function JobDrawer({
       onUpdated();
     } catch (err) {
       const message = (err as Error).message || "Could not save recipient email.";
-      setRecipientEmailError(message);
+      if (stillOpen()) setRecipientEmailError(message);
       toast(message, "error");
     } finally {
-      setSavingRecipientEmail(false);
+      if (stillOpen()) setSavingRecipientEmail(false);
     }
   };
 
@@ -401,19 +438,23 @@ export function JobDrawer({
     try {
       if (activeJob.applyUrl && activeDetail?.draft) {
         const res = await api.markApplied(activeJob.id);
-        setCurrentStatus(res.job.status);
-        setDetail((prev) => (prev ? { ...prev, job: res.job, sendable: false } : prev));
+        if (stillOpen()) {
+          setCurrentStatus(res.job.status);
+          setDetail((prev) => (prev ? { ...prev, job: res.job, sendable: false } : prev));
+        }
       } else {
         const res = await api.setStatus(activeJob.id, "SENT");
-        setCurrentStatus(res.job.status);
-        setDetail((prev) => (prev ? { ...prev, job: res.job, sendable: false } : prev));
+        if (stillOpen()) {
+          setCurrentStatus(res.job.status);
+          setDetail((prev) => (prev ? { ...prev, job: res.job, sendable: false } : prev));
+        }
       }
       toast("Marked as applied!", "success");
       onUpdated();
     } catch (err) {
       toast((err as Error).message || "Failed to mark as applied", "error");
     } finally {
-      setMarkingApplied(false);
+      if (stillOpen()) setMarkingApplied(false);
     }
   };
 
@@ -428,7 +469,7 @@ export function JobDrawer({
     } catch (err) {
       toast((err as Error).message || "Test send failed", "error");
     } finally {
-      setSendingTest(false);
+      if (stillOpen()) setSendingTest(false);
     }
   };
 
@@ -449,12 +490,13 @@ export function JobDrawer({
     setLoadingAnswers(true);
     try {
       const res = await api.getFormAnswers(job.id);
+      if (!stillOpen()) return;
       setFormAnswers(res);
       toast("Generated ATS form answers tailored to this JD!", "success");
     } catch (err) {
       toast((err as Error).message || "Failed to generate form answers", "error");
     } finally {
-      setLoadingAnswers(false);
+      if (stillOpen()) setLoadingAnswers(false);
     }
   };
 
@@ -472,34 +514,34 @@ export function JobDrawer({
     try {
       await api.deleteJob(job.id);
       toast(`Deleted ${job.company}`, "success");
-      onClose();
+      if (stillOpen()) onClose();
       onUpdated();
     } catch (err) {
       toast((err as Error).message || "Could not delete", "error");
     } finally {
-      setDeleting(false);
+      if (stillOpen()) setDeleting(false);
     }
   };
 
   const handleSendFollowUp = async () => {
-    if (!job) return;
+    if (!confirm(`Really send a follow-up email to ${activeJob.contactEmail}?`)) return;
     setSendingFollowUp(true);
     try {
       const res = await api.sendJobFollowUp(job.id);
       toast(`Follow-up sent: "${res.subject}"`, "success");
-      setDetail(res.job);
+      if (stillOpen()) setDetail(res.job);
       onUpdated();
     } catch (err) {
       toast((err as Error).message || "Failed to send follow-up", "error");
     } finally {
-      setSendingFollowUp(false);
+      if (stillOpen()) setSendingFollowUp(false);
     }
   };
 
   const handleStatusChange = async (newStatus: Job["status"]) => {
     try {
       await api.setStatus(job.id, newStatus);
-      setCurrentStatus(newStatus);
+      if (stillOpen()) setCurrentStatus(newStatus);
       toast(`Status changed to ${newStatus}`, "success");
       onUpdated();
     } catch (err) {
@@ -512,7 +554,7 @@ export function JobDrawer({
     : 0;
   const isFollowUpDue =
     job.status === "SENT" &&
-    daysWaiting >= 5 &&
+    daysWaiting >= (health?.followUpAfterDays ?? 7) &&
     !job.followUpSentAt &&
     Boolean(job.contactEmail) &&
     job.appliedVia !== "link";
@@ -766,7 +808,7 @@ export function JobDrawer({
                       </span>
                     </div>
                     <p className="text-xs text-amber-700 mt-1">
-                      Bump your outreach with a courteous, context-aware 2-line check-in in the exact same thread.
+                      Sends a short, polite follow-up as a new email.
                     </p>
                   </div>
                   <button

@@ -442,7 +442,8 @@ export async function createCompanyProfile(input: {
 export function companyRouteRefusal(method: string, path: string): string | undefined {
   const cleanPath = path.replace(/\/+$/, "") || "/";
 
-  // Follow-up, outreach (including preview), and reply routes stay refused.
+  // Outreach (including preview) and reply routes stay refused.
+  // Follow-ups are allowed: the list, and a run that needs explicit confirmation.
   // `POST /api/send` is allowed for company profiles with explicit confirmation,
   // per-item previewHash verification, company mailbox 2-5, and shared checks.
   if (cleanPath === "/api/send" && method === "POST") {
@@ -453,6 +454,12 @@ export function companyRouteRefusal(method: string, path: string): string | unde
   }
   if (cleanPath === "/api/outreach" || cleanPath.startsWith("/api/outreach/")) {
     return "Outreach sending and preview are disabled for company profiles.";
+  }
+  if (
+    (cleanPath === "/api/followups" && method === "GET") ||
+    (cleanPath === "/api/followups/send" && method === "POST")
+  ) {
+    return undefined;
   }
   if (cleanPath === "/api/followups" || cleanPath.startsWith("/api/followups/")) {
     return "Candidate follow-ups are not available for company profiles.";

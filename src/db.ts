@@ -367,6 +367,43 @@ export function migrateAiUsage(db: DatabaseSync): void {
   db.exec(AI_USAGE_SCHEMA);
 }
 
+/**
+ * One time only: addresses that bounced before bounces were kept on the shared list.
+ *
+ * The bounced address is read from the job's own error text, because the job may have been given a
+ * working address since. Without that text, the current address counts only if it was really mailed.
+ */
+export function migrateBounces(db: DatabaseSync): void {
+  if (db.prepare("SELECT 1 FROM meta WHERE key = 'bounces_suppressed'").get()) return;
+  const rows = db
+    .prepare(
+      `SELECT a.profile_id, a.data AS app_data, j.data AS job_data
+       FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
+       WHERE json_extract(a.data, '$.bouncedAt') IS NOT NULL`,
+    )
+    .all();
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO suppressed_addresses (address, reason, source, profile_id, added_at)
+     VALUES (?, ?, 'bounce', ?, ?)`,
+  );
+  const mailed = db.prepare("SELECT 1 FROM sent_addresses WHERE address = ?");
+  for (const row of rows) {
+    const app = JSON.parse(row.app_data as string) as Partial<JobRecord>;
+    const job = JSON.parse((row.job_data as string | null) ?? "{}") as Partial<JobRecord>;
+    const named = /^(?:mail to|Sent to) ([^\s,]+@[^\s,]+)/.exec(app.lastError ?? "")?.[1]?.toLowerCase();
+    const current = (app.contactEmailOverride ?? job.contactEmail ?? "").trim().toLowerCase();
+    const address = named ?? (current && mailed.get(current) ? current : "");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) continue;
+    insert.run(
+      address,
+      `mail bounced on ${String(app.bouncedAt).slice(0, 10)}`,
+      row.profile_id as string,
+      new Date().toISOString(),
+    );
+  }
+  db.prepare("INSERT OR IGNORE INTO meta VALUES ('bounces_suppressed', ?)").run(new Date().toISOString());
+}
+
 export function database(): DatabaseSync {
   const dir = dataDir();
   let db = open.get(dir);
@@ -384,6 +421,7 @@ export function database(): DatabaseSync {
     migrateAuth(db);
     migrateMailboxes(db);
     migrateAiUsage(db);
+    migrateBounces(db);
     open.set(dir, db);
   }
   return db;

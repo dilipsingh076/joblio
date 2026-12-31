@@ -32,6 +32,29 @@ export function waitDays(env = process.env): number {
   return Number.isFinite(raw) && raw >= 1 ? raw : 7;
 }
 
+/**
+ * Why this application must not get a follow-up now, or undefined when it is due one.
+ * The one rule for the due list, the bulk run and the button on a single job.
+ */
+export function notDueReason(job: JobRecord, jobs: JobRecord[], now = Date.now()): string | undefined {
+  if (!job.sentAt) return "nothing has been sent for this job yet";
+  if (!job.contactEmail) return "this job has no email address";
+  // A link application has no recipient, so there is nobody to nudge.
+  if (job.appliedVia === "link") return "this was applied for on a website, so there is no one to email";
+  if (job.optedOutAt) return "this contact asked not to be emailed";
+  if (job.repliedAt || job.status === "REPLIED") return `${job.contactEmail} has already replied`;
+  if (job.status === "REJECTED") return "this application was rejected";
+  const blocked = followUpBlock(job, jobs);
+  if (blocked) return blocked;
+  const due = Date.parse(job.sentAt) + waitDays() * 86_400_000;
+  if (!(now >= due)) {
+    return Number.isFinite(due)
+      ? `too soon for a follow-up — due on ${new Date(due).toISOString().slice(0, 10)}`
+      : "the date it was sent is not known";
+  }
+  return undefined;
+}
+
 export interface FollowUpCandidate {
   job: JobRecord;
   /** Whole days since the application went out. */
@@ -44,20 +67,9 @@ export async function candidates(
   profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<FollowUpCandidate[]> {
   const jobs = await store.load(profileId);
-  const wait = waitDays();
   const seen = new Set<string>();
   return jobs
-    .filter((job) => {
-      if (!job.sentAt || !job.contactEmail) return false;
-      // A link application has no recipient, so there is nobody to nudge.
-      if (job.appliedVia === "link") return false;
-      if (job.followUpSentAt) return false; // one is enough
-      if (job.repliedAt || job.status === "REPLIED") return false;
-      if (job.bouncedAt) return false;
-      if (job.status === "REJECTED") return false;
-      if (followUpBlock(job, jobs)) return false;
-      return (now - Date.parse(job.sentAt)) / 86_400_000 >= wait;
-    })
+    .filter((job) => notDueReason(job, jobs, now) === undefined)
     .map((job) => ({
       job,
       daysWaiting: Math.floor((now - Date.parse(job.sentAt!)) / 86_400_000),
@@ -80,7 +92,7 @@ export async function nextDue(
   const jobs = await store.load(profileId);
   const wait = waitDays();
   const soonest = jobs
-    .filter((j) => j.sentAt && j.contactEmail && !j.followUpSentAt && !j.repliedAt && !j.bouncedAt)
+    .filter((j) => j.sentAt && j.contactEmail && !j.followUpSentAt && !j.repliedAt && !j.bouncedAt && !j.optedOutAt)
     .map((j) => ({ job: j, due: Date.parse(j.sentAt!) + wait * 86_400_000 }))
     .filter((x) => x.due > now)
     .sort((a, b) => a.due - b.due)[0];

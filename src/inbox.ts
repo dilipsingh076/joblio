@@ -16,6 +16,7 @@ import { isCompanyProfile, listProfiles, readCompanyData } from "./profiles.js";
 import { applyKind } from "./pipeline.js";
 import {
   bouncedAddresses,
+  isPermanentBounce,
   classifyReply,
   isBounce,
   isOptOutReply,
@@ -398,6 +399,8 @@ async function runScan(options: {
   const bounces: InboxMatch[] = [];
   const contactReplies = new Set<string>();
   const contactBounces = new Set<string>();
+  /** Addresses that are dead for good, with the date of the notice. */
+  const deadAddresses = new Map<string, string>();
   const optOutAddresses = new Set<string>();
   const optOutJobDates = new Map<string, string>();
   let scanned = 0;
@@ -466,7 +469,10 @@ async function runScan(options: {
           for (const { uid, ...head } of notices) {
             const message = await client.fetchOne(String(uid), { source: true }, { uid: true });
             if (!message || !message.source) continue;
-            for (const address of bouncedAddresses(message.source.toString("utf8"), addresses)) {
+            const source = message.source.toString("utf8");
+            const permanent = isPermanentBounce(source);
+            for (const address of bouncedAddresses(source, addresses)) {
+              if (permanent) deadAddresses.set(address, head.date);
               if (!isCompany) contactBounces.add(address);
               for (const job of sent.filter((j) => j.contactEmail!.trim().toLowerCase() === address)) {
                 bounces.push({ jobId: job.id, role: job.role, address, kind: "bounce", ...head, uid, folder });
@@ -507,6 +513,7 @@ async function runScan(options: {
         // Ignore malformed sender address; valid lead address is still added.
       }
     }
+    for (const [address, date] of deadAddresses) suppression.addBounced(address, date, profileId);
     const optOutUpdated = new Set<string>();
     for (const reply of onePerJob(replies)) {
       const job = jobs.find((j) => j.id === reply.jobId);

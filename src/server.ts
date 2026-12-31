@@ -3,7 +3,12 @@ import * as ai from "./ai.js";
 import { AiQuotaError } from "./ai.js";
 import { type ChatTurn, draftFromInstruction, ReplyDraftError } from "./reply-draft.js";
 import { ReplyError, sendPersonalReply } from "./personal-reply.js";
-import { CompanyReplyError, sendCompanyMessage } from "./company-reply.js";
+import {
+  CompanyReplyError,
+  companyFollowUpsDue,
+  companyFollowUpText,
+  sendCompanyMessage,
+} from "./company-reply.js";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
@@ -50,7 +55,6 @@ import {
   commitReservation,
   dailyLimit,
   dailyLimitReason,
-  followUpBlock,
   releaseReservation,
   reserveSend,
   sentToday,
@@ -91,6 +95,7 @@ import {
   resolveProfileId,
 } from "./profiles.js";
 import { handleProfiles } from "./profiles-routes.js";
+import { parseJobPath } from "./job-path.js";
 import { LeadError, addCompanyLead, importCompanyLeadsCsv } from "./leads.js";
 import { matchCompanyLead } from "../shared/company-match.js";
 import {
@@ -1911,12 +1916,19 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
 
   // Applications that have gone quiet.
   if (path === "/api/followups" && method === "GET") {
-    const due = await followup.candidates(Date.now(), profileId);
+    const due = isCompany
+      ? await companyFollowUpsDue(profileId)
+      : await followup.candidates(Date.now(), profileId);
+    const first = isCompany ? due[0]?.job : undefined;
     sendJson(response, 200, {
       waitDays: followup.waitDays(),
       due: due.map(({ job, daysWaiting }) => ({
-        id: job.id, role: job.role, address: job.contactEmail, daysWaiting,
+        id: job.id,
+        role: isCompany ? [job.company, job.role].filter(Boolean).join(" · ") : job.role,
+        address: job.contactEmail,
+        daysWaiting,
       })),
+      ...(first ? { preview: companyFollowUpText(first, (await readCompanyData(profileId)).company.name) } : {}),
       next: (await followup.nextDue(Date.now(), profileId)) ?? null,
     });
     return;
@@ -1927,6 +1939,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     try {
       const started = await batch.startFollowUpBatch({
         dryRun: body.dryRun !== false,
+        confirm: body.confirm === true,
         account: str(body.account),
         profileId,
         delaySeconds:
@@ -2162,10 +2175,9 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     return;
   }
 
-  const jobMatch = /^\/api\/jobs\/([^/]+)(\/[a-z-]+)?$/.exec(path);
-  if (jobMatch) {
-    const id = decodeURIComponent(jobMatch[1]!);
-    const action = jobMatch[2];
+  const jobPath = parseJobPath(path);
+  if (jobPath) {
+    const { id, action } = jobPath;
     const job = await store.get(id, profileId);
     if (!job) {
       sendJson(response, 404, { error: `no job with id "${id}"` });
@@ -2592,12 +2604,9 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     }
 
     if (action === "/followup/send" && method === "POST") {
-      if (!job.contactEmail) {
-        sendJson(response, 400, { error: "This opening has no direct recruiter email address" });
-        return;
-      }
-      if (job.appliedVia === "link") {
-        sendJson(response, 400, { error: "This was submitted as a link application with no email recipient" });
+      const notDue = followup.notDueReason(job, await store.load(profileId));
+      if (notDue) {
+        sendJson(response, 409, { error: notDue });
         return;
       }
       const account =
@@ -2606,7 +2615,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         (mailboxes.defaultMailboxFor(profileId)?.id ?? "");
       const held =
         (await inbox.ensureFresh(undefined, profileId).then(() => undefined, (e: Error) => `could not check for replies first: ${e.message}`)) ??
-        followUpBlock((await store.get(job.id, profileId))!, await store.load(profileId)) ??
+        followup.notDueReason((await store.get(job.id, profileId))!, await store.load(profileId)) ??
         (await dailyLimitReason(account));
       if (held) {
         sendJson(response, 409, { error: held });

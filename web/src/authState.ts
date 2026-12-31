@@ -38,6 +38,53 @@ export interface StorageRemoveLike {
   removeItem(key: string): void;
 }
 
+export interface ProfileStorage extends StorageRemoveLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+/**
+ * The profile this browser tab works on.
+ *
+ * It belongs to the tab: another tab switching profile must never change where this one drafts,
+ * sends or deletes. The shared storage only remembers the last choice, as the start for a new tab.
+ * Storages are passed as functions because merely touching them can throw (private browsing).
+ */
+export function createTabProfile(tab: () => ProfileStorage, shared: () => ProfileStorage) {
+  let current: string | undefined;
+  const attempt = <T>(action: () => T): T | undefined => {
+    try {
+      return action();
+    } catch {
+      return undefined;
+    }
+  };
+  const read = (storage: () => ProfileStorage) =>
+    attempt(() => storage().getItem(PROFILE_STORAGE_KEY)?.trim()) || undefined;
+
+  return {
+    get(): string {
+      if (current === undefined) {
+        const resolved = read(tab) ?? read(shared) ?? "me";
+        current = resolved;
+        attempt(() => tab().setItem(PROFILE_STORAGE_KEY, resolved));
+      }
+      return current;
+    },
+    set(id: string): void {
+      const next = id.trim() || "me";
+      current = next;
+      attempt(() => tab().setItem(PROFILE_STORAGE_KEY, next));
+      attempt(() => shared().setItem(PROFILE_STORAGE_KEY, next));
+    },
+    clear(): void {
+      current = undefined;
+      attempt(() => clearStoredProfile(tab()));
+      attempt(() => clearStoredProfile(shared()));
+    },
+  };
+}
+
 export function normalizeSignupMode(value: unknown): SignupMode {
   if (value === "open" || value === "invite" || value === "closed") return value;
   return "closed";

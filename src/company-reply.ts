@@ -3,18 +3,20 @@
  * One message per explicit, confirmed request; nothing here is ever automatic.
  */
 import { OPT_OUT_LINE } from "./draft/pitch.js";
-import { waitDays } from "./followup.js";
+import { candidates, waitDays, type FollowUpCandidate } from "./followup.js";
 import * as mail from "./mail.js";
 import { replyTarget } from "./replies.js";
 import { readCompanyData } from "./profiles.js";
 import { commitReservation, dailyLimit, releaseReservation, reserveSend } from "./sendguard.js";
 import * as store from "./store.js";
 import type { JobRecord } from "./types.js";
+import { companyFollowUpMessage } from "../shared/company-followup.js";
 
 export class CompanyReplyError extends Error {
-  constructor(message: string, readonly status = 400) {
+  constructor(message: string, readonly status = 400, cause?: unknown) {
     super(message);
     this.name = "CompanyReplyError";
+    if (cause !== undefined) this.cause = cause;
   }
 }
 
@@ -38,6 +40,24 @@ export function companyMessageTarget(job: JobRecord, kind: CompanyMessageKind, n
     throw new CompanyReplyError(`Too soon for a follow-up. Due on ${new Date(due).toISOString().slice(0, 10)}.`, 409);
   }
   return job.contactEmail;
+}
+
+/** The exact text of a follow-up, including the opt-out line every one of them ends with. */
+export function companyFollowUpText(job: JobRecord, companyName: string): { subject: string; body: string } {
+  const { subject, body } = companyFollowUpMessage(job, companyName);
+  return { subject, body: `${body}\n\n${OPT_OUT_LINE}` };
+}
+
+/** Company pitches that are due a follow-up, oldest first, one per address. */
+export async function companyFollowUpsDue(profileId: string, now = Date.now()): Promise<FollowUpCandidate[]> {
+  return (await candidates(now, profileId)).filter(({ job }) => {
+    try {
+      companyMessageTarget(job, "followup", now);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 export async function sendCompanyMessage(input: {
@@ -91,6 +111,6 @@ export async function sendCompanyMessage(input: {
     return { to, messageId };
   } catch (error) {
     releaseReservation(reservation.reservation.id, (error as Error).message);
-    throw new CompanyReplyError((error as Error).message, 502);
+    throw new CompanyReplyError((error as Error).message, 502, error);
   }
 }

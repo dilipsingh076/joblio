@@ -173,7 +173,8 @@ export const OUT_DIR = join(ROOT, "out");
 export const UI_DIR = join(ROOT, "ui");
 
 export const TEMPLATES_DIR = join(ROOT, "templates");
-export const ENV_FILE = join(ROOT, ".env");
+/** `SOLO_ENV_FILE` lets the tests run without ever loading your real settings. */
+export const ENV_FILE = process.env.SOLO_ENV_FILE?.trim() || join(ROOT, ".env");
 
 export function jobOutDir(id: string, profileId = "me", ownerUserId?: string): string {
   if (!id || id.includes("/") || id.includes("\\") || id.includes("\0") || id === "." || id === "..") {

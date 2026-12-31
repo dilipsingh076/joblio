@@ -495,7 +495,6 @@ function MainApp({ authEmail, onLogout }: MainAppProps) {
                 <InboxView
                   key={activeProfile?.id ?? "me"}
                   isCompany={isCompany}
-                  companyName={activeProfile?.name}
                   jobs={jobs}
                   health={health}
                   onRefresh={() => void refresh(true)}

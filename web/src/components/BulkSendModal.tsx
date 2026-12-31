@@ -27,6 +27,18 @@ export interface BulkSendModalProps {
   onFinished: () => void;
 }
 
+/** True the first time it is asked about this batch in this browser. */
+function firstTimeSeen(batchId: string): boolean {
+  const key = "joblio-interrupted-seen";
+  try {
+    if (localStorage.getItem(key) === batchId) return false;
+    localStorage.setItem(key, batchId);
+  } catch {
+    // Without storage it is said again after a reload, which does no harm.
+  }
+  return true;
+}
+
 type ModalPhase = "loading" | "error" | "review" | "progress" | "result";
 
 export function BulkSendModal({
@@ -212,9 +224,22 @@ export function BulkSendModal({
             b.kind === "send" &&
             !b.dryRun &&
             b.status === "running" &&
+            // Follow-up runs are shown in the Inbox.
+            !b.items.some((item) => item.kind === "followup") &&
             (b.profileId ?? "me") === expectedProfile,
         );
-        if (!active) return;
+        if (!active) {
+          // Say once that the last bulk run was cut off, so it is not taken for finished.
+          const last = batches.find((b) => !b.dryRun && !b.items.some((item) => item.kind === "followup"));
+          if (last?.status === "interrupted" && firstTimeSeen(last.id)) {
+            toastRef.current(
+              `The last bulk ${last.kind === "draft" ? "drafting" : "send"} stopped when the app closed: ` +
+                `${last.summary.sent} of ${last.summary.total} finished. Select the rest again to continue.`,
+              "info",
+            );
+          }
+          return;
+        }
         const snapshot: Started = { batch: active, summary: active.summary };
         finishedNotifiedRef.current = null;
         batchRef.current = snapshot;

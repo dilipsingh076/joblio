@@ -40,9 +40,9 @@ export class OutreachError extends Error {}
 
 const file = (profileId = DEFAULT_PROFILE_ID) => join(dataDirFor(profileId), "outreach.json");
 
-async function load(profileId = DEFAULT_PROFILE_ID): Promise<Saved> {
+async function load(profileId = DEFAULT_PROFILE_ID, from = file(profileId)): Promise<Saved> {
   try {
-    return { attachCv: true, ...(JSON.parse(await readFile(file(profileId), "utf8")) as Partial<Saved>) } as Saved;
+    return { attachCv: true, ...(JSON.parse(await readFile(from, "utf8")) as Partial<Saved>) } as Saved;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { attachCv: true, contacts: [] };
     throw error;
@@ -52,7 +52,7 @@ async function load(profileId = DEFAULT_PROFILE_ID): Promise<Saved> {
 async function change(edit: (saved: Saved) => void, profileId = DEFAULT_PROFILE_ID): Promise<void> {
   const target = file(profileId);
   await withFileLock(target, async () => {
-    const saved = await load(profileId);
+    const saved = await load(profileId, target);
     saved.contacts ??= [];
     edit(saved);
     await writeJsonAtomic(target, saved);

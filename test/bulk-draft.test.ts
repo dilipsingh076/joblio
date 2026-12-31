@@ -112,8 +112,6 @@ test("companyRouteRefusal allows drafting and company send batches while keeping
 
   const refused: Array<[string, string]> = [
     ["POST", "/api/send/preflight"],
-    ["GET", "/api/followups"],
-    ["POST", "/api/followups/send"],
     ["POST", "/api/outreach/preview"],
     ["POST", "/api/outreach/test"],
     ["POST", "/api/outreach/send"],

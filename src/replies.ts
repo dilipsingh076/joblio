@@ -71,6 +71,21 @@ export function bouncedAddresses(source: string, addresses: string[]): string[] 
   );
 }
 
+/**
+ * True when a bounce notice says the address itself is dead, so it must never be mailed again.
+ *
+ * Not every bounce means that: the server may still be trying (4.x.x), the mailbox may be full
+ * (5.2.2), or the message was refused as spam or by policy (5.7.x), which is about the sender.
+ */
+export function isPermanentBounce(source: string): boolean {
+  const codes = [
+    ...source.matchAll(/^status:\s*([45]\.\d{1,3}\.\d{1,3})\b/gim),
+    ...source.matchAll(/\b[45]\d\d[ -]([45]\.\d{1,3}\.\d{1,3})\b/g),
+  ].map((match) => match[1]!);
+  if (codes.length > 0) return codes.some((code) => code.startsWith("5.") && code !== "5.2.2" && !code.startsWith("5.7."));
+  return !/^action:\s*delayed\b|\b(?:mailbox|inbox|quota)\b.{0,40}\b(?:full|exceeded)\b|\bover quota\b/im.test(source);
+}
+
 /** The part someone typed: everything from the quoted history down is dropped. */
 export function newText(body: string): string {
   const text = body.replace(/\r/g, "");

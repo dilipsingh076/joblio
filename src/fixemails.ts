@@ -1,6 +1,8 @@
 import { checkAddress, describe, firstDeliverable } from "./emailcheck.js";
 import { extractEmails } from "./sources/hn.js";
+import { DEFAULT_PROFILE_ID } from "./db.js";
 import * as store from "./store.js";
+import * as suppression from "./suppression.js";
 import type { JobRecord } from "./types.js";
 
 /**
@@ -48,6 +50,7 @@ export async function fixEmails(apply: boolean): Promise<{ checked: number; fixe
     if (job.status === "SENT") {
       // It went to an address nobody receives mail at. Say so on the job, and keep the history.
       patch.bouncedAt = new Date().toISOString();
+      suppression.addBounced(current, patch.bouncedAt, DEFAULT_PROFILE_ID);
       patch.lastError =
         `Sent to ${current}, which ${describe(result)}; it never arrived.` +
         (replacement ? ` The listing names ${replacement}.` : job.applyUrl ? ` Apply via ${job.applyUrl}.` : "");

@@ -70,6 +70,15 @@ export function list(profileId?: string): SuppressionEntry[] {
     .map(toEntry);
 }
 
+/** Blocks an address whose mail bounced for good, for every profile, even after its job is deleted. */
+export function addBounced(address: string, at: string, profileId?: string): void {
+  try {
+    add({ address, reason: `mail bounced on ${at.slice(0, 10)}`, source: "bounce", profileId });
+  } catch {
+    // Not a real address, so nothing can be sent to it anyway.
+  }
+}
+
 /**
  * Adds an address to the shared suppression list.
  * Idempotent: an existing entry keeps its original reason, source, and timestamp.

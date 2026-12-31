@@ -3,7 +3,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-export const ENV_FILE = resolve(here, "..", ".env");
+export const ENV_FILE = process.env.SOLO_ENV_FILE?.trim() || resolve(here, "..", ".env");
 
 // Load .env immediately when this module is evaluated, guaranteeing
 // that process.env is populated before any dependent module reads it.

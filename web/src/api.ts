@@ -7,7 +7,7 @@
 
 import {
   PROFILE_STORAGE_KEY,
-  clearStoredProfile,
+  createTabProfile,
   createUnauthorizedNotifier,
   parseAuthMeResult,
   shouldTriggerUnauthorized,
@@ -138,30 +138,15 @@ export interface ProfileDetail {
   facts?: string;
 }
 
-export function getActiveProfile(): string {
-  try {
-    return localStorage.getItem(PROFILE_STORAGE_KEY)?.trim() || "me";
-  } catch {
-    return "me";
-  }
-}
+const tabProfile = createTabProfile(
+  () => sessionStorage,
+  () => localStorage,
+);
 
-export function setActiveProfile(id: string): void {
-  const next = id.trim() || "me";
-  try {
-    localStorage.setItem(PROFILE_STORAGE_KEY, next);
-  } catch {
-    // Ignore storage failures (e.g. private browsing).
-  }
-}
-
-export function clearActiveProfile(): void {
-  try {
-    clearStoredProfile(localStorage);
-  } catch {
-    // Ignore storage access failures.
-  }
-}
+/** The profile of this tab. Other tabs can be on a different one. */
+export const getActiveProfile = (): string => tabProfile.get();
+export const setActiveProfile = (id: string): void => tabProfile.set(id);
+export const clearActiveProfile = (): void => tabProfile.clear();
 
 export function withProfile(path: string, profileId = getActiveProfile()): string {
   if (!profileId || profileId === "me") return path;
@@ -602,6 +587,8 @@ export interface FollowUps {
   waitDays: number;
   due: Array<{ id: string; role: string; address?: string; daysWaiting: number }>;
   next: { role: string; inDays: number } | null;
+  /** Company profiles only: the exact first message. */
+  preview?: { subject: string; body: string };
 }
 
 export interface Source {
@@ -668,7 +655,8 @@ export interface Batch {
   profileId?: string;
   createdAt: string;
   finishedAt?: string;
-  status: "running" | "done" | "cancelled";
+  /** "interrupted": the app was closed part-way. */
+  status: "running" | "done" | "cancelled" | "interrupted";
   cancelRequested?: boolean;
   dryRun: boolean;
   delaySeconds: number;
@@ -1087,7 +1075,8 @@ export const api = {
   followUps: () => request<FollowUps>("/api/followups"),
 
   /** `dryRun` is explicit at the call site for the same reason sending is. */
-  sendFollowUps: (dryRun: boolean, account?: string) => post<Started>("/api/followups/send", { dryRun, account }),
+  sendFollowUps: (dryRun: boolean, account?: string) => 
+    post<Started>("/api/followups/send", { dryRun, account, confirm: !dryRun }),
 
   // ── Who the letters are from ────────────────────────────────────────────────
   sender: () => request<Sender>("/api/sender"),

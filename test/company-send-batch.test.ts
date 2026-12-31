@@ -529,12 +529,14 @@ test("company batch send: SMTP login failure stops the batch and releases reserv
   }
 });
 
-test("company route guards keep autopilot, follow-ups, and outreach disabled while allowing POST /api/send", () => {
+test("company route guards keep autopilot and outreach disabled while allowing POST /api/send and follow-ups", () => {
   assert.equal(companyRouteRefusal("POST", "/api/send"), undefined);
   assert.ok(companyRouteRefusal("GET", "/api/send"));
   assert.ok(companyRouteRefusal("POST", "/api/autopilot/trigger"));
-  assert.ok(companyRouteRefusal("POST", "/api/followups/send"));
-  assert.ok(companyRouteRefusal("GET", "/api/followups"));
+  assert.equal(companyRouteRefusal("POST", "/api/followups/send"), undefined);
+  assert.equal(companyRouteRefusal("GET", "/api/followups"), undefined);
+  assert.ok(companyRouteRefusal("DELETE", "/api/followups"));
+  assert.ok(companyRouteRefusal("POST", "/api/followups/other"));
   assert.ok(companyRouteRefusal("POST", "/api/outreach/send"));
   assert.ok(companyRouteRefusal("GET", "/api/outreach"));
   assert.ok(companyRouteRefusal("POST", "/api/jobs/abc/test-send"));
