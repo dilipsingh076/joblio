@@ -189,7 +189,7 @@ export function JobDrawer({
       onUpdated();
     } catch (err) {
       const message = (err as Error).message || "Drafting failed";
-      if (isCompany) setDraftError(message);
+      setDraftError(message);
       toast(message, "error");
     } finally {
       setDrafting(false);
@@ -198,6 +198,7 @@ export function JobDrawer({
 
   const handleGenerateCover = async () => {
     setDraftingCover(true);
+    setDraftError(null);
     try {
       const res = await api.writeCover(job.id);
       setDetail(res);
@@ -205,7 +206,9 @@ export function JobDrawer({
       setActiveViewTab("cover");
       onUpdated();
     } catch (err) {
-      toast((err as Error).message || "Cover letter drafting failed", "error");
+      const message = (err as Error).message || "Cover letter drafting failed";
+      setDraftError(message);
+      toast(message, "error");
     } finally {
       setDraftingCover(false);
     }
@@ -741,6 +744,12 @@ export function JobDrawer({
                       className="placeholder:text-slate-400 shadow-xs transition-all"
                     />
                   </div>
+
+                  {draftError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800 whitespace-pre-wrap">
+                      {draftError}
+                    </div>
+                  )}
                 </div>
               )}
 

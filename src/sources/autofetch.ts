@@ -1,4 +1,6 @@
+import { isHosted } from "../auth.js";
 import { enrichInBackground } from "../company-enrich.js";
+import { database, putJobCore, splitJobRecord, transaction } from "../db.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { loadProfile } from "../profile.js";
@@ -101,7 +103,7 @@ async function loadSavedState(): Promise<void> {
   if (typeof saved?.lastAdded === "number") state.lastAdded = saved.lastAdded;
   if (typeof saved?.lastSkippedOffField === "number") state.lastSkippedOffField = saved.lastSkippedOffField;
   if (typeof saved?.totalRuns === "number") state.totalRuns = saved.totalRuns;
-  const prefs = await loadPreferences().catch(() => undefined);
+  const prefs = isHosted() ? undefined : await loadPreferences().catch(() => undefined);
   if (prefs?.fetchAt) state.fetchAt = prefs.fetchAt;
 }
 
@@ -161,9 +163,9 @@ export async function runAutoFetch(): Promise<{
   state.lastError = null;
 
   try {
-    const profile = await loadProfile();
+    const profile = isHosted() ? undefined : await loadProfile();
     const result = await fetchSources([], {
-      cv: profile.cv || undefined,
+      cv: profile?.cv || undefined,
       emailOnly: false,
       freshOnly: true,
       limit: 300,
@@ -193,7 +195,7 @@ export async function runAutoFetch(): Promise<{
       };
     });
 
-    const saved = await upsertMany(records);
+    const saved = isHosted() ? upsertGlobalJobs(records) : await upsertMany(records);
     if (saved.added > 0) enrichInBackground();
 
     state.lastRunAt = new Date().toISOString();
@@ -216,6 +218,57 @@ export async function runAutoFetch(): Promise<{
   } finally {
     state.running = false;
   }
+}
+
+/**
+ * Writes public job listings into the shared `jobs` table in hosted mode
+ * without reading any user's CV/preferences or attaching `applications` rows.
+ */
+function upsertGlobalJobs(records: JobRecord[]): { added: number; updated: number } {
+  const db = database();
+  return transaction(db, () => {
+    const deleted = new Set(
+      db.prepare("SELECT id FROM deleted_jobs").all().map((row) => row.id as string),
+    );
+    const byId = new Map(
+      db.prepare("SELECT id, data FROM jobs").all().map((row) => [
+        row.id as string,
+        JSON.parse(row.data as string) as Record<string, unknown>,
+      ]),
+    );
+    let added = 0;
+    let updated = 0;
+    for (const record of records) {
+      if (deleted.has(record.id)) continue;
+      const { job: incomingCore } = splitJobRecord(
+        JSON.parse(JSON.stringify(record)) as Record<string, unknown>,
+      );
+      const existing = byId.get(record.id);
+      if (!existing) {
+        putJobCore(db, incomingCore);
+        byId.set(record.id, incomingCore);
+        added++;
+        continue;
+      }
+      if (existing.ownerProfileId) continue;
+      const merged: Record<string, unknown> = { ...existing };
+      let changed = false;
+      for (const [key, value] of Object.entries(incomingCore)) {
+        if (key === "addedAt" || key === "ownerProfileId") continue;
+        if (value === undefined || value === "") continue;
+        if (merged[key] === undefined || merged[key] === "") {
+          merged[key] = value;
+          changed = true;
+        }
+      }
+      if (changed) {
+        putJobCore(db, merged);
+        byId.set(record.id, merged);
+        updated++;
+      }
+    }
+    return { added, updated };
+  });
 }
 
 /**

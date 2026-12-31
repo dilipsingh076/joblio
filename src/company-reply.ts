@@ -59,9 +59,9 @@ export async function sendCompanyMessage(input: {
   if (!subject || !body) throw new CompanyReplyError("Subject and message are required.");
 
   const { company } = await readCompanyData(input.profileId);
-  const mailbox = mail.companyMailboxStatus(company.mailboxId, env);
+  const mailbox = mail.companyMailboxStatus(company.mailboxId, env, input.profileId);
   if (!mailbox.ok || !mailbox.id) throw new CompanyReplyError(mailbox.problem ?? "Company mailbox is not configured.");
-  if (!mail.sendingAllowed(env, mailbox.id)) throw new CompanyReplyError("Sending is off (ALLOW_SEND).", 403);
+  if (!mail.sendingAllowed(env, mailbox.id, input.profileId)) throw new CompanyReplyError("Sending is off (ALLOW_SEND).", 403);
 
   const reservation = reserveSend({
     mailboxId: mailbox.id,
@@ -81,6 +81,7 @@ export async function sendCompanyMessage(input: {
         to,
         subject,
         text: input.kind === "followup" && !body.includes(OPT_OUT_LINE) ? `${body}\n\n${OPT_OUT_LINE}` : body,
+        profileId: input.profileId,
       },
       env,
     );

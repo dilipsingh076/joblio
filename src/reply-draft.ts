@@ -2,6 +2,7 @@
  * A reply written by the local model from your own instruction. Never sends anything:
  * the result goes into the reply box, to be read and edited.
  */
+import { resolveProvider } from "./ai.js";
 import { answeredFacts } from "./claims.js";
 import { DEFAULT_PROFILE_ID } from "./db.js";
 import { chatJson, DEFAULT_HOST, DEFAULT_MODEL } from "./draft/ollama.js";
@@ -52,7 +53,8 @@ export function unsupportedNumbers(reply: string, sources: string): string[] {
 }
 
 /** Replies need more sense than letters do: a small model answers as if it were the other side. */
-async function replyModel(): Promise<string> {
+async function replyModel(): Promise<string | undefined> {
+  if (resolveProvider() !== "ollama") return undefined;
   const wanted = process.env.OLLAMA_REPLY_MODEL?.trim() || "qwen2.5:7b";
   try {
     const response = await fetch(`${DEFAULT_HOST}/api/tags`, { signal: AbortSignal.timeout(3000) });
@@ -222,7 +224,7 @@ export async function draftFromInstruction(
     ].join("\n");
     signature = `Best regards,\nTeam ${company.name}`;
   } else {
-    const profile = await loadProfile();
+    const profile = await loadProfile(profileId);
     about = [`I am ${profile.sender.name}, writing as myself ("I").`, ...answeredFacts(profile.answers)].join("\n");
     signature = `Best regards,\n${profile.sender.name}`;
   }
@@ -279,6 +281,7 @@ export async function draftFromInstruction(
     const result = await model(system, problem ? `${user}\n\nDo not repeat this mistake: ${problem}` : user, SCHEMA, {
       model: name,
       timeoutMs: 180_000,
+      profileId,
     });
     const message = messageOnly(polishText(String(result.body ?? "").trim()));
     const invented = unsupportedNumbers(message, sources);

@@ -1,6 +1,7 @@
 import { readFile, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { PROFILE_DIR } from "./paths.js";
+import { DEFAULT_PROFILE_ID } from "./db.js";
+import { profileDirFor } from "./paths.js";
 import { writeJsonAtomic } from "./atomic.js";
 import type { SenderProfile } from "./types.js";
 import { answeredFacts } from "./claims.js";
@@ -19,9 +20,7 @@ export interface Profile {
   resumeLabel?: string;
 }
 
-let cached: Profile | undefined;
-/** The newest mtime across profile/ when the cache was filled. */
-let cachedAt = 0;
+const cache = new Map<string, { profile: Profile; at: number }>();
 
 async function readOptional(path: string): Promise<string> {
   try {
@@ -32,26 +31,26 @@ async function readOptional(path: string): Promise<string> {
   }
 }
 
-async function findCvAttachment(): Promise<string | undefined> {
+async function findCvAttachment(dir: string): Promise<string | undefined> {
   try {
-    const entries = await readdir(PROFILE_DIR);
+    const entries = await readdir(dir);
     const preferred = entries.find((name) => /^cv\.(pdf|docx?)$/i.test(name));
-    if (preferred) return join(PROFILE_DIR, preferred);
+    if (preferred) return join(dir, preferred);
     const anyDoc = entries.find((name) => /\.(pdf|docx?)$/i.test(name));
-    return anyDoc ? join(PROFILE_DIR, anyDoc) : undefined;
+    return anyDoc ? join(dir, anyDoc) : undefined;
   } catch {
     return undefined;
   }
 }
 
-/** The newest modification time in profile/, or 0 if it cannot be read. */
-async function newestChange(): Promise<number> {
+/** The newest modification time in the profile dir (and resumes subdir), or 0 if it cannot be read. */
+async function newestChange(dir: string): Promise<number> {
   try {
-    const entries = await readdir(PROFILE_DIR);
+    const entries = await readdir(dir);
     const times = await Promise.all(
       entries.map(async (name) => {
         try {
-          return (await stat(join(PROFILE_DIR, name))).mtimeMs;
+          return (await stat(join(dir, name))).mtimeMs;
         } catch {
           return 0;
         }
@@ -64,21 +63,21 @@ async function newestChange(): Promise<number> {
 }
 
 /**
- * Loads profile/ and caches it until a file in there changes.
+ * Loads profile/ for `profileId` and caches it per directory until a file in there changes.
  *
  * The cache is not just a speed optimisation: the Claude prompt puts this content
  * in its cached system prefix, and re-serialising it per job risks a byte
  * difference that would silently kill every cache hit.
  *
- * But caching for the life of the process was wrong. Filling in answers.md is the
- * fix the app tells you to make — "fill it in and the reply can be written from
- * it" — and with a process-lifetime cache that instruction was a lie until you
- * restarted the server. Keyed on mtime, an edit takes effect on the next draft and
- * the prefix still stays byte-identical within a run.
+ * Keyed on both the resolved directory and its mtime, so two users in hosted mode
+ * never share a cached profile and edits take effect on the next draft without
+ * restarting the server.
  */
-export async function loadProfile(): Promise<Profile> {
-  const changed = await newestChange();
-  if (cached && changed === cachedAt) return cached;
+export async function loadProfile(profileId = DEFAULT_PROFILE_ID): Promise<Profile> {
+  const dir = profileDirFor(profileId);
+  const changed = await newestChange(dir);
+  const entry = cache.get(dir);
+  if (entry && changed === entry.at) return entry.profile;
 
   /**
    * The CV comes from whichever resume is active, not from a fixed path.
@@ -88,14 +87,14 @@ export async function loadProfile(): Promise<Profile> {
    * once and none of them needs to know the library exists.
    */
   const [resume, answers, senderRaw] = await Promise.all([
-    activeResume(),
-    readOptional(join(PROFILE_DIR, "answers.md")),
-    readOptional(join(PROFILE_DIR, "sender.json")),
+    activeResume(profileId),
+    readOptional(join(dir, "answers.md")),
+    readOptional(join(dir, "sender.json")),
   ]);
 
   // A pre-library install still has profile/cv.md and a loose cv.pdf beside it.
-  const cv = resume?.cv ?? (await readOptional(join(PROFILE_DIR, "cv.md")));
-  const cvAttachment = resume?.attachmentPath ?? (await findCvAttachment());
+  const cv = resume?.cv ?? (await readOptional(join(dir, "cv.md")));
+  const cvAttachment = resume?.attachmentPath ?? (await findCvAttachment(dir));
 
   let sender: SenderProfile = { name: "", email: "" };
   if (senderRaw.trim()) {
@@ -108,7 +107,7 @@ export async function loadProfile(): Promise<Profile> {
     }
   }
 
-  cached = {
+  const profile: Profile = {
     cv: cv.trim(),
     answers: answers.trim(),
     sender,
@@ -116,8 +115,8 @@ export async function loadProfile(): Promise<Profile> {
     resumeId: resume?.id,
     resumeLabel: resume?.label,
   };
-  cachedAt = changed;
-  return cached;
+  cache.set(dir, { profile, at: changed });
+  return profile;
 }
 
 /** Markers left in the shipped stubs — content still containing them is unfilled. */
@@ -186,10 +185,13 @@ export function profileGaps(profile: Profile): string[] {
   return gaps;
 }
 
-const SENDER_FILE = join(PROFILE_DIR, "sender.json");
-
-export async function writeSender(sender: SenderProfile): Promise<SenderProfile> {
-  await writeJsonAtomic(SENDER_FILE, sender);
+export async function writeSender(
+  sender: SenderProfile,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<SenderProfile> {
+  const dir = profileDirFor(profileId);
+  await writeJsonAtomic(join(dir, "sender.json"), sender);
+  cache.delete(dir);
   return sender;
 }
 
@@ -211,8 +213,9 @@ export async function writeSender(sender: SenderProfile): Promise<SenderProfile>
  */
 export async function fillSenderGaps(
   contact: { name: string; email: string; phone: string; location: string; links: Record<string, string> },
+  profileId = DEFAULT_PROFILE_ID,
 ): Promise<{ sender: SenderProfile; filled: string[] }> {
-  const { sender } = await loadProfile();
+  const { sender } = await loadProfile(profileId);
   const next: SenderProfile = { ...sender, links: { ...(sender.links ?? {}) } };
   const filled: string[] = [];
 
@@ -234,6 +237,6 @@ export async function fillSenderGaps(
     filled.push(label);
   }
 
-  if (filled.length > 0) await writeSender(next);
+  if (filled.length > 0) await writeSender(next, profileId);
   return { sender: next, filled };
 }

@@ -1,5 +1,7 @@
 import { readdirSync } from "node:fs";
+import { AiQuotaError, assertAiQuota, incrementAiUsage } from "../ai.js";
 import { answersForJob } from "../claims.js";
+import { DEFAULT_PROFILE_ID } from "../db.js";
 import { join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
@@ -212,7 +214,9 @@ async function callOnce(
   answers: string,
   cv: string,
   senderName: string,
+  profileId: string,
 ): Promise<Draft> {
+  assertAiQuota(profileId);
   const response = await getClient().messages.parse({
     model: MODEL,
     // Thinking is on by default on Opus 5 and max_tokens caps thinking plus
@@ -231,6 +235,7 @@ async function callOnce(
     },
     messages: [{ role: "user", content: buildUserPrompt(job, cv) }],
   });
+  incrementAiUsage(profileId);
 
   if (response.stop_reason === "refusal") {
     throw new ClaudeDraftError(
@@ -296,10 +301,13 @@ async function callOnce(
   };
 }
 
-export async function draftWithClaude(job: JobRecord): Promise<Draft> {
+export async function draftWithClaude(
+  job: JobRecord,
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<Draft> {
   if (disabledReason) throw new ClaudeDraftError(disabledReason);
 
-  const loaded = await loadProfile();
+  const loaded = await loadProfile(profileId);
   const profile = { ...loaded, answers: answersForJob(loaded.answers, `${job.location ?? ""} ${job.role} ${job.raw ?? ""}`) };
   const system = buildSystemPrompt(profile);
 
@@ -308,8 +316,9 @@ export async function draftWithClaude(job: JobRecord): Promise<Draft> {
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await callOnce(system, job, profile.answers, profile.cv, profile.sender.name);
+      return await callOnce(system, job, profile.answers, profile.cv, profile.sender.name, profileId);
     } catch (error) {
+      if (error instanceof AiQuotaError) throw error;
       lastError = error;
 
       // Unusable for the whole run — record it so later jobs skip the attempt.

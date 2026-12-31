@@ -6,10 +6,10 @@
   "minSendScore": 80,
   "maxDailySends": 15,
   "todaySends": 0,
-  "lastResetDate": "2026-12-21",
-  "lastRunAt": "2026-12-21T06:17:23.552Z",
+  "lastResetDate": "2026-12-31",
+  "lastRunAt": "2026-12-31T19:38:21.951Z",
   "lastAction": "Openings checked, all up to date",
   "isBusy": true,
-  "queuedDraftsCount": 3,
+  "queuedDraftsCount": 11,
   "queuedSendsCount": 0
 }

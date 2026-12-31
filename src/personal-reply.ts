@@ -4,6 +4,7 @@
  */
 import { DEFAULT_PROFILE_ID } from "./db.js";
 import * as mail from "./mail.js";
+import { defaultMailboxFor, findMailbox, isDbMailboxId } from "./mailboxes.js";
 import { loadProfile } from "./profile.js";
 import { replyTarget } from "./replies.js";
 import { commitReservation, dailyLimit, releaseReservation, reserveSend } from "./sendguard.js";
@@ -21,11 +22,13 @@ export async function sendPersonalReply(input: {
   subject: string;
   body: string;
   confirm: boolean;
+  profileId?: string;
   env?: NodeJS.ProcessEnv;
 }): Promise<{ to: string; messageId: string }> {
   const env = input.env ?? process.env;
+  const profileId = input.profileId ?? DEFAULT_PROFILE_ID;
   if (input.confirm !== true) throw new ReplyError("Confirm the exact message before sending.");
-  const job = await store.get(input.jobId, DEFAULT_PROFILE_ID);
+  const job = await store.get(input.jobId, profileId);
   if (!job) throw new ReplyError("Job not found.", 404);
   if (!job.sentAt || !job.replyAt) throw new ReplyError("There is no reply to answer yet.");
   if (job.optedOutAt) throw new ReplyError("This contact asked not to be mailed.", 409);
@@ -37,31 +40,45 @@ export async function sendPersonalReply(input: {
   if (/[\r\n]/.test(subject)) throw new ReplyError("The subject must be one line.");
   mail.assertSafeAddress(to, "recipient");
 
-  const account = job.sentFrom && /^\d$/.test(job.sentFrom) ? job.sentFrom : "1";
-  const sender = mail.smtpAccounts(env).find((a) => a.id === account);
-  if (!sender || sender.problem) throw new ReplyError(sender?.problem ?? "The mailbox is not configured.");
-  if (!mail.sendingAllowed(env, account)) throw new ReplyError("Sending is off (ALLOW_SEND).", 403);
+  const validSentFrom =
+    job.sentFrom && (/^[1-5]$/.test(job.sentFrom) || isDbMailboxId(job.sentFrom))
+      ? job.sentFrom
+      : undefined;
+  const account = validSentFrom ?? defaultMailboxFor(profileId, env)?.id;
+  if (!account) throw new ReplyError("No mailbox configured — add one in Profile → Mailboxes.");
+  const sender = findMailbox(profileId, account, env);
+  if (!sender || sender.problem) {
+    throw new ReplyError(
+      sender?.problem ?? `Mailbox "${account}" could not be resolved — add a mailbox in Profile → Mailboxes.`,
+    );
+  }
+  if (!mail.sendingAllowed(env, sender.id, profileId)) throw new ReplyError("Sending is off (ALLOW_SEND).", 403);
 
   const reservation = reserveSend({
-    mailboxId: account,
-    profileId: DEFAULT_PROFILE_ID,
+    mailboxId: sender.id,
+    profileId,
     address: to,
     jobId: job.id,
-    limit: dailyLimit(env, account),
+    limit: dailyLimit(env, sender.id),
     skipCooldown: true,
   });
   if (!reservation.ok) throw new ReplyError(reservation.reason, 409);
 
   try {
-    const name = (await loadProfile()).sender.name.replace(/["\r\n]/g, "");
-    const messageId = await mail.send({
-      account,
-      from: name ? `"${name}" <${sender.from}>` : sender.from,
-      to,
-      subject,
-      text,
-      attachments: [],
-    } as unknown as mail.PreparedMessage);
+    const name = (await loadProfile(profileId)).sender.name.replace(/["\r\n]/g, "");
+    const messageId = await mail.send(
+      {
+        account: sender.id,
+        profileId,
+        from: name ? `"${name}" <${sender.from}>` : sender.from,
+        to,
+        subject,
+        text,
+        attachments: [],
+      } as mail.PreparedMessage,
+      env,
+      profileId,
+    );
     commitReservation(reservation.reservation.id, new Date().toISOString());
     return { to, messageId };
   } catch (error) {

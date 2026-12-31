@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { isHosted } from "../auth.js";
 import { loadProfile } from "../profile.js";
 import * as store from "../store.js";
 import * as client from "./client.js";
@@ -60,6 +61,10 @@ export async function handleLinkedIn(
   { sendJson, readJsonBody }: Helpers,
 ): Promise<boolean> {
   if (!path.startsWith("/api/linkedin/")) return false;
+  if (isHosted()) {
+    sendJson(response, 403, { error: "LinkedIn integration is disabled in hosted mode." });
+    return true;
+  }
   const route = path.slice("/api/linkedin/".length);
 
   // Even a read here makes a request to LinkedIn as you, so no other site may trigger one.

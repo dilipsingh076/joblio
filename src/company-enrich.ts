@@ -1,4 +1,6 @@
+import { isHosted } from "./auth.js";
 import { lookupCompany, type CompanyLookup, type PageFetcher } from "./company-lookup.js";
+import { listProfiles } from "./profiles.js";
 import * as store from "./store.js";
 import type { JobRecord } from "./types.js";
 
@@ -56,8 +58,9 @@ export async function enrichCompanies(options: EnrichOptions = {}): Promise<Enri
   if (running) return result;
   running = true;
   try {
+    const targetProfiles = isHosted() ? listProfiles().map((p) => p.id) : PROFILES;
     const jobs = new Map<string, { job: JobRecord; profiles: string[] }>();
-    for (const profile of PROFILES) {
+    for (const profile of targetProfiles) {
       const loaded = await store.load(profile).catch(() => [] as JobRecord[]); // a profile that does not exist yet
       for (const job of loaded) {
         const entry = jobs.get(job.id) ?? { job, profiles: [] };

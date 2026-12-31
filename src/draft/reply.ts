@@ -1,4 +1,6 @@
+import { AiQuotaError } from "../ai.js";
 import { answeredFacts, findUnsupportedClaim } from "../claims.js";
+import { DEFAULT_PROFILE_ID } from "../db.js";
 import { experienceFigure } from "../cvfacts.js";
 import { loadProfile } from "../profile.js";
 import type { JobRecord } from "../types.js";
@@ -41,8 +43,12 @@ const TOPICS: Array<{ name: string; asked: RegExp; label: RegExp }> = [
   { name: "salary expectation", asked: /salary|package|compensation|expected ctc|remunerat/i, label: /salary|compensation|package|expectation|remunerat/i },
 ];
 
-export async function draftReply(job: JobRecord, question: string): Promise<DraftedReply> {
-  const profile = await loadProfile();
+export async function draftReply(
+  job: JobRecord,
+  question: string,
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<DraftedReply> {
+  const profile = await loadProfile(profileId);
   const facts = answeredFacts(profile.answers);
   const labelOf = (fact: string) => fact.split(":")[0] ?? "";
 
@@ -92,7 +98,7 @@ export async function draftReply(job: JobRecord, question: string): Promise<Draf
   let last: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const result = await chatJson(system, user, SCHEMA);
+      const result = await chatJson(system, user, SCHEMA, { profileId });
       const body = polishText(String(result.body ?? "").trim());
       const words = body.trim().split(/\s+/).length;
       // A wide floor on purpose. "Thursday at 15:00 suits me — I will send an
@@ -111,6 +117,7 @@ export async function draftReply(job: JobRecord, question: string): Promise<Draf
       }
       return { body: withSignOff(body, profile.sender.name), usedFacts, missing };
     } catch (error) {
+      if (error instanceof AiQuotaError) throw error;
       last = error;
       const retryable = error instanceof OllamaError && error.retryable;
       if (!retryable || attempt === 3) throw error;

@@ -1,10 +1,13 @@
 import { ImapFlow } from "imapflow";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isHosted } from "../auth.js";
 import { writeJsonAtomic, withFileLock } from "../atomic.js";
+import { DEFAULT_PROFILE_ID } from "../db.js";
 import { jobId } from "../id.js";
-import { InboxError, guardImap, readConfig } from "../inbox.js";
-import { dataDir } from "../paths.js";
+import { InboxError, guardImap } from "../inbox.js";
+import { imapConfigFor, resolveMailboxes } from "../mailboxes.js";
+import { dataDirFor } from "../paths.js";
 import { readableRole } from "../ingest.js";
 import {
   applyFilters,
@@ -42,7 +45,7 @@ import {
  * all this needs.
  */
 
-const alertsFile = () => join(dataDir(), "alerts.json");
+const alertsFile = (profileId = DEFAULT_PROFILE_ID) => join(dataDirFor(profileId), "alerts.json");
 
 /**
  * The only senders this will ever open.
@@ -319,9 +322,9 @@ export function parseAlert(html: string, via: string, now = Date.now()): AlertLi
   return out;
 }
 
-async function readStore(): Promise<AlertListing[]> {
+async function readStore(profileId = DEFAULT_PROFILE_ID): Promise<AlertListing[]> {
   try {
-    const parsed: unknown = JSON.parse(await readFile(alertsFile(), "utf8"));
+    const parsed: unknown = JSON.parse(await readFile(alertsFile(profileId), "utf8"));
     return Array.isArray(parsed) ? (parsed as AlertListing[]) : [];
   } catch {
     return [];
@@ -350,12 +353,17 @@ export interface AlertScanResult {
  * Deliberately not wired to a timer. The caller has to ask, every time.
  */
 export async function scanAlerts(
-  options: { sinceDays?: number; limit?: number } = {},
+  options: { sinceDays?: number; limit?: number; profileId?: string } = {},
 ): Promise<AlertScanResult> {
-  const config = readConfig();
+  const profileId = options.profileId ?? DEFAULT_PROFILE_ID;
+  const config =
+    resolveMailboxes(profileId)
+      .map((m) => imapConfigFor(profileId, m.id))
+      .find((c) => c !== undefined) ??
+    (!isHosted() ? imapConfigFor(profileId, "1") : undefined);
   if (!config) {
     throw new InboxError(
-      "no mailbox credentials — set SMTP_USER and SMTP_PASS in .env (the same app password works for IMAP)",
+      "no mailbox with IMAP configured — add a mailbox with IMAP settings in Profile → Mailboxes",
     );
   }
 
@@ -440,13 +448,14 @@ export async function scanAlerts(
     await client.logout().catch(() => undefined);
   }
 
-  const added = await withFileLock(alertsFile(), async () => {
+  const file = alertsFile(profileId);
+  const added = await withFileLock(file, async () => {
     const now = Date.now();
-    const stored = (await readStore()).filter((l) => isFresh(l, now));
+    const stored = (await readStore(profileId)).filter((l) => isFresh(l, now));
     const byId = new Map(stored.map((l) => [l.id, l]));
     const before = byId.size;
     for (const listing of found) if (!byId.has(listing.id)) byId.set(listing.id, listing);
-    await writeJsonAtomic(alertsFile(), [...byId.values()]);
+    await writeJsonAtomic(file, [...byId.values()]);
     return byId.size - before;
   });
 
@@ -456,7 +465,7 @@ export async function scanAlerts(
     found: found.length,
     added,
     perSender: [...perSender].map(([name, t]) => ({ name, ...t })),
-    total: (await readStore()).length,
+    total: (await readStore(profileId)).length,
   };
 }
 
@@ -591,9 +600,11 @@ function decodeBody(body: string): string {
   return decodeQuotedPrintable(body);
 }
 
-export async function alertStatus(): Promise<{ total: number; perSender: Array<{ name: string; count: number }> }> {
+export async function alertStatus(
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<{ total: number; perSender: Array<{ name: string; count: number }> }> {
   const now = Date.now();
-  const stored = (await readStore()).filter((l) => isFresh(l, now));
+  const stored = (await readStore(profileId)).filter((l) => isFresh(l, now));
   const names = [...new Set(stored.map((l) => l.via))];
   return {
     total: stored.length,
@@ -601,10 +612,11 @@ export async function alertStatus(): Promise<{ total: number; perSender: Array<{
   };
 }
 
-export async function clearAlerts(): Promise<number> {
-  return withFileLock(alertsFile(), async () => {
-    const stored = await readStore();
-    await writeJsonAtomic(alertsFile(), []);
+export async function clearAlerts(profileId = DEFAULT_PROFILE_ID): Promise<number> {
+  const file = alertsFile(profileId);
+  return withFileLock(file, async () => {
+    const stored = await readStore(profileId);
+    await writeJsonAtomic(file, []);
     return stored.length;
   });
 }
@@ -622,8 +634,11 @@ export const alertsSource: JobSource = {
   freshDays: MAX_AGE_DAYS,
 
   async fetch(options: FetchOptions): Promise<SourceResult> {
+    if (isHosted() && !options.profileId) {
+      return { listings: [], notes: ["skipped in central hosted fetch (per-user source)"] };
+    }
     const now = Date.now();
-    const stored = (await readStore()).filter((l) => isFresh(l, now));
+    const stored = (await readStore(options.profileId ?? DEFAULT_PROFILE_ID)).filter((l) => isFresh(l, now));
 
     const listings: SourceListing[] = stored.map((l) => ({
       id: l.id,

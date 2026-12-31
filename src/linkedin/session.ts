@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { withFileLock, writeJsonAtomic } from "../atomic.js";
+import { isHosted } from "../auth.js";
 import { dataDir } from "../paths.js";
 import { endpoints } from "./vendor/endpoints.js";
 import { ownAccountIdForMember } from "./vendor/ids.js";
@@ -145,11 +146,18 @@ function hooksFor(stored: StoredSession): SessionHooks {
   };
 }
 
+const HOSTED_DISABLED = "LinkedIn integration is disabled in hosted mode.";
+
+function assertLocalMode(): void {
+  if (isHosted()) throw new LinkedInSetupError(HOSTED_DISABLED);
+}
+
 /**
  * Checks the cookies against LinkedIn (one read of your own profile) and stores them.
  * Nothing is saved unless LinkedIn accepts them.
  */
 export async function connect(input: { liAt: string; jsessionId: string; userAgent?: string }): Promise<SessionStatus> {
+  assertLocalMode();
   readKey();
   let liAtInput = input.liAt;
   let jsessionInput = input.jsessionId;
@@ -192,6 +200,7 @@ export async function connect(input: { liAt: string; jsessionId: string; userAge
 
 /** Deletes the session and its rolling backups (file.1.bak …), which hold older copies of the cookies. */
 export async function disconnect(): Promise<void> {
+  assertLocalMode();
   await withFileLock(FILE(), async () => {
     await rm(FILE(), { force: true });
     for (let n = 1; n <= 10; n++) await rm(`${FILE()}.${n}.bak`, { force: true });
@@ -199,6 +208,7 @@ export async function disconnect(): Promise<void> {
 }
 
 export async function status(): Promise<SessionStatus> {
+  if (isHosted()) return { connected: false, expired: false, problem: HOSTED_DISABLED };
   let stored: StoredSession | undefined;
   try {
     stored = await readStored();
@@ -226,6 +236,7 @@ export async function status(): Promise<SessionStatus> {
 
 /** The live session for a request, or a plain error saying what to do. */
 export async function loadSession(): Promise<{ session: OwnSession; hooks: SessionHooks }> {
+  assertLocalMode();
   const stored = await readStored();
   if (!stored) throw new LinkedInSetupError("LinkedIn is not connected. Run: npm run cli -- linkedin connect");
   if (stored.expiredAt) {

@@ -1,8 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isHosted } from "../auth.js";
 import { writeJsonAtomic, withFileLock } from "../atomic.js";
+import { DEFAULT_PROFILE_ID } from "../db.js";
 import { jobId } from "../id.js";
-import { DATA_DIR } from "../paths.js";
+import { dataDirFor } from "../paths.js";
 import {
   applyFilters,
   looksRemote,
@@ -33,7 +35,7 @@ import {
  * extension gets no privileged route into the tracker.
  */
 
-const IMPORT_FILE = join(DATA_DIR, "imported.json");
+const importFile = (profileId = DEFAULT_PROFILE_ID) => join(dataDirFor(profileId), "imported.json");
 
 /** A captured listing is dropped after this. Postings close, and a stale row is not an opening. */
 const MAX_AGE_DAYS = 21;
@@ -139,9 +141,9 @@ export function isPortal(value: unknown): value is Portal {
   return typeof value === "string" && (PORTALS as readonly string[]).includes(value);
 }
 
-async function readStore(): Promise<ImportedListing[]> {
+async function readStore(profileId = DEFAULT_PROFILE_ID): Promise<ImportedListing[]> {
   try {
-    const parsed: unknown = JSON.parse(await readFile(IMPORT_FILE, "utf8"));
+    const parsed: unknown = JSON.parse(await readFile(importFile(profileId), "utf8"));
     return Array.isArray(parsed) ? (parsed as ImportedListing[]) : [];
   } catch {
     return [];
@@ -160,7 +162,11 @@ function isFresh(listing: ImportedListing, now: number): boolean {
  * scrolling quickly through search results produces overlapping calls — the same
  * read-modify-write race that lost 7 of 8 edits to the job store before atomic.ts.
  */
-export async function importListings(portal: Portal, rows: unknown): Promise<ImportOutcome> {
+export async function importListings(
+  portal: Portal,
+  rows: unknown,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<ImportOutcome> {
   if (!Array.isArray(rows)) throw new Error("rows must be an array");
   if (rows.length > MAX_ROWS_PER_IMPORT) {
     throw new Error(`too many rows: ${rows.length} (limit ${MAX_ROWS_PER_IMPORT})`);
@@ -168,10 +174,11 @@ export async function importListings(portal: Portal, rows: unknown): Promise<Imp
 
   const reasons = new Map<string, number>();
   const reject = (reason: string) => reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+  const file = importFile(profileId);
 
-  return withFileLock(IMPORT_FILE, async () => {
+  return withFileLock(file, async () => {
     const now = Date.now();
-    const stored = (await readStore()).filter((l) => isFresh(l, now));
+    const stored = (await readStore(profileId)).filter((l) => isFresh(l, now));
     const byId = new Map(stored.map((l) => [l.id, l]));
     const before = byId.size;
     let duplicates = 0;
@@ -218,7 +225,7 @@ export async function importListings(portal: Portal, rows: unknown): Promise<Imp
     const all = [...byId.values()]
       .sort((a, b) => Date.parse(b.importedAt) - Date.parse(a.importedAt))
       .slice(0, MAX_STORED);
-    await writeJsonAtomic(IMPORT_FILE, all);
+    await writeJsonAtomic(file, all);
 
     return {
       added: byId.size - before,
@@ -231,12 +238,12 @@ export async function importListings(portal: Portal, rows: unknown): Promise<Imp
 }
 
 /** What is held right now, per portal — for the Sources screen and the extension popup. */
-export async function importStatus(): Promise<{
+export async function importStatus(profileId = DEFAULT_PROFILE_ID): Promise<{
   total: number;
   perPortal: Array<{ portal: Portal; name: string; count: number; newest?: string }>;
 }> {
   const now = Date.now();
-  const stored = (await readStore()).filter((l) => isFresh(l, now));
+  const stored = (await readStore(profileId)).filter((l) => isFresh(l, now));
   return {
     total: stored.length,
     perPortal: PORTALS.map((portal) => {
@@ -252,11 +259,15 @@ export async function importStatus(): Promise<{
 }
 
 /** Forgets everything captured. The user's own data, so they can clear it. */
-export async function clearImported(portal?: Portal): Promise<number> {
-  return withFileLock(IMPORT_FILE, async () => {
-    const stored = await readStore();
+export async function clearImported(
+  portal?: Portal,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<number> {
+  const file = importFile(profileId);
+  return withFileLock(file, async () => {
+    const stored = await readStore(profileId);
     const keep = portal ? stored.filter((l) => l.portal !== portal) : [];
-    await writeJsonAtomic(IMPORT_FILE, keep);
+    await writeJsonAtomic(file, keep);
     return stored.length - keep.length;
   });
 }
@@ -272,8 +283,11 @@ export const importedSource: JobSource = {
   freshDays: MAX_AGE_DAYS,
 
   async fetch(options: FetchOptions): Promise<SourceResult> {
+    if (isHosted() && !options.profileId) {
+      return { listings: [], notes: ["skipped in central hosted fetch (per-user source)"] };
+    }
     const now = Date.now();
-    const stored = (await readStore()).filter((l) => isFresh(l, now));
+    const stored = (await readStore(options.profileId ?? DEFAULT_PROFILE_ID)).filter((l) => isFresh(l, now));
 
     const listings: SourceListing[] = stored.map((l) => ({
       id: l.id,

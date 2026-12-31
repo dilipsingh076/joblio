@@ -1,6 +1,6 @@
 {
   "remote": true,
-  "relocate": false,
+  "relocate": true,
   "fetchAt": "09:00",
   "country": "India",
   "cities": [

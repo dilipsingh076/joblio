@@ -1,5 +1,7 @@
 import { readFile } from "node:fs/promises";
+import { AiQuotaError } from "./ai.js";
 import { withFileLock, writeJsonAtomic } from "./atomic.js";
+import { isHosted } from "./auth.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { defaultFields, draftJob, readDraft, type DraftOptions, type DraftResult } from "./draft/index.js";
@@ -10,6 +12,7 @@ import { DEFAULT_PROFILE_ID } from "./db.js";
 import { assessAll, assessFit } from "./fit.js";
 import * as followup from "./followup.js";
 import * as inbox from "./inbox.js";
+import { defaultMailboxFor } from "./mailboxes.js";
 import { loadProfile } from "./profile.js";
 import { assertProfileExists, readCompanyData } from "./profiles.js";
 import { matchJob } from "../shared/match.js";
@@ -35,7 +38,8 @@ import {
   sentToday,
 } from "./sendguard.js";
 import * as mail from "./mail.js";
-import { dataDir } from "./paths.js";
+import { withBatchSlot } from "./limits.js";
+import { dataDirFor } from "./paths.js";
 import * as sentlog from "./sentlog.js";
 import * as suppression from "./suppression.js";
 import { cvStatus } from "./resumes.js";
@@ -57,7 +61,8 @@ import * as whatsapp from "./whatsapp.js";
  * the CSV report for free.
  */
 
-const batchesFile = () => join(dataDir(), "batches.json");
+const batchesFile = (profileId = DEFAULT_PROFILE_ID) =>
+  join(dataDirFor(profileId), "batches.json");
 const MAX_HISTORY = 50;
 export const MAX_DRAFT_BATCH_SIZE = 50;
 
@@ -171,9 +176,9 @@ export function cancel(id: string, profileId?: string): boolean {
 
 // ------------------------------------------------------------------ history
 
-async function loadHistory(): Promise<Batch[]> {
+async function loadHistory(profileId = DEFAULT_PROFILE_ID): Promise<Batch[]> {
   try {
-    const text = await readFile(batchesFile(), "utf8");
+    const text = await readFile(batchesFile(profileId), "utf8");
     const parsed: unknown = JSON.parse(text);
     return Array.isArray(parsed) ? (parsed as Batch[]) : [];
   } catch (error) {
@@ -182,15 +187,15 @@ async function loadHistory(): Promise<Batch[]> {
   }
 }
 
-async function saveHistory(batches: Batch[]): Promise<void> {
-  await writeJsonAtomic(batchesFile(), batches.slice(0, MAX_HISTORY));
+async function saveHistory(batches: Batch[], profileId = DEFAULT_PROFILE_ID): Promise<void> {
+  await writeJsonAtomic(batchesFile(profileId), batches.slice(0, MAX_HISTORY));
 }
 
 /** Newest first. Includes any batch still running for the requested profile. */
 export async function listBatches(
   profileId = DEFAULT_PROFILE_ID,
 ): Promise<Batch[]> {
-  const history = await loadHistory();
+  const history = await loadHistory(profileId);
   const running = [...live.values()]
     .map((entry) => entry.batch)
     .filter((batch) => batch.status === "running" && canAccessBatch(batch, profileId));
@@ -207,10 +212,11 @@ export async function listBatches(
  * a unit.
  */
 async function persist(batch: Batch): Promise<void> {
-  const file = batchesFile();
+  const owner = batchOwner(batch);
+  const file = batchesFile(owner);
   await withFileLock(file, async () => {
-    const history = await loadHistory();
-    await saveHistory([batch, ...history.filter((entry) => entry.id !== batch.id)]);
+    const history = await loadHistory(owner);
+    await saveHistory([batch, ...history.filter((entry) => entry.id !== batch.id)], owner);
   });
 }
 
@@ -221,6 +227,8 @@ export class BatchError extends Error {}
 export interface SendRequest {
   targets: Array<{ jobId: string; channels: Array<"email" | "whatsapp">; previewHash?: string }>;
   dryRun: boolean;
+  /** Profile that owns the batch and mailboxes. Defaults to `"me"`. */
+  profileId?: string;
   /** SMTP account to send from. */
   account?: string;
   delaySeconds?: number;
@@ -281,6 +289,7 @@ export function addressCooldownDays(env = process.env): number {
 export async function cooldownUntil(
   jobs: JobRecord[],
   address: string,
+  profileId?: string,
 ): Promise<string | undefined> {
   const days = addressCooldownDays();
   if (days === 0) return undefined;
@@ -289,9 +298,9 @@ export async function cooldownUntil(
   const fromRows = jobs
     .filter((job) => job.sentAt && (job.contactEmail ?? "").trim().toLowerCase() === key)
     .map((job) => Date.parse(job.sentAt!));
-  const logged = await sentlog.lastSentTo(key);
+  const logged = await sentlog.lastSentTo(key, profileId);
   if (logged) fromRows.push(Date.parse(logged));
-  const eventAt = lastSendEventAt(key);
+  const eventAt = lastSendEventAt(key, profileId);
   if (eventAt) fromRows.push(Date.parse(eventAt));
 
   const lastSent = fromRows.filter(Number.isFinite).sort((a, b) => b - a)[0];
@@ -311,8 +320,11 @@ export async function cooldownUntil(
  * So it is a refusal rather than a warning, at the two points where it matters: writing
  * letters and sending them.
  */
-async function requireCv(what: "write letters" | "send applications"): Promise<void> {
-  const cv = await cvStatus();
+async function requireCv(
+  what: "write letters" | "send applications",
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<void> {
+  const cv = await cvStatus(profileId);
   if (!cv.hasText) {
     throw new BatchError(
       `there is no CV on file, so ${what} would produce generic text with nothing of yours in ` +
@@ -345,10 +357,13 @@ export interface DraftRequest {
  * Picks which of several jobs sharing one recipient address to actually send.
  * Prefers a role that fits the CV, then the strongest evidence of fit.
  */
-async function pickBestForAddress(jobs: JobRecord[]): Promise<JobRecord> {
+async function pickBestForAddress(
+  jobs: JobRecord[],
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<JobRecord> {
   const scored = await Promise.all(
     jobs.map(async (job) => {
-      const fit = await assessFit(job);
+      const fit = await assessFit(job, undefined, profileId);
       return { job, mismatch: fit.likelyMismatch ? 1 : 0, overlap: fit.overlap.length };
     }),
   );
@@ -365,8 +380,11 @@ function isJob(job: JobRecord | undefined): job is JobRecord {
  * that cannot be emailed at all. The choice of which job wins an address is the
  * same one sending makes, so what gets drafted is what would go out.
  */
-async function sendableSubset(jobs: JobRecord[]): Promise<string[]> {
-  const fit = await assessAll(jobs);
+async function sendableSubset(
+  jobs: JobRecord[],
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<string[]> {
+  const fit = await assessAll(jobs, undefined, profileId);
   const byAddress = new Map<string, JobRecord[]>();
   for (const job of jobs) {
     if (!job.contactEmail) continue;
@@ -376,28 +394,32 @@ async function sendableSubset(jobs: JobRecord[]): Promise<string[]> {
   }
   const chosen: string[] = [];
   for (const group of byAddress.values()) {
-    chosen.push(group.length === 1 ? group[0]!.id : (await pickBestForAddress(group)).id);
+    chosen.push(group.length === 1 ? group[0]!.id : (await pickBestForAddress(group, profileId)).id);
   }
   return chosen;
 }
 
 export async function startSendBatch(request: SendRequest): Promise<Batch> {
+  const profileId = request.profileId ?? DEFAULT_PROFILE_ID;
   // The CV comes before everything; see requireCv.
-  await requireCv("send applications");
+  await requireCv("send applications", profileId);
 
   const env = request.env ?? process.env;
-  const account = request.account ?? "1";
-  if (!request.dryRun && !mail.sendingAllowed(env, account)) {
-    throw new BatchError("sending from that account is off — check ALLOW_SEND and its SMTP settings in .env");
+  const account =
+    request.account?.trim() || (defaultMailboxFor(profileId, env)?.id ?? "");
+  if (!request.dryRun && (!account || !mail.sendingAllowed(env, account, profileId))) {
+    throw new BatchError(
+      "sending from that account is off — add a mailbox in Profile → Mailboxes and ensure ALLOW_SEND=1",
+    );
   }
 
-  const all = await store.load();
+  const all = await store.load(profileId);
   const jobs = new Map(all.map((job) => [job.id, job]));
   const hashByJobId = new Map<string, string>();
   const items: BatchItem[] = [];
   const allowed = new Set(request.allowMismatch ?? []);
-  const fit = await assessAll(all);
-  const [{ cv }, prefs] = await Promise.all([loadProfile(), loadPreferences()]);
+  const fit = await assessAll(all, undefined, profileId);
+  const [{ cv }, prefs] = await Promise.all([loadProfile(profileId), loadPreferences(profileId)]);
   const now = new Date().toISOString();
   const skip = (job: JobRecord, kind: ItemKind, detail: string) =>
     items.push({ ...newItem(job, kind), status: "skipped", detail, finishedAt: now });
@@ -460,7 +482,7 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
   const chosenEmailJobs: JobRecord[] = [];
   for (const [address, group] of byAddress) {
     // Has this address heard from us recently, in an earlier run?
-    const until = dedupe ? await cooldownUntil(all, address) : undefined;
+    const until = dedupe ? await cooldownUntil(all, address, profileId) : undefined;
     if (until) {
       for (const job of group) {
         skip(job, "email",
@@ -473,7 +495,7 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
       chosenEmailJobs.push(...group);
       continue;
     }
-    const chosen = await pickBestForAddress(group);
+    const chosen = await pickBestForAddress(group, profileId);
     chosenEmailJobs.push(chosen);
     for (const job of group) {
       if (job.id === chosen.id) continue;
@@ -494,14 +516,14 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
     let remaining = Math.max(0, limit - usedToday);
 
     for (const job of chosenEmailJobs) {
-      const draft = await readDraft(job.id, DEFAULT_PROFILE_ID);
+      const draft = await readDraft(job.id, profileId);
       if (!draft) {
         skip(job, "email", "no draft — generate one first");
         continue;
       }
       let message: mail.PreparedMessage;
       try {
-        message = await mail.prepare(job, draft, account);
+        message = await mail.prepare(job, draft, account, profileId, env);
       } catch (error) {
         skip(job, "email", (error as Error).message);
         continue;
@@ -527,19 +549,19 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
         subject: message.subject,
         body: message.text,
         account: message.account,
-        previewHash: mail.messageHash(message, DEFAULT_PROFILE_ID, job.id),
+        previewHash: mail.messageHash(message, profileId, job.id),
         finishedAt: new Date().toISOString(),
       });
     }
 
     for (const job of whatsappJobs) {
-      const draft = await readDraft(job.id, DEFAULT_PROFILE_ID);
+      const draft = await readDraft(job.id, profileId);
       if (!draft) {
         skip(job, "whatsapp", "no draft — generate one first");
         continue;
       }
       try {
-        const prepared = await whatsapp.prepare(job, draft);
+        const prepared = await whatsapp.prepare(job, draft, profileId);
         items.push({
           ...newItem(job, "whatsapp"),
           status: "skipped",
@@ -559,7 +581,7 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
     return registerResolvedBatch(
       {
         kind: "send",
-        profileId: DEFAULT_PROFILE_ID,
+        profileId,
         dryRun: true,
         delaySeconds: request.delaySeconds ?? mail.sendDelaySeconds(env),
         etaSeconds: 0,
@@ -584,7 +606,7 @@ export async function startSendBatch(request: SendRequest): Promise<Batch> {
   const toSend = items.filter((item) => item.status === "pending").length;
   return register({
     kind: "send",
-    profileId: DEFAULT_PROFILE_ID,
+    profileId,
     account,
     env,
     dryRun: false,
@@ -602,7 +624,7 @@ export async function startCompanySendBatch(request: CompanySendBatchRequest): P
   const profileId = profile.id;
   const env = request.env ?? process.env;
   const companyData = await readCompanyData(profileId);
-  const mailbox = mail.companyMailboxStatus(companyData.company.mailboxId, env);
+  const mailbox = mail.companyMailboxStatus(companyData.company.mailboxId, env, profileId);
   if (!mailbox.ok || !mailbox.id) {
     throw new BatchError(mailbox.problem ?? "Company mailbox is not configured.");
   }
@@ -835,7 +857,7 @@ export async function startDraftBatch(request: DraftRequest): Promise<Batch> {
     }
   } else {
     // The CV comes before everything; see requireCv.
-    await requireCv("write letters");
+    await requireCv("write letters", profileId);
   }
 
   const jobs = new Map((await store.load(profileId)).map((job) => [job.id, job]));
@@ -843,10 +865,10 @@ export async function startDraftBatch(request: DraftRequest): Promise<Batch> {
   const items: BatchItem[] = [];
   const wanted =
     !companyProfile && request.scope === "sendable"
-      ? await sendableSubset(uniqueIds.map((id) => jobs.get(id)).filter(isJob))
+      ? await sendableSubset(uniqueIds.map((id) => jobs.get(id)).filter(isJob), profileId)
       : uniqueIds;
 
-  const personal = companyProfile ? undefined : await Promise.all([loadProfile(), loadPreferences()]);
+  const personal = companyProfile ? undefined : await Promise.all([loadProfile(profileId), loadPreferences(profileId)]);
   for (const id of wanted) {
     const job = jobs.get(id);
     if (!job) continue;
@@ -878,7 +900,7 @@ export async function startDraftBatch(request: DraftRequest): Promise<Batch> {
     companyProfile,
     dryRun: false,
     delaySeconds: 0,
-    etaSeconds: Math.max(1, todo * (await secondsPerDraft(fields ?? ["email"]))),
+    etaSeconds: Math.max(1, todo * (await secondsPerDraft(fields ?? ["email"], profileId))),
     items,
     fields,
     force: request.force === true,
@@ -905,10 +927,16 @@ interface RegisterOptions {
   draftRunner?: (job: JobRecord, options: DraftOptions) => Promise<DraftResult>;
 }
 
-/** The run in progress, if any. */
-export function runningBatch(): Batch | undefined {
+/**
+ * The run in progress, if any.
+ * When `profileId` is given, matches only batches owned by that profile.
+ */
+export function runningBatch(profileId?: string): Batch | undefined {
   for (const entry of live.values()) {
-    if (entry.batch.status === "running") return entry.batch;
+    if (entry.batch.status !== "running") continue;
+    if (profileId === undefined || canAccessBatch(entry.batch, profileId)) {
+      return entry.batch;
+    }
   }
   return undefined;
 }
@@ -955,18 +983,17 @@ function registerResolvedBatch(
 }
 
 function register(options: RegisterOptions): Batch {
-  // One run at a time. A double-click on "Draft the undrafted" started two runs
-  // over the same jobs: each drafted every job, each overwrote the other, and
-  // both crawled because Ollama serves one request at a time. For a send run it
-  // is worse — the one-email-per-address rule is computed per batch, so two
-  // batches can each send to the same recipient.
-  const running = runningBatch();
+  // Local mode: one run at a time globally (unchanged).
+  // Hosted mode: one run at a time per profile so one user's long batch never
+  // blocks another user's sends; global concurrency is bounded by batchSemaphore.
+  const owner = options.profileId ?? DEFAULT_PROFILE_ID;
+  const running = isHosted(options.env) ? runningBatch(owner) : runningBatch();
   if (running) throw new BatchBusyError(running);
 
   const batch: Batch = {
     id: randomUUID(),
     kind: options.kind,
-    profileId: options.profileId ?? DEFAULT_PROFILE_ID,
+    profileId: owner,
     createdAt: new Date().toISOString(),
     status: "running",
     dryRun: options.dryRun,
@@ -975,7 +1002,7 @@ function register(options: RegisterOptions): Batch {
     items: options.items,
   };
   live.set(batch.id, { batch, listeners: new Set(), cancelled: false });
-  void run(batch.id, options);
+  void withBatchSlot(() => run(batch.id, options));
   return batch;
 }
 
@@ -993,7 +1020,7 @@ async function run(id: string, options: RegisterOptions): Promise<void> {
     batch.items.some((item) => item.kind === "email" && item.status === "pending");
   if (needsSmtp) {
     try {
-      await mail.verifyConnection(options.account, options.env);
+      await mail.verifyConnection(options.account, options.env, options.profileId ?? DEFAULT_PROFILE_ID);
     } catch (error) {
       for (const item of batch.items) {
         if (item.kind === "email" && item.status === "pending") {
@@ -1039,13 +1066,16 @@ async function run(id: string, options: RegisterOptions): Promise<void> {
         outcome = res.status;
         stopReason = res.stopReason;
       } else {
-        const res = await runSendItem(job, item, batch.dryRun, options.account, options.env);
+        const res = await runSendItem(job, item, batch.dryRun, options.account, options.env, owner);
         outcome = res.status;
         stopReason = res.stopReason;
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       finishItem(item, "failed", reason);
+      if (error instanceof AiQuotaError) {
+        stopReason = reason;
+      }
       if (item.kind !== "draft" && !batch.dryRun) {
         await store.update(job.id, { lastError: reason }, owner);
       }
@@ -1100,7 +1130,7 @@ async function runDraftItem(
     return "skipped";
   }
   // A cached draft returns instantly and is filtered out by the recorder's floor.
-  if (!isCompany) await recordDraftSeconds((Date.now() - startedAt) / 1000);
+  if (!isCompany) await recordDraftSeconds((Date.now() - startedAt) / 1000, profileId);
   if (job.status === "NEW") await store.update(job.id, { status: "DRAFTED" }, profileId);
   const by = result.draft.generatedBy;
   const skipped = result.attempts.map((a) => a.provider).join(", ");
@@ -1168,19 +1198,20 @@ async function runSendItem(
   dryRun: boolean,
   account?: string,
   env?: NodeJS.ProcessEnv,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<{ status: ItemStatus; stopReason?: string }> {
   if (item.kind === "followup") {
-    return { status: await sendFollowUpItem(job, item, dryRun, account) };
+    return { status: await sendFollowUpItem(job, item, dryRun, account, env, profileId) };
   }
 
-  const draft = await readDraft(job.id);
+  const draft = await readDraft(job.id, profileId);
   if (!draft) {
     finishItem(item, "skipped", "no draft — generate one first");
     return { status: "skipped" };
   }
   return item.kind === "email"
-    ? sendEmailItem(job, draft, item, dryRun, account, env)
-    : { status: await sendWhatsAppItem(job, draft, item, dryRun) };
+    ? sendEmailItem(job, draft, item, dryRun, account, env, profileId)
+    : { status: await sendWhatsAppItem(job, draft, item, dryRun, profileId) };
 }
 
 /**
@@ -1195,35 +1226,45 @@ async function sendFollowUpItem(
   item: BatchItem,
   dryRun: boolean,
   account?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<ItemStatus> {
   const days = job.sentAt
     ? Math.floor((Date.now() - Date.parse(job.sentAt)) / 86_400_000)
     : 0;
+  const resolvedAccount =
+    account?.trim() || job.sentFrom || (defaultMailboxFor(profileId, env)?.id ?? "");
   const suppressed = dryRun ? undefined : suppression.blockReason(job.contactEmail);
   if (suppressed) {
     finishItem(item, "skipped", suppressed);
     return "skipped";
   }
-  const limit = dryRun ? undefined : await dailyLimitReason(account ?? job.sentFrom ?? "1");
+  const limit = dryRun ? undefined : await dailyLimitReason(resolvedAccount, env);
   if (limit) {
     finishItem(item, "skipped", limit);
     return "skipped";
   }
-  const nudge = await followup.compose(job, days);
-  const message = await mail.prepare(job, {
-    subject: nudge.subject,
-    emailBody: nudge.body,
-    coverLetter: "",
-    generatedBy: "template",
-    generatedAt: new Date().toISOString(),
-  }, account ?? job.sentFrom);
+  const nudge = await followup.compose(job, days, profileId);
+  const message = await mail.prepare(
+    job,
+    {
+      subject: nudge.subject,
+      emailBody: nudge.body,
+      coverLetter: "",
+      generatedBy: "template",
+      generatedAt: new Date().toISOString(),
+    },
+    resolvedAccount,
+    profileId,
+    env,
+  );
   if (dryRun) {
     finishItem(item, "skipped", `dry run — would follow up with ${message.to}`);
     return "skipped";
   }
   const reservation = reserveSend({
     mailboxId: message.account,
-    profileId: "me",
+    profileId,
     address: message.to,
     jobId: job.id,
     skipCooldown: true,
@@ -1234,13 +1275,13 @@ async function sendFollowUpItem(
   }
   let messageId: string;
   try {
-    messageId = await mail.send(message);
+    messageId = await mail.send(message, env, profileId);
   } catch (error) {
     releaseReservation(reservation.reservation.id, (error as Error).message);
     throw error;
   }
   commitReservation(reservation.reservation.id);
-  await store.update(job.id, { followUpSentAt: new Date().toISOString(), lastError: undefined });
+  await store.update(job.id, { followUpSentAt: new Date().toISOString(), lastError: undefined }, profileId);
   finishItem(item, "sent", `follow-up after ${days} days — ${messageId}`);
   return "sent";
 }
@@ -1251,31 +1292,44 @@ async function sendFollowUpItem(
  * Paced like any other send, and refused while another run is going, because it
  * goes to real people exactly as the first application did.
  */
-export async function startFollowUpBatch(request: { dryRun: boolean; delaySeconds?: number; account?: string }): Promise<Batch> {
-  if (!request.dryRun && !mail.sendingAllowed(process.env, request.account)) {
-    throw new BatchError("ALLOW_SEND is not set to 1 in .env — refusing to send");
+export async function startFollowUpBatch(request: {
+  dryRun: boolean;
+  delaySeconds?: number;
+  account?: string;
+  profileId?: string;
+  env?: NodeJS.ProcessEnv;
+}): Promise<Batch> {
+  const profileId = request.profileId ?? DEFAULT_PROFILE_ID;
+  const env = request.env ?? process.env;
+  const account =
+    request.account?.trim() || (defaultMailboxFor(profileId, env)?.id ?? "");
+  if (!request.dryRun && (!account || !mail.sendingAllowed(env, account, profileId))) {
+    throw new BatchError(
+      "sending is off — add a mailbox in Profile → Mailboxes and ensure ALLOW_SEND=1",
+    );
   }
   // Look for replies first, so nobody who answered gets chased.
   if (!request.dryRun) {
-    await inbox.ensureFresh().catch((error: Error) => {
+    await inbox.ensureFresh(undefined, profileId).catch((error: Error) => {
       throw new BatchError(`could not check for replies, so no follow-ups were sent: ${error.message}`);
     });
   }
-  const due = await followup.candidates();
+  const due = await followup.candidates(Date.now(), profileId);
   if (due.length === 0) {
-    const next = await followup.nextDue();
+    const next = await followup.nextDue(Date.now(), profileId);
     throw new BatchError(
       next
         ? `nothing is due a follow-up yet — the next is "${next.role}" in ${next.inDays} day(s)`
         : `nothing is waiting on a reply, so there is nothing to follow up`,
     );
   }
-  const delaySeconds = request.delaySeconds ?? mail.sendDelaySeconds();
+  const delaySeconds = request.delaySeconds ?? mail.sendDelaySeconds(env);
   const items = due.map(({ job }) => newItem(job, "followup"));
   return register({
     kind: "send",
-    profileId: DEFAULT_PROFILE_ID,
-    account: request.account,
+    profileId,
+    account,
+    env,
     dryRun: request.dryRun,
     delaySeconds,
     // The nudge itself is instant unless FOLLOW_UP_MODEL=1, so the pacing is the cost.
@@ -1294,7 +1348,10 @@ async function sendEmailItem(
   dryRun: boolean,
   account?: string,
   env: NodeJS.ProcessEnv = process.env,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<{ status: ItemStatus; stopReason?: string }> {
+  const resolvedAccount =
+    account?.trim() || (defaultMailboxFor(profileId, env)?.id ?? "");
   const suppressed = dryRun ? undefined : suppression.blockReason(job.contactEmail);
   if (suppressed) {
     finishItem(item, "skipped", suppressed);
@@ -1302,7 +1359,7 @@ async function sendEmailItem(
   }
   const block = dryRun
     ? undefined
-    : ((await applicationBlock(job, await store.load())) ?? (await dailyLimitReason(account ?? "1", env)));
+    : ((await applicationBlock(job, await store.load(profileId), profileId)) ?? (await dailyLimitReason(resolvedAccount, env)));
   // The per-address wait is decided for the whole run when it starts; here only what is final.
   if (block && (job.sentAt || block.startsWith("today") || block.includes("suppression list"))) {
     finishItem(item, "skipped", block);
@@ -1310,9 +1367,9 @@ async function sendEmailItem(
       ? { status: "skipped", stopReason: block }
       : { status: "skipped" };
   }
-  const message = await mail.prepare(job, draft, account);
+  const message = await mail.prepare(job, draft, resolvedAccount, profileId, env);
   if (!dryRun && item.previewHash) {
-    const currentHash = mail.messageHash(message, DEFAULT_PROFILE_ID, job.id);
+    const currentHash = mail.messageHash(message, profileId, job.id);
     if (currentHash !== item.previewHash) {
       finishItem(
         item,
@@ -1328,7 +1385,7 @@ async function sendEmailItem(
   }
   const reservation = reserveSend({
     mailboxId: message.account,
-    profileId: "me",
+    profileId,
     address: message.to,
     jobId: job.id,
     limit: dailyLimit(env, message.account),
@@ -1342,7 +1399,7 @@ async function sendEmailItem(
   }
   let messageId: string;
   try {
-    messageId = await mail.send(message);
+    messageId = await mail.send(message, env, profileId);
   } catch (error) {
     releaseReservation(reservation.reservation.id, (error as Error).message);
     throw error;
@@ -1350,7 +1407,7 @@ async function sendEmailItem(
   const sentAt = new Date().toISOString();
   // Commits send_events AND updates the shared sent_addresses ledger atomically.
   commitReservation(reservation.reservation.id, sentAt);
-  await store.update(job.id, { status: "SENT", sentAt, sentFrom: message.account, lastError: undefined });
+  await store.update(job.id, { status: "SENT", sentAt, sentFrom: message.account, lastError: undefined }, profileId);
   finishItem(item, "sent", messageId);
   return { status: "sent" };
 }
@@ -1360,8 +1417,9 @@ async function sendWhatsAppItem(
   draft: Draft,
   item: BatchItem,
   dryRun: boolean,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<ItemStatus> {
-  const prepared = await whatsapp.prepare(job, draft);
+  const prepared = await whatsapp.prepare(job, draft, profileId);
   item.link = prepared.link;
 
   if (dryRun) {
@@ -1373,7 +1431,7 @@ async function sendWhatsAppItem(
     return "skipped";
   }
   const sid = await whatsapp.sendViaTwilio(prepared);
-  await store.update(job.id, { whatsappSentAt: new Date().toISOString(), lastError: undefined });
+  await store.update(job.id, { whatsappSentAt: new Date().toISOString(), lastError: undefined }, profileId);
   finishItem(item, "sent", sid);
   return "sent";
 }

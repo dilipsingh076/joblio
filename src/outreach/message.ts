@@ -1,3 +1,4 @@
+import { DEFAULT_PROFILE_ID } from "../db.js";
 import { findUnsupportedClaim } from "../claims.js";
 import { experienceFigure } from "../cvfacts.js";
 import { chatJson, OllamaError } from "../draft/ollama.js";
@@ -45,8 +46,8 @@ export function unknownTag(message: Message): string | undefined {
 }
 
 /** A starting point that states nothing the profile does not. */
-export async function starterMessage(): Promise<Message> {
-  const { sender, cv, cvAttachment } = await loadProfile();
+export async function starterMessage(profileId = DEFAULT_PROFILE_ID): Promise<Message> {
+  const { sender, cv, cvAttachment } = await loadProfile(profileId);
   const years = experienceFigure(cv);
   const signature = [sender.name, sender.phone, ...Object.values(sender.links ?? {})].filter(Boolean);
   return {
@@ -67,8 +68,11 @@ const SCHEMA = {
   required: ["subject", "body"],
 } as const;
 
-export async function writeMessage(instructions: string): Promise<Message> {
-  const profile = await loadProfile();
+export async function writeMessage(
+  instructions: string,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<Message> {
+  const profile = await loadProfile(profileId);
   const system = [
     "You write one short outreach email from a job seeker to a recruiter or hiring contact they have not met.",
     "The same email goes to many people, so write {name} where their first name goes and {company} for their company.",
@@ -88,7 +92,7 @@ export async function writeMessage(instructions: string): Promise<Message> {
   let last: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const result = await chatJson(system, user, SCHEMA);
+      const result = await chatJson(system, user, SCHEMA, { profileId });
       const message = {
         subject: String(result.subject ?? "").replace(/\s+/g, " ").trim(),
         body: String(result.body ?? "").trim(),

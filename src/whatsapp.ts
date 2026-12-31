@@ -1,3 +1,4 @@
+import { DEFAULT_PROFILE_ID } from "./db.js";
 import { normalizePhone, whatsappLink } from "./phone.js";
 import { loadProfile } from "./profile.js";
 import { findUnsupportedClaim } from "./claims.js";
@@ -56,7 +57,11 @@ export interface PreparedWhatsApp {
 }
 
 /** Builds and validates the message without contacting anything. */
-export async function prepare(job: JobRecord, draft: Draft): Promise<PreparedWhatsApp> {
+export async function prepare(
+  job: JobRecord,
+  draft: Draft,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<PreparedWhatsApp> {
   if (!job.contactPhone) {
     throw new WhatsAppError(`"${jobLabel(job)}" has no phone number`);
   }
@@ -75,7 +80,7 @@ export async function prepare(job: JobRecord, draft: Draft): Promise<PreparedWha
     );
   }
 
-  const { answers } = await loadProfile();
+  const { answers } = await loadProfile(profileId);
   const claim = findUnsupportedClaim(answers, message);
   if (claim) {
     throw new WhatsAppError(

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { dataDir } from "./paths.js";
+import { dataDir, registerProfileOwnerLookup } from "./paths.js";
 import type { JobRecord, Status } from "./types.js";
 
 /**
@@ -89,6 +89,63 @@ const SEND_SAFETY_SCHEMA = `
     source TEXT NOT NULL,
     profile_id TEXT,
     added_at TEXT NOT NULL
+  );
+`;
+
+const AUTH_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    disabled INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    last_seen TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+`;
+
+const MAILBOXES_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS mailboxes (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    from_address TEXT NOT NULL,
+    smtp_host TEXT NOT NULL,
+    smtp_port INTEGER NOT NULL,
+    smtp_secure INTEGER NOT NULL,
+    smtp_user TEXT NOT NULL,
+    smtp_pass_enc TEXT NOT NULL,
+    imap_host TEXT,
+    imap_port INTEGER,
+    imap_user TEXT,
+    imap_pass_enc TEXT,
+    reply_to TEXT,
+    verified_at TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS mailboxes_profile ON mailboxes(profile_id);
+  CREATE TABLE IF NOT EXISTS mailbox_aliases (
+    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    legacy_id TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, legacy_id)
+  );
+  CREATE INDEX IF NOT EXISTS mailbox_aliases_mailbox ON mailbox_aliases(mailbox_id);
+`;
+
+const AI_USAGE_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS ai_usage (
+    profile_id TEXT NOT NULL,
+    month TEXT NOT NULL,
+    calls INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(profile_id, month)
   );
 `;
 
@@ -284,20 +341,58 @@ export function migrateProfiles(
   });
 }
 
+/** Ensures `users`, `sessions`, and nullable `profiles.owner_user_id` exist. Safe to re-run. */
+export function migrateAuth(db: DatabaseSync): void {
+  db.exec(AUTH_SCHEMA);
+  const cols = db.prepare("PRAGMA table_info(profiles)").all();
+  if (cols.length > 0 && !cols.some((col) => col.name === "owner_user_id")) {
+    db.exec("ALTER TABLE profiles ADD COLUMN owner_user_id TEXT");
+  }
+  if (cols.length > 0) {
+    db.exec("CREATE INDEX IF NOT EXISTS profiles_owner ON profiles(owner_user_id)");
+  }
+}
+
+/** Ensures `mailboxes` and `mailbox_aliases` exist (plus `reply_to`). Safe to re-run. */
+export function migrateMailboxes(db: DatabaseSync): void {
+  db.exec(MAILBOXES_SCHEMA);
+  const cols = db.prepare("PRAGMA table_info(mailboxes)").all();
+  if (cols.length > 0 && !cols.some((col) => col.name === "reply_to")) {
+    db.exec("ALTER TABLE mailboxes ADD COLUMN reply_to TEXT");
+  }
+}
+
+/** Ensures `ai_usage` exists. Safe to re-run. */
+export function migrateAiUsage(db: DatabaseSync): void {
+  db.exec(AI_USAGE_SCHEMA);
+}
+
 export function database(): DatabaseSync {
   const dir = dataDir();
   let db = open.get(dir);
   if (!db) {
     mkdirSync(dir, { recursive: true });
     db = new DatabaseSync(join(dir, "joblio.db"));
-    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
     db.exec(SCHEMA);
     importJson(db, dir);
     migrateProfiles(db, dir);
-    // Ensures already-migrated Phase 1 databases gain removed_sources and Phase 5 safety tables without re-running migrateProfiles.
+    // Ensures already-migrated Phase 1 databases gain removed_sources, Phase 5 safety tables,
+    // hosted auth tables, encrypted per-profile mailboxes, and AI usage tracking without re-running migrateProfiles.
     db.exec(REMOVED_SOURCES_SCHEMA);
     db.exec(SEND_SAFETY_SCHEMA);
+    migrateAuth(db);
+    migrateMailboxes(db);
+    migrateAiUsage(db);
     open.set(dir, db);
   }
   return db;
 }
+
+registerProfileOwnerLookup((profileId) => {
+  const row = database()
+    .prepare("SELECT owner_user_id FROM profiles WHERE id = ?")
+    .get(profileId);
+  if (!row) return undefined;
+  return (row.owner_user_id as string | null) ?? null;
+});

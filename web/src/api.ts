@@ -5,6 +5,26 @@
  * the tracker; this half of the program draws it.
  */
 
+import {
+  PROFILE_STORAGE_KEY,
+  clearStoredProfile,
+  createUnauthorizedNotifier,
+  parseAuthMeResult,
+  shouldTriggerUnauthorized,
+  type AuthSessionResponse,
+  type AuthStatus,
+} from "./authState";
+
+export type {
+  AuthMeResponse,
+  AuthProfileSummary,
+  AuthSessionResponse,
+  AuthStatus,
+  AuthUserSummary,
+  SignupMode,
+} from "./authState";
+export { PROFILE_STORAGE_KEY };
+
 export interface ThreadMessage {
   id: string;
   direction: "out" | "in";
@@ -118,8 +138,6 @@ export interface ProfileDetail {
   facts?: string;
 }
 
-const PROFILE_STORAGE_KEY = "joblio-profile";
-
 export function getActiveProfile(): string {
   try {
     return localStorage.getItem(PROFILE_STORAGE_KEY)?.trim() || "me";
@@ -134,6 +152,14 @@ export function setActiveProfile(id: string): void {
     localStorage.setItem(PROFILE_STORAGE_KEY, next);
   } catch {
     // Ignore storage failures (e.g. private browsing).
+  }
+}
+
+export function clearActiveProfile(): void {
+  try {
+    clearStoredProfile(localStorage);
+  } catch {
+    // Ignore storage access failures.
   }
 }
 
@@ -313,7 +339,126 @@ export interface SmtpAccount {
   id: string;
   from: string;
   host: string;
+  label?: string;
+  source?: "env" | "db";
+  verifiedAt?: string | null;
   problem?: string;
+}
+
+export interface MailboxSummary {
+  id: string;
+  accountId: string;
+  label: string;
+  from: string;
+  smtp: {
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+  };
+  imap: {
+    host: string;
+    port: number;
+    user: string;
+  } | null;
+  verifiedAt: string | null;
+  createdAt: string;
+}
+
+export interface MailboxPreset {
+  id: string;
+  label: string;
+  host: string;
+  port: number;
+  secure: boolean;
+  imapHost: string;
+  imapPort: number;
+  note?: string;
+}
+
+export interface LegacyMailboxReference {
+  source: "applications" | "send_events" | "company" | "batches";
+  profileId: string;
+  count: number;
+}
+
+export interface EnvMailboxStatusItem {
+  id: string;
+  from: string;
+  host: string;
+  user: string;
+  hasImap: boolean;
+  hasReplyTo: boolean;
+  targetProfileId: string;
+  problem?: string;
+  existsInDb: boolean;
+  verified: boolean;
+  dbMailboxId: string | null;
+  aliasExists: boolean;
+  unaliasedReferences: LegacyMailboxReference[];
+  safeToRemove: boolean;
+}
+
+export interface EnvMailboxStatusResponse {
+  envAccounts: EnvMailboxStatusItem[];
+  encryption: {
+    available: boolean;
+    problem: string | null;
+  };
+  safeToRemove: boolean;
+  imapOnlyEnv: boolean;
+}
+
+export interface ImportEnvResultItem {
+  envId: string;
+  legacyId: string;
+  profileId: string;
+  from: string;
+  host: string;
+  status: "imported" | "already_exists" | "failed";
+  mailbox?: MailboxSummary;
+  reason?: string;
+  warning?: string;
+}
+
+export interface ImportEnvResponse {
+  results: ImportEnvResultItem[];
+  imported: number;
+  alreadyExists: number;
+  failed: number;
+}
+
+export interface MailboxesResponse {
+  mailboxes: MailboxSummary[];
+  encryption: {
+    available: boolean;
+    problem: string | null;
+  };
+  providers: MailboxPreset[];
+}
+
+export interface CreateMailboxPayload {
+  label: string;
+  from: string;
+  smtp: {
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+    pass: string;
+  };
+  imap?: {
+    host: string;
+    port: number;
+    user?: string;
+    pass?: string;
+  };
+}
+
+export interface AiUsage {
+  provider: "ollama" | "groq" | "gemini" | "claude";
+  used: number;
+  limit: number | null;
 }
 
 export interface Health {
@@ -620,13 +765,44 @@ export function routeOf(job: Job): Route {
   return "none";
 }
 
-export class ApiError extends Error {}
+export class ApiError extends Error {
+  readonly status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+let hostedMode = false;
+let unauthorizedHandler: (() => void) | null = null;
+const unauthorizedNotifier = createUnauthorizedNotifier(() => {
+  unauthorizedHandler?.();
+});
+
+export function configureAuthHandling(opts: {
+  hosted: boolean;
+  onUnauthorized?: (() => void) | null;
+}): void {
+  hostedMode = opts.hosted;
+  if (opts.onUnauthorized !== undefined) {
+    unauthorizedHandler = opts.onUnauthorized;
+  }
+  unauthorizedNotifier.reset();
+}
+
+function handleUnauthorizedIfNeeded(path: string, status: number): void {
+  if (shouldTriggerUnauthorized(path, status, hostedMode)) {
+    unauthorizedNotifier.notify();
+  }
+}
 
 async function request<T>(path: string, init?: RequestInit, profileId?: string): Promise<T> {
   let response: Response;
   try {
     response = await fetch(withProfile(path, profileId), {
       ...init,
+      credentials: "same-origin",
       headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
     });
   } catch {
@@ -638,8 +814,9 @@ async function request<T>(path: string, init?: RequestInit, profileId?: string):
   }
 
   if (!response.ok) {
+    handleUnauthorizedIfNeeded(path, response.status);
     const body = (await response.json().catch(() => ({}))) as { error?: string };
-    throw new ApiError(body.error ?? `That did not work (HTTP ${response.status}).`);
+    throw new ApiError(body.error ?? `That did not work (HTTP ${response.status}).`, response.status);
   }
   return (await response.json()) as T;
 }
@@ -648,6 +825,37 @@ const post = <T>(path: string, body: unknown, profileId?: string): Promise<T> =>
   request<T>(path, { method: "POST", body: JSON.stringify(body) }, profileId);
 
 export const api = {
+  // ── Auth ────────────────────────────────────────────────────────────────────
+  me: async (): Promise<AuthStatus> => {
+    let response: Response;
+    try {
+      response = await fetch("/api/auth/me", {
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+      });
+    } catch {
+      throw new ApiError("The solo server is not answering. Start it with: npm start");
+    }
+    const body = await response.json().catch(() => ({}));
+    if (response.ok || response.status === 401) {
+      return parseAuthMeResult(response.status, body);
+    }
+    const error = (body as { error?: string }).error;
+    throw new ApiError(error ?? `That did not work (HTTP ${response.status}).`, response.status);
+  },
+
+  login: (email: string, password: string) =>
+    post<AuthSessionResponse>("/api/auth/login", { email, password }),
+
+  signup: (email: string, password: string, inviteCode?: string) =>
+    post<AuthSessionResponse>("/api/auth/signup", {
+      email,
+      password,
+      ...(inviteCode ? { inviteCode } : {}),
+    }),
+
+  logout: () => post<{ ok: boolean }>("/api/auth/logout", {}),
+
   // ── Profiles ────────────────────────────────────────────────────────────────
   profiles: () => request<{ profiles: ProfileRecord[] }>("/api/profiles"),
   getProfile: (id: string) => request<ProfileDetail>(`/api/profiles/${encodeURIComponent(id)}`),
@@ -781,6 +989,7 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   health: () => request<Health>("/api/health"),
+  aiUsage: () => request<AiUsage>("/api/ai/usage"),
   insights: () => request<Insights>("/api/insights"),
   setPipeline: (id: string, change: { replyKind?: ReplyKind; stage?: string; nextAction?: string; nextActionAt?: string }) =>
     post<{ job: Job }>(`/api/jobs/${encodeURIComponent(id)}/pipeline`, change),
@@ -809,12 +1018,14 @@ export const api = {
     if (label) query.set("label", label);
     const response = await fetch(withProfile("/api/resumes?" + query.toString()), {
       method: "POST",
+      credentials: "same-origin",
       headers: { "content-type": "application/octet-stream" },
       body: file,
     });
     if (!response.ok) {
+      handleUnauthorizedIfNeeded("/api/resumes", response.status);
       const body = (await response.json().catch(() => ({}))) as { error?: string };
-      throw new ApiError(body.error ?? "Could not read that file (HTTP " + response.status + ").");
+      throw new ApiError(body.error ?? "Could not read that file (HTTP " + response.status + ").", response.status);
     }
     return (await response.json()) as AddedResume;
   },
@@ -882,6 +1093,23 @@ export const api = {
   sender: () => request<Sender>("/api/sender"),
   saveSender: (sender: Sender) =>
     request<Sender>("/api/sender", { method: "PUT", body: JSON.stringify(sender) }),
+
+  // ── Per-profile mailboxes ───────────────────────────────────────────────────
+  mailboxes: () => request<MailboxesResponse>("/api/mailboxes"),
+  createMailbox: (payload: CreateMailboxPayload) =>
+    post<{ mailbox: MailboxSummary }>("/api/mailboxes", payload),
+  testMailbox: (id: string) =>
+    post<{ ok: true; mailbox: MailboxSummary }>(
+      `/api/mailboxes/${encodeURIComponent(id)}/test`,
+      {},
+    ),
+  deleteMailbox: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/mailboxes/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  mailboxEnvStatus: () => request<EnvMailboxStatusResponse>("/api/mailboxes/env-status"),
+  importEnvMailboxes: (payload: { envIds?: string[]; assignments?: Record<string, string> } = {}) =>
+    post<ImportEnvResponse>("/api/mailboxes/import-env", payload),
 
 
   // ── Find ────────────────────────────────────────────────────────────────────

@@ -1,4 +1,6 @@
+import { AiQuotaError, providerModel, resolveProvider } from "../ai.js";
 import { findUnsupportedClaim } from "../claims.js";
+import { DEFAULT_PROFILE_ID } from "../db.js";
 import { cvProjects, experienceFigure } from "../cvfacts.js";
 import { loadProfile } from "../profile.js";
 import type { TemplateKey } from "../templates.js";
@@ -130,6 +132,7 @@ export async function generateTemplate(
   key: TemplateKey,
   sample: JobRecord,
   current: string,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<GeneratedTemplate> {
   const spec = GENERATABLE[key];
   if (!spec) {
@@ -139,7 +142,7 @@ export async function generateTemplate(
     );
   }
 
-  const profile = await loadProfile();
+  const profile = await loadProfile(profileId);
   const system = buildSystem(profile.cv, profile.answers);
   // The current template goes in as a worked example. Asked from rules alone the
   // model left out the variables it was told to include and failed validation
@@ -170,7 +173,7 @@ export async function generateTemplate(
   let last: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const result = await chatJson(system, user, SCHEMA);
+      const result = await chatJson(system, user, SCHEMA, { profileId });
       let body = polishText(String(result.template ?? "").trim());
       const repairs: string[] = [];
 
@@ -191,9 +194,16 @@ export async function generateTemplate(
         repairs.push("added the missing Subject: line back");
       }
 
-      const { preview, warnings } = await validate(key, body, sample, spec.words, spec.must);
-      return { body, preview, warnings: [...repairs, ...warnings], model: DEFAULT_MODEL };
+      const { preview, warnings } = await validate(key, body, sample, spec.words, spec.must, profileId);
+      const activeProvider = resolveProvider();
+      return {
+        body,
+        preview,
+        warnings: [...repairs, ...warnings],
+        model: activeProvider === "ollama" ? DEFAULT_MODEL : providerModel(activeProvider),
+      };
     } catch (error) {
+      if (error instanceof AiQuotaError) throw error;
       last = error;
       const retryable = error instanceof OllamaError && error.retryable;
       if (!retryable || attempt === maxAttempts) throw error;
@@ -213,6 +223,7 @@ async function validate(
   sample: JobRecord,
   [minWords, maxWords]: [number, number],
   must: string[],
+  profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<{ preview: string; warnings: string[] }> {
   const known = new Set<string>(TEMPLATE_VARIABLES);
   const used = [...body.matchAll(/\{\{(\w+)\}\}/g)].map((match) => match[1]!);
@@ -244,7 +255,7 @@ async function validate(
     throw new OllamaError("the email template has no `Subject:` first line", { retryable: true });
   }
 
-  const profile = await loadProfile();
+  const profile = await loadProfile(profileId);
   // A hardcoded project name would be in every letter, for every role, forever.
   const hardcoded = cvProjects(profile.cv)
     .map((project) => project.name)
@@ -257,10 +268,10 @@ async function validate(
     );
   }
 
-  const preview = await renderTemplate(body, sample);
+  const preview = await renderTemplate(body, sample, profileId);
   // Also render against a job with every field filled: none of the real 55 have
   // a company, so the company and location clauses would otherwise go unchecked.
-  const complete = await renderTemplate(body, EXAMPLE_JOB);
+  const complete = await renderTemplate(body, EXAMPLE_JOB, profileId);
   const claim =
     findUnsupportedClaim(profile.answers, preview) ??
     findUnsupportedClaim(profile.answers, complete);

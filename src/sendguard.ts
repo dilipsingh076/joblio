@@ -1,5 +1,7 @@
+import { isHosted } from "./auth.js";
 import { cooldownUntil } from "./batch.js";
 import { database, transaction } from "./db.js";
+import { envDailyLimit } from "./mailboxes.js";
 import * as sentlog from "./sentlog.js";
 import * as suppression from "./suppression.js";
 import type { JobRecord } from "./types.js";
@@ -19,13 +21,7 @@ export function dayKey(date = new Date()): string {
 }
 
 export function dailyLimit(env = process.env, mailboxId = "1"): number {
-  const mailboxKey = mailboxId !== "1" && /^[2-5]$/.test(mailboxId) ? `SMTP${mailboxId}_DAILY_LIMIT` : undefined;
-  const rawVal =
-    mailboxKey && env[mailboxKey] !== undefined && env[mailboxKey]!.trim() !== ""
-      ? env[mailboxKey]
-      : (env.DAILY_SEND_LIMIT ?? env.OUTREACH_DAILY_LIMIT ?? 40);
-  const raw = Number(rawVal);
-  return Number.isFinite(raw) && raw >= 0 ? raw : 40;
+  return envDailyLimit(env, mailboxId);
 }
 
 function legacySentAddressesToday(day: string): string[] {
@@ -66,11 +62,23 @@ function countMailboxUsage(mailboxId: string, day: string): number {
 
 /**
  * Addresses emailed today: per mailbox when `mailboxId` is supplied,
- * otherwise across the personal ledger + tracked events.
+ * otherwise across the personal ledger + tracked events (scoped to `profileId` in hosted mode).
  */
-export async function sentToday(mailboxId?: string, now = new Date()): Promise<number> {
+export async function sentToday(
+  mailboxId?: string,
+  now = new Date(),
+  profileId?: string,
+): Promise<number> {
   const day = dayKey(now);
   if (mailboxId) return countMailboxUsage(mailboxId, day);
+  if (isHosted() && profileId) {
+    const fromEvents = Number(
+      database()
+        .prepare("SELECT COUNT(*) AS n FROM send_events WHERE profile_id = ? AND day = ? AND status IN ('reserved', 'sent')")
+        .get(profileId, day)?.n ?? 0,
+    );
+    return fromEvents;
+  }
   const todayStr = now.toDateString();
   const fromLedger = (await sentlog.all()).filter((e) => new Date(e.lastSentAt).toDateString() === todayStr).length;
   const fromEvents = Number(
@@ -92,17 +100,29 @@ export async function dailyLimitReason(mailboxId = "1", env = process.env, now =
   return undefined;
 }
 
-/** Most recent reserved or sent timestamp for an address across ALL profiles and mailboxes. */
-export function lastSendEventAt(address: string | undefined): string | undefined {
+/** Most recent reserved or sent timestamp for an address (scoped to `profileId` in hosted mode). */
+export function lastSendEventAt(
+  address: string | undefined,
+  profileId?: string,
+): string | undefined {
   const normalized = (address ?? "").trim().toLowerCase();
   if (!normalized) return undefined;
-  const row = database()
-    .prepare(
-      `SELECT MAX(COALESCE(sent_at, created_at)) AS last_at
-       FROM send_events
-       WHERE address = ? AND status IN ('reserved', 'sent')`,
-    )
-    .get(normalized);
+  const row =
+    isHosted() && profileId
+      ? database()
+          .prepare(
+            `SELECT MAX(COALESCE(sent_at, created_at)) AS last_at
+             FROM send_events
+             WHERE profile_id = ? AND address = ? AND status IN ('reserved', 'sent')`,
+          )
+          .get(profileId, normalized)
+      : database()
+          .prepare(
+            `SELECT MAX(COALESCE(sent_at, created_at)) AS last_at
+             FROM send_events
+             WHERE address = ? AND status IN ('reserved', 'sent')`,
+          )
+          .get(normalized);
   const val = row?.last_at;
   return typeof val === "string" && val ? val : undefined;
 }
@@ -121,6 +141,11 @@ export interface SendReservation {
   address: string;
   jobId?: string;
   day: string;
+}
+
+export function isValidMailboxId(id: string): boolean {
+  const trimmed = id.trim();
+  return /^[1-5]$/.test(trimmed) || /^db:[A-Za-z0-9_-]{1,80}$/.test(trimmed);
 }
 
 /**
@@ -144,7 +169,7 @@ export function reserveSend(input: {
   const address = input.address.trim().toLowerCase();
   if (!address) return { ok: false, reason: "recipient address is empty" };
   const mailboxId = input.mailboxId.trim();
-  if (!/^[1-5]$/.test(mailboxId)) {
+  if (!isValidMailboxId(mailboxId)) {
     return { ok: false, reason: `invalid mailbox id ${JSON.stringify(input.mailboxId)}` };
   }
   const now = input.now ?? new Date();
@@ -162,9 +187,14 @@ export function reserveSend(input: {
 
     // Always block while another send to this address is still in flight (even with skipCooldown).
     // Reservations older than 15 minutes are treated as possibly sent instead of in progress.
-    const reservedRows = db
-      .prepare("SELECT created_at FROM send_events WHERE address = ? AND status = 'reserved'")
-      .all(address);
+    // In hosted mode, scope in-flight/cooldown checks to the sending profile (suppression remains global).
+    const reservedRows = isHosted()
+      ? db
+          .prepare("SELECT created_at FROM send_events WHERE profile_id = ? AND address = ? AND status = 'reserved'")
+          .all(input.profileId, address)
+      : db
+          .prepare("SELECT created_at FROM send_events WHERE address = ? AND status = 'reserved'")
+          .all(address);
     const hasInFlight = reservedRows.some((row) => {
       const createdMs = typeof row.created_at === "string" ? Date.parse(row.created_at) : NaN;
       return !Number.isFinite(createdMs) || nowMs - createdMs <= STALE_RESERVATION_MS;
@@ -174,18 +204,31 @@ export function reserveSend(input: {
     }
 
     if (!input.skipCooldown && cooldownDays > 0) {
-      const ledgerRow = db
-        .prepare("SELECT last_sent_at FROM sent_addresses WHERE address = ?")
-        .get(address);
-      const eventRow = db
-        .prepare(
-          "SELECT MAX(COALESCE(sent_at, created_at)) AS last_at FROM send_events WHERE address = ? AND status IN ('sent', 'reserved')",
-        )
-        .get(address);
-      const candidates = [
-        typeof ledgerRow?.last_sent_at === "string" ? Date.parse(ledgerRow.last_sent_at) : NaN,
-        typeof eventRow?.last_at === "string" ? Date.parse(eventRow.last_at) : NaN,
-      ].filter(Number.isFinite);
+      const candidates = isHosted()
+        ? [
+            (() => {
+              const eventRow = db
+                .prepare(
+                  "SELECT MAX(COALESCE(sent_at, created_at)) AS last_at FROM send_events WHERE profile_id = ? AND address = ? AND status IN ('sent', 'reserved')",
+                )
+                .get(input.profileId, address);
+              return typeof eventRow?.last_at === "string" ? Date.parse(eventRow.last_at) : NaN;
+            })(),
+          ].filter(Number.isFinite)
+        : (() => {
+            const ledgerRow = db
+              .prepare("SELECT last_sent_at FROM sent_addresses WHERE address = ?")
+              .get(address);
+            const eventRow = db
+              .prepare(
+                "SELECT MAX(COALESCE(sent_at, created_at)) AS last_at FROM send_events WHERE address = ? AND status IN ('sent', 'reserved')",
+              )
+              .get(address);
+            return [
+              typeof ledgerRow?.last_sent_at === "string" ? Date.parse(ledgerRow.last_sent_at) : NaN,
+              typeof eventRow?.last_at === "string" ? Date.parse(eventRow.last_at) : NaN,
+            ].filter(Number.isFinite);
+          })();
       const lastSent = candidates.length > 0 ? Math.max(...candidates) : undefined;
       if (lastSent !== undefined) {
         const freeAt = lastSent + cooldownDays * 86_400_000;
@@ -266,14 +309,18 @@ const sameAddress = (job: JobRecord, jobs: JobRecord[]) =>
   jobs.filter((other) => key(other.contactEmail) === key(job.contactEmail));
 
 /** Why a first application must not be sent, ignoring the daily limit. */
-export async function applicationBlock(job: JobRecord, jobs: JobRecord[]): Promise<string | undefined> {
+export async function applicationBlock(
+  job: JobRecord,
+  jobs: JobRecord[],
+  profileId?: string,
+): Promise<string | undefined> {
   if (!job.contactEmail) return undefined;
   const suppressed = suppression.blockReason(job.contactEmail);
   if (suppressed) return suppressed;
   if (job.sentAt) return `you already applied to this job on ${job.sentAt.slice(0, 10)}`;
   const bounced = sameAddress(job, jobs).find((other) => other.bouncedAt);
   if (bounced) return `mail to ${job.contactEmail} bounced on ${bounced.bouncedAt!.slice(0, 10)}`;
-  const until = await cooldownUntil(jobs, job.contactEmail);
+  const until = await cooldownUntil(jobs, job.contactEmail, profileId);
   if (until) return `you emailed ${job.contactEmail} recently — free again on ${until.slice(0, 10)}`;
   return undefined;
 }

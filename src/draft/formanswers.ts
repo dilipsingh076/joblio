@@ -1,5 +1,7 @@
+import { AiQuotaError, aiAvailable } from "../ai.js";
 import { cvProjects, experienceFigure, projectsForRole } from "../cvfacts.js";
-import { chatJson, available as ollamaAvailable } from "./ollama.js";
+import { DEFAULT_PROFILE_ID } from "../db.js";
+import { chatJson } from "./ollama.js";
 import { loadProfile } from "../profile.js";
 import { readAnswers } from "../answers.js";
 import type { JobRecord } from "../types.js";
@@ -28,9 +30,12 @@ export interface FormAnswers {
  * Generate tailored ATS form answers for link-based applications (Greenhouse, Lever, Ashby, etc.)
  * Provides instant 1-click clipboard answers for the most common application questions.
  */
-export async function generateFormAnswers(job: JobRecord): Promise<FormAnswers> {
-  const profile = await loadProfile();
-  const answersState = await readAnswers();
+export async function generateFormAnswers(
+  job: JobRecord,
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<FormAnswers> {
+  const profile = await loadProfile(profileId);
+  const answersState = await readAnswers(profileId);
   const answerMap: Record<string, string> = {};
   for (const f of answersState.fields) {
     if (f.value) answerMap[f.key] = f.value;
@@ -50,8 +55,8 @@ export async function generateFormAnswers(job: JobRecord): Promise<FormAnswers> 
   const githubUrl = answerMap["github"] || profile.sender.links?.["GitHub"] || "";
   const portfolioUrl = answerMap["portfolio"] || profile.sender.links?.["Portfolio"] || "";
 
-  // Attempt generation via Ollama if online
-  if (await ollamaAvailable()) {
+  // Attempt generation via the configured AI provider if available
+  if (await aiAvailable()) {
     try {
       const system = `You help job candidates fill out web application forms (Greenhouse, Lever, etc.).
 Candidate: ${candidateName}
@@ -79,7 +84,7 @@ Hard rules:
         required: ["whyJoin", "relevantExperience", "coverNote"],
       };
 
-      const res = await chatJson(system, user, schema);
+      const res = await chatJson(system, user, schema, { profileId });
 
       const whyJoin = typeof res.whyJoin === "string" ? res.whyJoin.trim() : "";
       const relevantExperience = typeof res.relevantExperience === "string" ? res.relevantExperience.trim() : "";
@@ -106,7 +111,8 @@ Hard rules:
           },
         };
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof AiQuotaError) throw error;
       // Fallback to deterministic template below
     }
   }

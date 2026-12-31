@@ -1,6 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isHosted } from "./auth.js";
 import { database } from "./db.js";
 import { checkAddress } from "./emailcheck.js";
 import { extractEmails } from "./email-extract.js";
@@ -225,8 +226,9 @@ export async function runLinkCheck(options: LinkCheckOptions = {}): Promise<Link
     (options.delayMs === undefined ? RETRY_DELAY_MS : Math.min(options.delayMs, RETRY_DELAY_MS));
   const reportPath = options.reportPath;
 
-  const existingProfileIds = new Set(listProfiles().map((p) => p.id));
-  const targetProfiles = PROFILES.filter((p) => existingProfileIds.has(p));
+  const allProfiles = listProfiles().map((p) => p.id);
+  const existingProfileIds = new Set(allProfiles);
+  const targetProfiles = isHosted() ? allProfiles : PROFILES.filter((p) => existingProfileIds.has(p));
   const protectedIds = protectedJobIds();
 
   const seen = new Map<string, Entry>();

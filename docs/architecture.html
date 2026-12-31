@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Joblio – System Architecture</title>
+<meta name="claude:search" content="System architecture diagram of Joblio, an AI job-application engine. It shows the React web UI, the Node API server, the fetch, rank, draft, send and reply pipeline, SQLite and file storage, and external job boards, AI models and mail servers. Layered block diagram with numbered pipeline steps.">
+<style>
+  :root { color-scheme: light dark; --fg:#1d2330; --bg:#f7f8fa; --mut:#5d6677; --acc:#2f6fed; --hos:#c2410c; --card:#fff; --line:#d9dde5; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#e6e9ef; --bg:#12151b; --mut:#98a1b3; --acc:#6c9bff; --hos:#fb923c; --card:#1a1e26; --line:#2b313c; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:1180px; margin:0 auto; padding:32px 20px 64px; }
+  h1 { font-size:26px; margin:0 0 4px; }
+  h2 { font-size:19px; margin:40px 0 12px; }
+  .sub { color:var(--mut); margin:0 0 24px; }
+  figure { margin:0; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; }
+  figcaption { color:var(--mut); font-size:13px; padding:8px 6px 2px; }
+  svg { width:100%; height:auto; display:block; color:var(--fg); }
+  svg text { fill:currentColor; font-family:inherit; }
+  .box { fill:color-mix(in srgb,currentColor 5%,transparent); stroke:currentColor; stroke-opacity:.45; stroke-width:1.2; }
+  .layer { fill:none; stroke:currentColor; stroke-opacity:.18; stroke-dasharray:5 5; }
+  .ext { fill:color-mix(in srgb,var(--acc) 10%,transparent); stroke:var(--acc); stroke-width:1.3; }
+  .hosted { fill:color-mix(in srgb,var(--hos) 10%,transparent); stroke:var(--hos); stroke-width:1.3; stroke-dasharray:6 4; }
+  .store { fill:color-mix(in srgb,currentColor 9%,transparent); stroke:currentColor; stroke-opacity:.55; stroke-width:1.2; }
+  .t { font-size:13px; font-weight:600; }
+  .s { font-size:11px; opacity:.72; }
+  .l { font-size:11px; opacity:.85; }
+  .lh { font-size:11px; font-weight:700; letter-spacing:.08em; opacity:.55; }
+  .arr { stroke:currentColor; stroke-width:1.4; fill:none; opacity:.7; }
+  .arrx { stroke:var(--acc); stroke-width:1.4; fill:none; }
+  .dot { fill:var(--acc); }
+  .n { font-size:11px; font-weight:700; fill:#fff !important; }
+  ol { padding-left:22px; } li { margin:6px 0; }
+  code { background:color-mix(in srgb,currentColor 10%,transparent); padding:1px 5px; border-radius:4px; font-size:13px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+  .card h3 { margin:0 0 6px; font-size:15px; }
+  .card p { margin:0; color:var(--mut); font-size:14px; }
+  .pill { display:inline-block; font-size:12px; padding:1px 8px; border-radius:99px; border:1px solid var(--hos); color:var(--hos); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Joblio — System Architecture</h1>
+  <p class="sub">Local-first AI job-application engine: ek Node server + React UI + SQLite. Hosted mode (multi-user) optional layer hai jo saath mein add hui hai.</p>
+
+  <figure>
+    <svg viewBox="0 0 1300 1010" role="img" aria-label="Layered architecture of Joblio: clients call a Node API server, which drives a twelve-step pipeline of engines, stored in SQLite and files, talking out to job boards, AI models and mail servers.">
+      <defs>
+        <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="ax" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2f6fed"/></marker>
+      </defs>
+
+      <!-- layer labels -->
+      <text class="lh" x="40" y="22">1 · CLIENTS</text>
+      <text class="lh" x="40" y="172">2 · API SERVER  (src/server.ts)</text>
+      <text class="lh" x="40" y="322">3 · PIPELINE ENGINES  (numbered = order a job travels)</text>
+      <text class="lh" x="40" y="742">4 · STORAGE</text>
+      <text class="lh" x="40" y="892">5 · BACKGROUND SCHEDULERS</text>
+      <text class="lh" x="980" y="322">EXTERNAL WORLD</text>
+
+      <!-- clients -->
+      <rect class="box" x="40" y="32" width="273" height="92" rx="8"/>
+      <text class="t" x="56" y="55">Web UI  (React + Vite)</text>
+      <text class="s" x="56" y="74">web/src · Dashboard, Jobs, Drafts, Pipeline,</text>
+      <text class="s" x="56" y="89">Inbox, Outreach, LinkedIn, Profile</text>
+      <text class="s" x="56" y="109">localhost:4321 · SSE for live updates</text>
+
+      <rect class="box" x="333" y="32" width="273" height="92" rx="8"/>
+      <text class="t" x="349" y="55">CLI  (src/cli.ts)</text>
+      <text class="s" x="349" y="74">fetch · draft · send · doctor</text>
+      <text class="s" x="349" y="89">cron-friendly, no browser needed</text>
+
+      <rect class="box" x="626" y="32" width="273" height="92" rx="8"/>
+      <text class="t" x="642" y="55">Public board / portal</text>
+      <text class="s" x="642" y="74">public-server.ts · portal.ts · ui/*.html</text>
+      <text class="s" x="642" y="89">token-based, no password</text>
+
+      <rect class="hosted" x="980" y="32" width="280" height="92" rx="8"/>
+      <text class="t" x="996" y="55">Login / signup screen</text>
+      <text class="s" x="996" y="74">AuthScreen.tsx · authState.ts</text>
+      <text class="s" x="996" y="89">only when HOSTED=1</text>
+
+      <path class="arr" d="M176 124V180" marker-end="url(#a)"/>
+      <path class="arr" d="M470 124V180" marker-end="url(#a)"/>
+      <path class="arr" d="M762 124V180" marker-end="url(#a)"/>
+      <text class="l" x="186" y="156">HTTP /api + SSE</text>
+      <path class="arrx" d="M1120 124V180H900" marker-end="url(#ax)"/>
+      <text class="l" x="1130" y="156" fill="currentColor">session cookie</text>
+
+      <!-- server -->
+      <rect class="box" x="40" y="182" width="860" height="110" rx="8"/>
+      <text class="t" x="56" y="206">Node 22 HTTP server — ~2900 lines, routes for jobs, drafts, send, inbox, profiles, outreach, linkedin</text>
+      <text class="s" x="56" y="226">• Profile scoping: every request carries profileId → state is per profile (applications, hidden_jobs, sent_addresses)</text>
+      <text class="s" x="56" y="244">• profiles-routes.ts · outreach/routes.ts · linkedin/routes.ts · SSE heartbeat every 15 s</text>
+      <text class="s" x="56" y="262">• Writes JSON atomically (atomic.ts) · rate limits &amp; semaphores (limits.ts)</text>
+      <text class="s" x="56" y="280">• CLI and server share the same SQLite file, so transactions hold across both</text>
+
+      <rect class="hosted" x="980" y="182" width="280" height="110" rx="8"/>
+      <text class="t" x="996" y="206">Auth layer (auth.ts)</text>
+      <text class="s" x="996" y="226">scrypt passwords · sessions (SHA-256</text>
+      <text class="s" x="996" y="242">of cookie) · owner check on profileId</text>
+      <text class="s" x="996" y="258">invite / open / closed signup</text>
+      <text class="s" x="996" y="278">Local mode: skipped completely</text>
+      <path class="arrx" d="M900 237H980" marker-end="url(#ax)" style="display:none"/>
+
+      <path class="arr" d="M470 292V340" marker-end="url(#a)"/>
+      <text class="l" x="480" y="320">calls engines</text>
+
+      <!-- Row 1 -->
+      <rect class="box" x="40"  y="332" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="58" cy="350" r="9"/><text class="n" x="58" y="354" text-anchor="middle">2</text>
+      <text class="t" x="76" y="354">Rank &amp; dedupe</text>
+      <text class="s" x="56" y="374">sources/registry.ts · shared/match.ts</text>
+      <text class="s" x="56" y="391">same job from 2 boards → one record</text>
+
+      <rect class="box" x="333" y="332" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="351" cy="350" r="9"/><text class="n" x="351" y="354" text-anchor="middle">3</text>
+      <text class="t" x="369" y="354">Fit gate vs your CV</text>
+      <text class="s" x="349" y="374">fit.ts · preferences.ts · requirements.ts</text>
+      <text class="s" x="349" y="391">unsupported roles are held back</text>
+
+      <rect class="box" x="626" y="332" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="644" cy="350" r="9"/><text class="n" x="644" y="354" text-anchor="middle">1</text>
+      <text class="t" x="662" y="354">Fetch sources</text>
+      <text class="s" x="642" y="374">sources/: hn · ats · feeds · adzuna ·</text>
+      <text class="s" x="642" y="391">alerts · imported · linkedin · autofetch</text>
+
+      <!-- Row 2 -->
+      <rect class="box" x="40"  y="428" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="58" cy="446" r="9"/><text class="n" x="58" y="450" text-anchor="middle">5</text>
+      <text class="t" x="76" y="450">Claims guard</text>
+      <text class="s" x="56" y="470">claims.ts · cvfacts.ts · draft/factual.ts</text>
+      <text class="s" x="56" y="487">refuses tech your CV does not mention</text>
+
+      <rect class="box" x="333" y="428" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="351" cy="446" r="9"/><text class="n" x="351" y="450" text-anchor="middle">6</text>
+      <text class="t" x="369" y="450">Form answers &amp; resumes</text>
+      <text class="s" x="349" y="470">answers.ts · resumes.ts · templates/*.md</text>
+      <text class="s" x="349" y="487">per-job tailored CV + application answers</text>
+
+      <rect class="box" x="626" y="428" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="644" cy="446" r="9"/><text class="n" x="644" y="450" text-anchor="middle">4</text>
+      <text class="t" x="662" y="450">Draft letter</text>
+      <text class="s" x="642" y="470">draft/ (template, pitch, reply, polish)</text>
+      <text class="s" x="642" y="487">ai.ts picks provider · quota per profile</text>
+
+      <!-- Row 3 -->
+      <rect class="box" x="40"  y="524" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="58" cy="542" r="9"/><text class="n" x="58" y="546" text-anchor="middle">7</text>
+      <text class="t" x="76" y="546">Send guard</text>
+      <text class="s" x="56" y="566">sendguard.ts · suppression.ts · sentlog.ts</text>
+      <text class="s" x="56" y="583">daily cap · never twice to same address</text>
+
+      <rect class="box" x="333" y="524" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="351" cy="542" r="9"/><text class="n" x="351" y="546" text-anchor="middle">8</text>
+      <text class="t" x="369" y="546">Batch &amp; autopilot</text>
+      <text class="s" x="349" y="566">batch.ts · autopilot.ts · draft/throughput.ts</text>
+      <text class="s" x="349" y="583">queue, pause between mails, cooldowns</text>
+
+      <rect class="box" x="626" y="524" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="644" cy="542" r="9"/><text class="n" x="644" y="546" text-anchor="middle">9</text>
+      <text class="t" x="662" y="546">Send (SMTP) + scan (IMAP)</text>
+      <text class="s" x="642" y="566">mail.ts · inbox.ts · replies.ts</text>
+      <text class="s" x="642" y="583">reply kind: auto / human / rejection / interview</text>
+
+      <!-- Row 4 -->
+      <rect class="box" x="40"  y="620" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="58" cy="638" r="9"/><text class="n" x="58" y="642" text-anchor="middle" style="font-size:10px">10</text>
+      <text class="t" x="76" y="642">Follow-up &amp; pipeline stages</text>
+      <text class="s" x="56" y="662">followup.ts · pipeline.ts · reply-draft.ts</text>
+      <text class="s" x="56" y="679">SENT → REPLIED / REJECTED → interview → offer</text>
+
+      <rect class="box" x="333" y="620" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="351" cy="638" r="9"/><text class="n" x="351" y="642" text-anchor="middle" style="font-size:10px">11</text>
+      <text class="t" x="369" y="642">Company outreach</text>
+      <text class="s" x="349" y="662">company-*.ts · outreach/ · hiring-email.ts</text>
+      <text class="s" x="349" y="679">find hiring contact → pitch → send → reply</text>
+
+      <rect class="box" x="626" y="620" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="644" cy="638" r="9"/><text class="n" x="644" y="642" text-anchor="middle" style="font-size:10px">12</text>
+      <text class="t" x="662" y="642">LinkedIn &amp; WhatsApp</text>
+      <text class="s" x="642" y="662">linkedin/ (session, guard) · whatsapp.ts</text>
+      <text class="s" x="642" y="679">LinkedIn off in hosted mode</text>
+
+      <!-- storage -->
+      <path class="arr" d="M470 696V752" marker-end="url(#a)"/>
+      <text class="l" x="480" y="728">read / write</text>
+
+      <rect class="store" x="40" y="754" width="400" height="116" rx="8"/>
+      <text class="t" x="56" y="778">SQLite  data/joblio.db  (node:sqlite, WAL)</text>
+      <text class="s" x="56" y="798">jobs · applications · hidden_jobs · deleted_jobs</text>
+      <text class="s" x="56" y="814">sent_addresses · suppressed_addresses · send_events</text>
+      <text class="s" x="56" y="830">profiles · meta · removed_sources</text>
+      <text class="s" x="56" y="850" style="fill:#c2410c">+ hosted: users · sessions · mailboxes (AES-GCM) · ai_usage</text>
+
+      <rect class="store" x="460" y="754" width="220" height="116" rx="8"/>
+      <text class="t" x="476" y="778">JSON files  data/*.json</text>
+      <text class="s" x="476" y="798">autopilot · autofetch · batches</text>
+      <text class="s" x="476" y="814">outreach · draft-speed · linkedin-log</text>
+      <text class="s" x="476" y="834">atomic write + .bak rotation</text>
+
+      <rect class="store" x="700" y="754" width="199" height="116" rx="8"/>
+      <text class="t" x="716" y="778">Files</text>
+      <text class="s" x="716" y="798">profile/ (CV, preferences)</text>
+      <text class="s" x="716" y="814">out/ (generated letters, PDFs)</text>
+      <text class="s" x="716" y="830">templates/ (cover, email, wa)</text>
+
+      <!-- schedulers -->
+      <rect class="box" x="40" y="904" width="859" height="84" rx="8" style="stroke-dasharray:6 4"/>
+      <text class="t" x="56" y="928">Timers inside server.ts</text>
+      <text class="s" x="56" y="948">reply scan every 30 min · company enrichment every 6 h · link check every 24 h · purge old jobs every 24 h</text>
+      <text class="s" x="56" y="966">auto-fetch on schedule (hosted: one central fetch for everyone) · concurrency capped by limits.ts</text>
+
+      <!-- external -->
+      <rect class="ext" x="980" y="332" width="280" height="76" rx="8"/>
+      <text class="t" x="996" y="354">Job sources</text>
+      <text class="s" x="996" y="374">HN “Who is hiring” · Greenhouse · Lever ·</text>
+      <text class="s" x="996" y="391">Ashby · Workable · remote feeds · Adzuna</text>
+      <path class="arrx" d="M980 370H899" marker-end="url(#ax)"/>
+      <text class="l" x="918" y="362">pull</text>
+
+      <rect class="ext" x="980" y="428" width="280" height="76" rx="8"/>
+      <text class="t" x="996" y="450">AI models</text>
+      <text class="s" x="996" y="470">Ollama qwen2.5:3b (local default)</text>
+      <text class="s" x="996" y="487">Groq · Gemini · Claude (hosted, with quota)</text>
+      <path class="arrx" d="M899 466H980" marker-end="url(#ax)"/>
+      <text class="l" x="908" y="458">prompt</text>
+
+      <rect class="ext" x="980" y="524" width="280" height="76" rx="8"/>
+      <text class="t" x="996" y="546">Mail servers</text>
+      <text class="s" x="996" y="566">Your own SMTP (send) + IMAP (replies)</text>
+      <text class="s" x="996" y="583">.env locally · encrypted rows when hosted</text>
+      <path class="arrx" d="M899 562H980" marker-end="url(#ax)"/>
+      <path class="arrx" d="M980 580H899" marker-end="url(#ax)"/>
+      <text class="l" x="914" y="554">send</text>
+
+      <rect class="ext" x="980" y="620" width="280" height="76" rx="8"/>
+      <text class="t" x="996" y="642">LinkedIn · WhatsApp</text>
+      <text class="s" x="996" y="662">logged-in browser session / wa.me links</text>
+      <text class="s" x="996" y="679">drives one person’s account (local only)</text>
+      <path class="arrx" d="M899 658H980" marker-end="url(#ax)"/>
+    </svg>
+    <figcaption>Request path: Client → API server → engines (numbered 1–12 in pipeline order) → SQLite/files; engines reach out only to job boards, AI model and your own mailbox. Dashed orange = hosted-mode-only parts.</figcaption>
+  </figure>
+
+  <h2>Ye kaise kaam karta hai (step by step)</h2>
+  <ol>
+    <li><b>Fetch</b> — Hacker News thread, company boards (Greenhouse/Lever/Ashby/Workable), remote feeds aur Adzuna se openings aati hain (<code>src/sources/*</code>).</li>
+    <li><b>Rank &amp; dedupe</b> — same job do boards se aaye to ek record bante hain; <code>jobs</code> table sab users ke liye shared hai.</li>
+    <li><b>Fit gate</b> — tumhare CV + preferences se match hota hai; jo role CV support nahi karta wo hold ho jata hai.</li>
+    <li><b>Draft</b> — AI (Ollama/Groq/Gemini/Claude) cover letter likhta hai; <b>claims guard</b> check karta hai ki aisi skill claim na ho jo CV mein nahi hai.</li>
+    <li><b>Send guard → Batch → SMTP</b> — daily cap, suppression list, "same recruiter ko dobara nahi", gap between mails; phir tumhare apne SMTP se mail jata hai.</li>
+    <li><b>Replies</b> — IMAP scan har 30 min; reply ko auto / human / rejection / interview classify karke job ka stage update hota hai.</li>
+    <li><b>Follow-up &amp; outreach</b> — no-reply jobs ke liye follow-up draft; company contact dhoondh ke direct pitch.</li>
+  </ol>
+
+  <h2>Local vs Hosted</h2>
+  <div class="grid">
+    <div class="card"><h3>Local mode (default)</h3><p>Ek user, tumhara Mac. Login nahi, SMTP <code>.env</code> se, AI Ollama se, LinkedIn automation on. Data <code>data/</code>, <code>profile/</code>, <code>out/</code> mein.</p></div>
+    <div class="card"><h3>Hosted mode <span class="pill">HOSTED=1</span></h3><p>Multi-user: signup/login, har profile owner se bandhi, mailbox DB mein encrypted, AI per-user monthly quota, LinkedIn off, ek central job fetch. Plan: <code>docs/HOSTING-PLAN.md</code>.</p></div>
+  </div>
+</main>
+</body>
+</html>

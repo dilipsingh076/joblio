@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
+import { MailboxesSection } from "../components/MailboxesSection";
 import { WorkPreferences } from "../components/WorkPreferences";
-import { api, type Health, type CvStatus, type Sender, type ResumeLibrary, type ResumeEntry } from "../api";
+import { api, type AiUsage, type Health, type CvStatus, type Sender, type ResumeLibrary, type ResumeEntry } from "../api";
 import { useToast } from "../components/Toast";
 import { Badge, Button, Card, Field, IconButton, Input, Tabs } from "../primitives";
 
@@ -12,7 +13,7 @@ interface ProfileViewProps {
 
 export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
   const { toast } = useToast();
-  const [subTab, setSubTab] = useState<"candidate" | "resumes" | "answers" | "engine">("candidate");
+  const [subTab, setSubTab] = useState<"candidate" | "resumes" | "answers" | "mailboxes" | "engine">("candidate");
 
   // Candidate Sender Profile State
   const [sender, setSender] = useState<Sender>({ name: "", email: "", phone: "", location: "", links: {} });
@@ -36,6 +37,9 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
   const [testPrompt, setTestPrompt] = useState("Say 'Ollama is ready for Joblio' in 10 words");
   const [testResponse, setTestResponse] = useState<string | null>(null);
   const [testingOllama, setTestingOllama] = useState(false);
+
+  // AI provider & monthly usage state
+  const [aiUsage, setAiUsage] = useState<AiUsage | null>(null);
 
   // Load Candidate Profile
   useEffect(() => {
@@ -93,6 +97,9 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
   useEffect(() => {
     if (subTab === "resumes") void loadResumes();
     if (subTab === "answers") void loadAnswers();
+    if (subTab === "engine") {
+      api.aiUsage().then(setAiUsage).catch(() => {});
+    }
   }, [subTab]);
 
   const handleSaveSender = async (e: React.FormEvent) => {
@@ -263,6 +270,13 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
             onClick={() => setSubTab("answers")}
           >
             Standing Facts (Q&amp;A)
+          </Tabs.Tab>
+          <Tabs.Tab
+            tone="indigo-panel"
+            active={subTab === "mailboxes"}
+            onClick={() => setSubTab("mailboxes")}
+          >
+            Mailboxes
           </Tabs.Tab>
           <Tabs.Tab
             tone="indigo-panel"
@@ -673,7 +687,10 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
         </Card>
       )}
 
-      {/* Subtab 4: AI Engine & SMTP */}
+      {/* Subtab 4: Mailboxes */}
+      {subTab === "mailboxes" && <MailboxesSection onChanged={onRefresh} />}
+
+      {/* Subtab 5: AI Engine & SMTP */}
       {subTab === "engine" && (
         <div className="space-y-6">
           {/* Ollama Diagnostic Card */}
@@ -697,6 +714,18 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                 {health?.ollama?.reachable ? "ONLINE & READY" : "OFFLINE"}
               </Badge>
             </div>
+
+            {aiUsage && (
+              <p className="text-xs text-slate-600 font-medium">
+                Active AI provider: <span className="font-mono font-bold text-slate-900">{aiUsage.provider}</span>
+                {" · "}
+                Monthly usage:{" "}
+                <span className="font-mono font-bold text-slate-900">
+                  {aiUsage.used}
+                  {aiUsage.limit !== null ? ` / ${aiUsage.limit}` : " (unlimited)"}
+                </span>
+              </p>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
               <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/80">
@@ -764,9 +793,18 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
                 </div>
               </div>
 
-              <Badge tone={health?.sendingArmed ? "emerald" : "amber"} size="pill-lg" bordered>
-                {health?.sendingArmed ? "SENDING ARMED (ALLOW_SEND=1)" : "DRY RUN MODE"}
-              </Badge>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="outline-indigo"
+                  size="sm-tall"
+                  onClick={() => setSubTab("mailboxes")}
+                >
+                  Manage mailboxes
+                </Button>
+                <Badge tone={health?.sendingArmed ? "emerald" : "amber"} size="pill-lg" bordered>
+                  {health?.sendingArmed ? "SENDING ARMED (ALLOW_SEND=1)" : "DRY RUN MODE"}
+                </Badge>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">

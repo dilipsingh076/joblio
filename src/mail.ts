@@ -9,6 +9,23 @@ import {
   formatCompanyClaimErrors,
   hasOptOutLine,
 } from "../shared/company-claims.js";
+import { isHosted } from "./auth.js";
+import { DEFAULT_PROFILE_ID } from "./db.js";
+import { withSendSlot } from "./limits.js";
+import {
+  defaultMailboxFor,
+  envAccountSlice,
+  envCredentialProblem,
+  envSmtpAccounts,
+  findMailbox,
+  isDbMailboxId,
+  placeholderEnvCredentials,
+  readEnvSmtpConfig,
+  redactSecrets,
+  resolveMailboxes,
+  smtpConfigFor,
+  type DecryptedSmtpMailbox,
+} from "./mailboxes.js";
 import { findPlaceholder } from "./placeholders.js";
 import { loadProfile, sendingGaps } from "./profile.js";
 import type { CompanyConfig } from "./profiles.js";
@@ -86,34 +103,9 @@ export function appPasswordProblem(host: string, pass: string): string | undefin
   );
 }
 
-/**
- * Values that are the template rather than a credential.
- *
- * `.env.example` exists to be copied, and the copy routinely gets used with its placeholders
- * still in it. Those fail authentication with the same opaque 535 as a wrong password, so the
- * user is left debugging Gmail rather than reading their own file. Naming them is cheaper than
- * letting anyone work that out.
- */
-const PLACEHOLDERS = [
-  /^your[-_.]?/i,
-  /^x{3,}$/i,
-  /^change[-_ ]?me$/i,
-  /^(?:pass|password|secret|token|value|todo|fixme|placeholder)$/i,
-  /^abcd\s?efgh\s?ijkl\s?mnop$/i,
-  /^(?:you|me|user|email)@(?:example|test|domain)\./i,
-  /^smtp\.example\./i,
-  /^<.+>$/,
-];
-
 /** Which of the SMTP values are still the template's. */
 export function placeholderCredentials(env: NodeJS.ProcessEnv = process.env): string[] {
-  const found: string[] = [];
-  for (const key of ["SMTP_HOST", "SMTP_USER", "SMTP_PASS"] as const) {
-    const value = (env[key] ?? "").trim();
-    // The value itself is never included in the message — see the note on redaction below.
-    if (value && PLACEHOLDERS.some((pattern) => pattern.test(value))) found.push(key);
-  }
-  return found;
+  return placeholderEnvCredentials(env);
 }
 
 /**
@@ -125,18 +117,7 @@ export function placeholderCredentials(env: NodeJS.ProcessEnv = process.env): st
  * says so loudly; ALLOW_SEND already has to be set on top.
  */
 export function credentialProblem(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const get = (key: string): string => (env[key] ?? "").trim();
-  const missing = (["SMTP_HOST", "SMTP_USER", "SMTP_PASS"] as const).filter((key) => !get(key));
-  if (missing.length > 0) return `SMTP is not configured — missing ${missing.join(", ")} in .env`;
-
-  const placeholders = placeholderCredentials(env);
-  if (placeholders.length > 0) {
-    return (
-      `${placeholders.join(", ")} still ${placeholders.length === 1 ? "holds" : "hold"} the ` +
-      `template value from .env.example. Sending is disabled until real credentials are in .env.`
-    );
-  }
-  return appPasswordProblem(get("SMTP_HOST"), get("SMTP_PASS"));
+  return envCredentialProblem(env);
 }
 
 /**
@@ -144,41 +125,36 @@ export function credentialProblem(env: NodeJS.ProcessEnv = process.env): string 
  * existing .env keeps working unchanged.
  */
 export function accountEnv(id: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  if (id === "1") return env;
-  if (!/^[2-5]$/.test(id)) throw new SendError(`there is no SMTP account "${id}"`);
-  const pick = (key: string) => env[`SMTP${id}_${key}`];
-  return {
-    SMTP_HOST: pick("HOST"),
-    SMTP_PORT: pick("PORT"),
-    SMTP_SECURE: pick("SECURE"),
-    SMTP_USER: pick("USER"),
-    SMTP_PASS: pick("PASS"),
-  };
+  try {
+    return envAccountSlice(id, env);
+  } catch (error) {
+    throw new SendError((error as Error).message, { cause: error });
+  }
 }
 
-/** True only for dedicated company mailboxes (2–5). Mailbox 1 is reserved for `me`. */
+/** True only for dedicated company mailboxes (`2`–`5` in local mode, or `db:<id>`). Mailbox `1` is reserved for `me`. */
 export function isCompanyMailboxId(id: string | undefined): boolean {
   const trimmed = (id ?? "").trim();
-  return /^[2-5]$/.test(trimmed);
+  return /^[2-5]$/.test(trimmed) || isDbMailboxId(trimmed);
 }
 
 /**
  * Validates that a company mailbox id is explicitly set, is not the personal
- * default (`1`), and refers to a valid dedicated mailbox (`2`–`5`).
+ * default (`1`), and refers to a valid dedicated mailbox (`2`–`5` or `db:<id>`).
  */
 export function assertCompanyMailboxId(id: string | undefined): string {
   const trimmed = (id ?? "").trim();
   if (!trimmed) {
-    throw new SendError("Company mailbox is not set in company.json (set mailboxId to 2–5).");
+    throw new SendError("Company mailbox is not set in company.json (select a mailbox or set mailboxId to 2–5).");
   }
   if (trimmed === "1") {
     throw new SendError(
-      "Company mail cannot use mailbox 1 (the personal default). Choose a dedicated company mailbox (2–5).",
+      "Company mail cannot use mailbox 1 (the personal default). Choose a dedicated company mailbox (2–5 or a saved mailbox).",
     );
   }
-  if (!/^[2-5]$/.test(trimmed)) {
+  if (!/^[2-5]$/.test(trimmed) && !isDbMailboxId(trimmed)) {
     throw new SendError(
-      `Invalid company mailbox id ${JSON.stringify(trimmed)} — set mailboxId to 2–5 in company.json.`,
+      `Invalid company mailbox id ${JSON.stringify(trimmed)} — select a saved mailbox or set mailboxId to 2–5 in company.json.`,
     );
   }
   return trimmed;
@@ -189,16 +165,19 @@ export interface CompanyMailboxStatus {
   id?: string;
   from?: string;
   host?: string;
+  replyTo?: string;
   problem?: string;
 }
 
 /**
  * Checks whether a company's configured mailbox is valid and ready to send.
- * Never falls back to mailbox 1 or any other account.
+ * Resolves legacy ids (`2`–`5`) through `mailbox_aliases` first, and never
+ * falls back to mailbox 1 or any other account.
  */
 export function companyMailboxStatus(
   mailboxId: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): CompanyMailboxStatus {
   let id: string;
   try {
@@ -206,23 +185,49 @@ export function companyMailboxStatus(
   } catch (error) {
     return { ok: false, problem: (error as Error).message };
   }
-  const own = accountEnv(id, env);
-  const rawProblem = credentialProblem(own);
-  if (rawProblem) {
-    const labelled = rawProblem.replace(/\bSMTP_(HOST|USER|PASS)\b/g, `SMTP${id}_$1`);
-    return { ok: false, id, problem: `Mailbox ${id}: ${labelled}` };
+  const found = findMailbox(profileId, id, env);
+  if (!found) {
+    if (isDbMailboxId(id)) {
+      return { ok: false, id, problem: `Mailbox ${id} was not found in this profile.` };
+    }
+    if (isHosted(env)) {
+      return {
+        ok: false,
+        id,
+        problem: "Company mail in hosted mode must use a saved mailbox from Profile → Mailboxes.",
+      };
+    }
+    const prefix = id === "1" ? "SMTP" : `SMTP${id}`;
+    return {
+      ok: false,
+      id,
+      problem:
+        `Mailbox ${id} is not configured: set ${prefix}_HOST, ${prefix}_USER and ${prefix}_PASS in .env, ` +
+        `or add it in Profile → Mailboxes.`,
+    };
   }
-  const fromRaw = env[`SMTP${id}_FROM`]?.trim() || own.SMTP_USER?.trim() || "";
-  if (!fromRaw) {
-    return { ok: false, id, problem: `Mailbox ${id} has no sender address (set SMTP${id}_FROM or SMTP${id}_USER).` };
+  if (found.problem) {
+    const labelled = found.source === "env"
+      ? found.problem.replace(/\bSMTP_(HOST|USER|PASS)\b/g, `SMTP${id}_$1`)
+      : found.problem;
+    return { ok: false, id: found.id, problem: `Mailbox ${id}: ${labelled}` };
+  }
+  if (!found.from) {
+    return { ok: false, id: found.id, problem: `Mailbox ${id} has no sender address.` };
   }
   let from: string;
   try {
-    from = assertSafeAddress(fromRaw, `mailbox ${id} sender email`);
+    from = assertSafeAddress(found.from, `mailbox ${id} sender email`);
   } catch (error) {
-    return { ok: false, id, problem: (error as Error).message };
+    return { ok: false, id: found.id, problem: (error as Error).message };
   }
-  return { ok: true, id, from, host: own.SMTP_HOST?.trim() ?? "" };
+  return {
+    ok: true,
+    id: found.id,
+    from,
+    host: found.host,
+    ...(found.replyTo ? { replyTo: found.replyTo } : {}),
+  };
 }
 
 export interface SmtpAccount {
@@ -233,49 +238,38 @@ export interface SmtpAccount {
   problem?: string;
 }
 
-/** Every configured account, without passwords. */
+/** Every configured `.env` account, without passwords. */
 export function smtpAccounts(env: NodeJS.ProcessEnv = process.env): SmtpAccount[] {
-  return ["1", "2", "3", "4", "5"].flatMap((id) => {
-    const own = accountEnv(id, env);
-    if (!own.SMTP_HOST?.trim() && !own.SMTP_USER?.trim()) return [];
-    const from = (id === "1" ? undefined : env[`SMTP${id}_FROM`]?.trim()) || own.SMTP_USER?.trim() || "";
-    return [{ id, from, host: own.SMTP_HOST?.trim() ?? "", problem: credentialProblem(own) }];
-  });
+  return envSmtpAccounts(env).map(({ id, from, host, problem }) => ({
+    id,
+    from,
+    host,
+    ...(problem ? { problem } : {}),
+  }));
 }
 
 export function readSmtpConfig(all: NodeJS.ProcessEnv = process.env, account = "1"): SmtpConfig {
-  const env = accountEnv(account, all);
-  // Trim: values pasted into a .env file routinely carry a trailing space, and
-  // a space in the SMTP username fails authentication for no visible reason.
-  const get = (key: string): string => (env[key] ?? "").trim();
-
-  const missing = (["SMTP_HOST", "SMTP_USER", "SMTP_PASS"] as const).filter((key) => !get(key));
-  if (missing.length > 0) {
-    throw new SendError(
-      `SMTP is not configured — missing ${missing.join(", ")}.\n` +
-        `       Put them in .env (not .env.example — that is the shared template). ` +
-        `Copy it first if needed:  cp .env.example .env`,
-    );
+  try {
+    return readEnvSmtpConfig(all, account);
+  } catch (error) {
+    throw new SendError((error as Error).message, { cause: error });
   }
-
-  const port = Number(get("SMTP_PORT") || 465);
-  if (!Number.isInteger(port) || port <= 0) {
-    throw new SendError(`SMTP_PORT is not a valid port: ${env.SMTP_PORT}`);
-  }
-
-  return {
-    host: get("SMTP_HOST"),
-    port,
-    secure: (get("SMTP_SECURE") || "true").toLowerCase() !== "false",
-    user: get("SMTP_USER"),
-    pass: get("SMTP_PASS"),
-  };
 }
 
-export function sendingAllowed(env: NodeJS.ProcessEnv = process.env, account = "1"): boolean {
-  // ALLOW_SEND is the user's intent; credentialProblem is whether it can be honoured. Both
-  // must hold, so ALLOW_SEND=1 with a template password cannot reach a real mail server.
-  return env.ALLOW_SEND === "1" && credentialProblem(accountEnv(account, env)) === undefined;
+export function sendingAllowed(
+  env: NodeJS.ProcessEnv = process.env,
+  account = "1",
+  profileId: string = DEFAULT_PROFILE_ID,
+): boolean {
+  // ALLOW_SEND is the user's intent; the resolved mailbox must also exist and be usable.
+  if (env.ALLOW_SEND !== "1") return false;
+  const trimmed = account.trim();
+  if (!trimmed) return false;
+  const found = findMailbox(profileId, trimmed, env);
+  if (!found) return false;
+  if (found.source === "db") return true;
+  if (isHosted(env)) return false;
+  return found.problem === undefined;
 }
 
 export interface PreparedMessage {
@@ -286,6 +280,8 @@ export interface PreparedMessage {
   attachments: Array<{ filename: string; path: string }>;
   /** Which SMTP account sends it. */
   account: string;
+  /** Profile that owns `account` (set when using a DB mailbox or explicit profile). */
+  profileId?: string;
   replyTo?: string;
   /** True for company pitch messages (never attach a CV or hint about profile/cv.pdf). */
   isCompany?: boolean;
@@ -327,8 +323,21 @@ export function messageHash(
 }
 
 /** Builds and validates the message without connecting to anything. */
-export async function prepare(job: JobRecord, draft: Draft, account = "1"): Promise<PreparedMessage> {
-  const profile = await loadProfile();
+export async function prepare(
+  job: JobRecord,
+  draft: Draft,
+  account?: string,
+  profileId?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<PreparedMessage> {
+  const effectiveProfileId = profileId ?? DEFAULT_PROFILE_ID;
+  const resolvedAccount =
+    account?.trim() || (defaultMailboxFor(effectiveProfileId, env)?.id ?? "");
+  if (!resolvedAccount) {
+    throw new SendError("No mailbox configured — add one in Profile → Mailboxes.");
+  }
+
+  const profile = await loadProfile(effectiveProfileId);
 
   if (!job.contactEmail) {
     throw new SendError(
@@ -340,13 +349,20 @@ export async function prepare(job: JobRecord, draft: Draft, account = "1"): Prom
   // A bounce costs sender reputation; refuse an address that cannot receive mail.
   await verifyDeliverable(to);
 
-  // The profile's address belongs to the first account; another mailbox sends as itself.
+  let resolvedBox: DecryptedSmtpMailbox;
+  try {
+    resolvedBox = smtpConfigFor(effectiveProfileId, resolvedAccount, env);
+  } catch (error) {
+    throw new SendError((error as Error).message, { cause: error });
+  }
   const senderEmail = assertSafeAddress(
-    account === "1"
-      ? profile.sender.email || readSmtpConfig().user
-      : smtpAccounts().find((a) => a.id === account)?.from || readSmtpConfig(process.env, account).user,
+    resolvedBox.source === "env" && resolvedBox.id === "1"
+      ? profile.sender.email || resolvedBox.user
+      : resolvedBox.from || resolvedBox.user,
     "sender email",
   );
+  const replyTo = resolvedBox.replyTo;
+  const canonicalAccount = resolvedBox.id;
   const senderName = assertSafeHeaderValue(profile.sender.name, "sender name");
   const from = senderName ? `"${senderName.replace(/"/g, "")}" <${senderEmail}>` : senderEmail;
 
@@ -416,8 +432,19 @@ export async function prepare(job: JobRecord, draft: Draft, account = "1"): Prom
     ? [{ filename: attachmentName(profile.sender.name, profile.cvAttachment), path: profile.cvAttachment }]
     : [];
 
-  const replyTo = account === "1" ? undefined : process.env[`SMTP${account}_REPLY_TO`]?.trim() || undefined;
-  return { to, from, subject, text: draft.emailBody, attachments, account, replyTo };
+  const result: PreparedMessage = {
+    to,
+    from,
+    subject,
+    text: draft.emailBody,
+    attachments,
+    account: canonicalAccount,
+    replyTo,
+  };
+  if (profileId !== undefined || isDbMailboxId(canonicalAccount)) {
+    result.profileId = effectiveProfileId;
+  }
+  return result;
 }
 
 export function renderPreview(
@@ -452,12 +479,17 @@ export function setTransportFactory(
   transporters.clear();
 }
 
-function getTransporter(account: string, env: NodeJS.ProcessEnv = process.env): Transporter {
-  const config = readSmtpConfig(env, account);
+function getTransporter(
+  account: string,
+  env: NodeJS.ProcessEnv = process.env,
+  profileId: string = DEFAULT_PROFILE_ID,
+): Transporter {
+  const config = smtpConfigFor(profileId, account, env);
   if (transportFactory) {
-    return transportFactory(config, account);
+    return transportFactory(config, config.id);
   }
-  const cacheKey = `${account}:${config.host}:${config.port}:${config.secure}:${config.user}`;
+  const scope = config.source === "db" ? profileId : "env";
+  const cacheKey = `${scope}:${config.id}:${config.host}:${config.port}:${config.secure}:${config.user}`;
   const existing = transporters.get(cacheKey);
   if (existing) return existing;
   const transporter = nodemailer.createTransport({
@@ -509,8 +541,9 @@ export async function prepareCompany(
   company: CompanyConfig,
   facts: string,
   env: NodeJS.ProcessEnv = process.env,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<PreparedMessage> {
-  const mailbox = companyMailboxStatus(company.mailboxId, env);
+  const mailbox = companyMailboxStatus(company.mailboxId, env, profileId);
   if (!mailbox.ok || !mailbox.id || !mailbox.from) {
     throw new SendError(mailbox.problem ?? "Company mailbox is not configured.");
   }
@@ -535,7 +568,7 @@ export async function prepareCompany(
   const subject = assertSafeHeaderValue(draft.subject, "subject");
   assertCompanyMessageText(subject, draft.emailBody, company, facts, job);
 
-  const replyToRaw = env[`SMTP${mailbox.id}_REPLY_TO`]?.trim();
+  const replyToRaw = mailbox.replyTo;
   const replyTo = replyToRaw ? assertSafeAddress(replyToRaw, "reply-to") : undefined;
 
   return {
@@ -545,6 +578,7 @@ export async function prepareCompany(
     text: draft.emailBody,
     attachments: [],
     account: mailbox.id,
+    ...(isDbMailboxId(mailbox.id) ? { profileId } : {}),
     replyTo,
     isCompany: true,
   };
@@ -561,16 +595,19 @@ export async function sendCompany(
   facts: string,
   job: JobRecord,
   env: NodeJS.ProcessEnv = process.env,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<string> {
+  const effectiveProfileId = message.profileId ?? profileId;
   const mailboxId = assertCompanyMailboxId(company.mailboxId);
-  if (message.account !== mailboxId) {
+  const mailbox = companyMailboxStatus(mailboxId, env, effectiveProfileId);
+  if (!mailbox.ok || !mailbox.id || !mailbox.from) {
+    throw new SendError(mailbox.problem ?? `Mailbox ${mailboxId} is not configured.`);
+  }
+  const resolvedMessageBox = findMailbox(effectiveProfileId, message.account, env);
+  if (!resolvedMessageBox || resolvedMessageBox.id !== mailbox.id) {
     throw new SendError(
       `Company message account "${message.account}" does not match company.json mailboxId "${mailboxId}" — refusing to send`,
     );
-  }
-  const mailbox = companyMailboxStatus(mailboxId, env);
-  if (!mailbox.ok || !mailbox.from) {
-    throw new SendError(mailbox.problem ?? `Mailbox ${mailboxId} is not configured.`);
   }
   if (env.ALLOW_SEND !== "1") {
     throw new SendError("ALLOW_SEND is not set to 1 — refusing to send (see .env.example)");
@@ -595,44 +632,51 @@ export async function sendCompany(
   assertCompanyMessageText(message.subject, message.text, company, facts, job);
 
   try {
-    const info = await getTransporter(mailboxId, env).sendMail({
-      replyTo: message.replyTo,
-      from: message.from,
-      to,
-      subject: message.subject,
-      text: message.text,
-      attachments: [],
-    });
+    const info = await withSendSlot(() =>
+      getTransporter(mailboxId, env, effectiveProfileId).sendMail({
+        replyTo: message.replyTo,
+        from: message.from,
+        to,
+        subject: message.subject,
+        text: message.text,
+        attachments: [],
+      }),
+    );
     return info.messageId;
   } catch (error) {
     throw new SendError((error as Error).message, { cause: error });
   }
 }
 
-/** A plain follow-up or reply from a company mailbox (2–5). No attachments, never mailbox 1. */
+/** A plain follow-up or reply from a company mailbox (2–5 or db:<id>). No attachments, never mailbox 1. */
 export async function sendCompanyText(
-  input: { mailboxId: string; displayName: string; to: string; subject: string; text: string },
+  input: { mailboxId: string; displayName: string; to: string; subject: string; text: string; profileId?: string },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
-  const mailbox = companyMailboxStatus(input.mailboxId, env);
+  const effectiveProfileId = input.profileId ?? DEFAULT_PROFILE_ID;
+  const mailbox = companyMailboxStatus(input.mailboxId, env, effectiveProfileId);
   if (!mailbox.ok || !mailbox.id || !mailbox.from) {
     throw new SendError(mailbox.problem ?? "Company mailbox is not configured.");
   }
+  const mailboxId = mailbox.id;
+  const mailboxFrom = mailbox.from;
   if (env.ALLOW_SEND !== "1") throw new SendError("ALLOW_SEND is not set to 1 — refusing to send");
   const to = assertSafeAddress(input.to, "recipient");
   const suppressed = suppression.blockReason(to);
   if (suppressed) throw new SendError(suppressed);
   const name = assertSafeHeaderValue(input.displayName, "company name").replace(/"/g, "");
-  const replyTo = env[`SMTP${mailbox.id}_REPLY_TO`]?.trim();
+  const replyTo = mailbox.replyTo;
   try {
-    const info = await getTransporter(mailbox.id, env).sendMail({
-      from: name ? `"${name}" <${mailbox.from}>` : mailbox.from,
-      replyTo: replyTo ? assertSafeAddress(replyTo, "reply-to") : undefined,
-      to,
-      subject: assertSafeHeaderValue(input.subject, "subject"),
-      text: input.text,
-      attachments: [],
-    });
+    const info = await withSendSlot(() =>
+      getTransporter(mailboxId, env, effectiveProfileId).sendMail({
+        from: name ? `"${name}" <${mailboxFrom}>` : mailboxFrom,
+        replyTo: replyTo ? assertSafeAddress(replyTo, "reply-to") : undefined,
+        to,
+        subject: assertSafeHeaderValue(input.subject, "subject"),
+        text: input.text,
+        attachments: [],
+      }),
+    );
     return info.messageId;
   } catch (error) {
     throw new SendError((error as Error).message, { cause: error });
@@ -643,43 +687,54 @@ export async function sendCompanyText(
 export async function verifyConnection(
   account = "1",
   env: NodeJS.ProcessEnv = process.env,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): Promise<void> {
-  const config = readSmtpConfig(env, account);
+  const config = smtpConfigFor(profileId, account, env);
   try {
-    await getTransporter(account, env).verify();
+    await getTransporter(account, env, profileId).verify();
   } catch (error) {
     // An auth failure against Gmail is nearly always the app-password mistake;
     // attach that explanation rather than relaying "535 Bad credentials".
     const hint = appPasswordProblem(config.host, config.pass);
+    const safeMsg = redactSecrets((error as Error).message, config.pass);
     throw new SendError(
-      `SMTP connection failed: ${(error as Error).message}${hint ? `\n       ${hint}` : ""}`,
+      `SMTP connection failed: ${safeMsg}${hint ? `\n       ${hint}` : ""}`,
       { cause: error },
     );
   }
 }
 
 /** True when the recipient is your own address — a self-test, not outreach. */
-async function isSelfAddressed(to: string): Promise<boolean> {
-  const profile = await loadProfile();
-  const own = [profile.sender.email, ...smtpAccounts().map((a) => a.from)]
+async function isSelfAddressed(
+  to: string,
+  profileId: string = DEFAULT_PROFILE_ID,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  const profile = await loadProfile(profileId);
+  const own = [profile.sender.email, ...resolveMailboxes(profileId, env).map((a) => a.from)]
     .filter(Boolean)
     .map((address) => address.trim().toLowerCase());
   return own.includes(to.trim().toLowerCase());
 }
 
-export async function send(message: PreparedMessage): Promise<string> {
+export async function send(
+  message: PreparedMessage,
+  env: NodeJS.ProcessEnv = process.env,
+  profileId?: string,
+): Promise<string> {
+  const effectiveProfileId = profileId ?? message.profileId ?? DEFAULT_PROFILE_ID;
   const suppressed = suppression.blockReason(message.to);
   if (suppressed) throw new SendError(suppressed);
 
-  if (!sendingAllowed(process.env, message.account)) {
-    const problem = smtpAccounts().find((a) => a.id === message.account)?.problem;
+  if (!sendingAllowed(env, message.account, effectiveProfileId)) {
+    const problem = findMailbox(effectiveProfileId, message.account, env)?.problem;
     throw new SendError(problem ?? "ALLOW_SEND is not set to 1 — refusing to send (see .env.example)");
   }
 
   // Sending to yourself is always allowed — that is how you test the pipeline.
   // Sending to anyone else requires a real profile behind the letter.
-  if (!(await isSelfAddressed(message.to))) {
-    const gaps = sendingGaps(await loadProfile());
+  if (!(await isSelfAddressed(message.to, effectiveProfileId, env))) {
+    const gaps = sendingGaps(await loadProfile(effectiveProfileId));
     if (gaps.length > 0) {
       throw new SendError(
         `Refusing to email ${message.to} until your profile is filled in:\n` +
@@ -689,14 +744,16 @@ export async function send(message: PreparedMessage): Promise<string> {
     }
   }
   try {
-    const info = await getTransporter(message.account).sendMail({
-      replyTo: message.replyTo,
-      from: message.from,
-      to: message.to,
-      subject: message.subject,
-      text: message.text,
-      attachments: message.attachments,
-    });
+    const info = await withSendSlot(() =>
+      getTransporter(message.account, env, effectiveProfileId).sendMail({
+        replyTo: message.replyTo,
+        from: message.from,
+        to: message.to,
+        subject: message.subject,
+        text: message.text,
+        attachments: message.attachments,
+      }),
+    );
     return info.messageId;
   } catch (error) {
     throw new SendError((error as Error).message, { cause: error });

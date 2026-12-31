@@ -97,7 +97,7 @@ export async function prepareCompanySend(
 
   let message: mail.PreparedMessage;
   try {
-    message = await mail.prepareCompany(job, draft, company, facts, env);
+    message = await mail.prepareCompany(job, draft, company, facts, env, profileId);
   } catch (error) {
     return { ok: false, status: 400, reason: (error as Error).message };
   }
@@ -135,9 +135,9 @@ export async function ensureCompanySendReady(
   } = {},
 ): Promise<void> {
   const env = options.env ?? process.env;
-  if (!mail.sendingAllowed(env, mailboxId)) {
+  if (!mail.sendingAllowed(env, mailboxId, profileId)) {
     throw new CompanySendError(
-      `sending from mailbox ${mailboxId} is off — check ALLOW_SEND=1 and SMTP${mailboxId}_* in .env`,
+      `sending from mailbox ${mailboxId} is off — check ALLOW_SEND=1 and mailbox settings`,
       { status: 403 },
     );
   }
@@ -174,7 +174,7 @@ export async function checkCompanySendBlock(
   if (suppressed) return { reason: suppressed, isDailyLimit: false };
 
   const allJobs = options.allJobs ?? (await store.load(profileId));
-  const appBlock = await applicationBlock(job, allJobs);
+  const appBlock = await applicationBlock(job, allJobs, profileId);
   if (appBlock) return { reason: appBlock, isDailyLimit: false };
 
   if (options.checkDailyLimit !== false) {
@@ -225,7 +225,7 @@ export async function reserveAndSendCompany(
   }
 
   try {
-    const messageId = await mail.sendCompany(message, company, facts, job, env);
+    const messageId = await mail.sendCompany(message, company, facts, job, env, profileId);
     const sentAt = new Date().toISOString();
     commitReservation(reservation.reservation.id, sentAt);
     const updated = await store.update(

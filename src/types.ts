@@ -194,7 +194,7 @@ export interface Draft {
    */
   resumeId?: string;
   resumeLabel?: string;
-  generatedBy: "claude" | "ollama" | "template" | "facts" | "pitch";
+  generatedBy: "claude" | "ollama" | "groq" | "gemini" | "template" | "facts" | "pitch";
   /**
    * When the text was last changed by hand.
    *

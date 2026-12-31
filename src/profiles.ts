@@ -2,8 +2,8 @@ import { readFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { writeFileAtomic, writeJsonAtomic } from "./atomic.js";
-import { DEFAULT_PROFILE_ID, database } from "./db.js";
-import { profileDir } from "./paths.js";
+import { DEFAULT_PROFILE_ID, database, transaction } from "./db.js";
+import { profileDirFor } from "./paths.js";
 
 export type ProfileType = "person" | "company";
 
@@ -113,7 +113,18 @@ export function resolveProfileId(raw: string | null | undefined): string {
   return assertProfileExists(raw.trim()).id;
 }
 
-export function listProfiles(): ProfileRecord[] {
+export function listProfiles(ownerUserId?: string): ProfileRecord[] {
+  if (ownerUserId !== undefined) {
+    return database()
+      .prepare(
+        `SELECT id, type, name, created_at
+         FROM profiles
+         WHERE owner_user_id = ?
+         ORDER BY created_at, id`,
+      )
+      .all(ownerUserId)
+      .map(toProfileRecord);
+  }
   return database()
     .prepare(
       `SELECT id, type, name, created_at
@@ -122,6 +133,79 @@ export function listProfiles(): ProfileRecord[] {
     )
     .all(DEFAULT_PROFILE_ID)
     .map(toProfileRecord);
+}
+
+export function getProfileOwner(id: string): string | null | undefined {
+  if (!isValidProfileId(id)) return undefined;
+  const row = database()
+    .prepare("SELECT owner_user_id FROM profiles WHERE id = ?")
+    .get(id);
+  if (!row) return undefined;
+  return (row.owner_user_id as string | null) ?? null;
+}
+
+export function firstProfileForOwner(ownerUserId: string): ProfileRecord | undefined {
+  const row = database()
+    .prepare(
+      `SELECT id, type, name, created_at
+       FROM profiles
+       WHERE owner_user_id = ?
+       ORDER BY CASE WHEN type = 'person' THEN 0 ELSE 1 END, created_at, id
+       LIMIT 1`,
+    )
+    .get(ownerUserId);
+  return row ? toProfileRecord(row) : undefined;
+}
+
+export function createPersonProfile(input: {
+  id: string;
+  name: string;
+  ownerUserId?: string | null;
+}): ProfileRecord {
+  const name = cleanString(input.name, 160);
+  if (!name) {
+    throw new ProfileError("Profile name is required", 400);
+  }
+  const id = assertValidProfileId(input.id.trim());
+  if (id === DEFAULT_PROFILE_ID) {
+    throw new ProfileError(`Profile id "${DEFAULT_PROFILE_ID}" is reserved`, 400);
+  }
+  const db = database();
+  if (db.prepare("SELECT 1 FROM profiles WHERE id = ?").get(id)) {
+    throw new ProfileError(`Profile "${id}" already exists`, 409);
+  }
+  const createdAt = new Date().toISOString();
+  const ownerUserId = input.ownerUserId ?? null;
+  db.prepare(
+    "INSERT INTO profiles (id, type, name, created_at, owner_user_id) VALUES (?, 'person', ?, ?, ?)",
+  ).run(id, name, createdAt, ownerUserId);
+  return { id, type: "person", name, createdAt };
+}
+
+export function renameProfile(id: string, name: string): ProfileRecord {
+  const profile = assertProfileExists(id);
+  const nextName = cleanString(name, 160);
+  if (!nextName) {
+    throw new ProfileError("Profile name cannot be empty", 400);
+  }
+  if (nextName !== profile.name) {
+    database().prepare("UPDATE profiles SET name = ? WHERE id = ?").run(nextName, profile.id);
+  }
+  return assertProfileExists(profile.id);
+}
+
+export function deleteProfile(id: string): void {
+  const profile = assertProfileExists(id);
+  if (profile.id === DEFAULT_PROFILE_ID) {
+    throw new ProfileError(`Profile "${DEFAULT_PROFILE_ID}" cannot be deleted`, 400);
+  }
+  const db = database();
+  transaction(db, () => {
+    db.prepare("DELETE FROM applications WHERE profile_id = ?").run(profile.id);
+    db.prepare("DELETE FROM hidden_jobs WHERE profile_id = ?").run(profile.id);
+    db.prepare("DELETE FROM removed_sources WHERE profile_id = ?").run(profile.id);
+    db.prepare("DELETE FROM profiles WHERE id = ?").run(profile.id);
+  });
 }
 
 export function getProfile(id: string): ProfileRecord | undefined {
@@ -149,15 +233,16 @@ export function slugifyProfileId(name: string): string {
 }
 
 /**
- * Absolute directory `profile/companies/<id>` after strict validation and
- * containment check against path traversal.
+ * Absolute directory `profile/companies/<id>` (local) or
+ * `<dataDir()>/users/<ownerUserId>/<id>/profile/companies/<id>` (hosted)
+ * after strict validation and containment check against path traversal.
  */
-export function companyDir(id: string): string {
+export function companyDir(id: string, ownerUserId?: string): string {
   const valid = assertValidProfileId(id);
   if (valid === DEFAULT_PROFILE_ID) {
     throw new ProfileError(`Profile "${DEFAULT_PROFILE_ID}" is a person profile, not a company`, 400);
   }
-  const base = resolve(profileDir(), "companies");
+  const base = resolve(profileDirFor(valid, ownerUserId), "companies");
   const resolved = resolve(base, valid);
   if (!resolved.startsWith(base + sep)) {
     throw new ProfileError(`Invalid company profile path for "${valid}"`, 400);
@@ -217,7 +302,7 @@ export function sanitizeCompanyConfig(
     name: "name" in obj ? cleanString(obj.name, 160) : base.name,
     website: "website" in obj ? cleanString(obj.website, 300) : base.website,
     senderEmail: "senderEmail" in obj ? cleanString(obj.senderEmail, 200) : base.senderEmail,
-    mailboxId: "mailboxId" in obj ? cleanString(obj.mailboxId, 16) : base.mailboxId,
+    mailboxId: "mailboxId" in obj ? cleanString(obj.mailboxId, 88) : base.mailboxId,
     address: "address" in obj ? cleanString(obj.address, 400) : base.address,
     services: "services" in obj ? cleanStringList(obj.services) : base.services,
     industries: "industries" in obj ? cleanStringList(obj.industries) : base.industries,
@@ -303,6 +388,7 @@ export async function createCompanyProfile(input: {
   name: string;
   company?: Record<string, unknown>;
   facts?: string;
+  ownerUserId?: string | null;
 }): Promise<{ profile: ProfileRecord; company: CompanyConfig; facts: string }> {
   const name = cleanString(input.name, 160);
   if (!name) {
@@ -325,14 +411,13 @@ export async function createCompanyProfile(input: {
   );
   const facts = typeof input.facts === "string" ? input.facts : "";
   const createdAt = new Date().toISOString();
+  const ownerUserId = input.ownerUserId ?? null;
 
   // Validate directory containment before inserting into DB.
-  const dir = companyDir(id);
-  db.prepare("INSERT INTO profiles (id, type, name, created_at) VALUES (?, 'company', ?, ?)").run(
-    id,
-    name,
-    createdAt,
-  );
+  const dir = companyDir(id, ownerUserId ?? undefined);
+  db.prepare(
+    "INSERT INTO profiles (id, type, name, created_at, owner_user_id) VALUES (?, 'company', ?, ?, ?)",
+  ).run(id, name, createdAt, ownerUserId);
   try {
     await Promise.all([
       writeJsonAtomic(join(dir, "company.json"), company),

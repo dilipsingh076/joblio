@@ -1,3 +1,4 @@
+import { DEFAULT_PROFILE_ID } from "./db.js";
 import { loadProfile } from "./profile.js";
 import { loadSnippets } from "./snippets.js";
 import type { JobRecord } from "./types.js";
@@ -24,22 +25,27 @@ export { cvVocabulary, rankByFit, scoreAgainstCv } from "../shared/fit.js";
  * whichever CV it was handed, and the public board would otherwise judge a visitor's fit
  * against the owner's profile.
  */
-async function cvText(cvOverride: string | undefined): Promise<string> {
+async function cvText(cvOverride: string | undefined, profileId = DEFAULT_PROFILE_ID): Promise<string> {
   if (cvOverride !== undefined) return cvOverride;
-  const profile = await loadProfile();
+  const profile = await loadProfile(profileId);
   return `${profile.cv} ${profile.answers}`;
 }
 
-export async function assessFit(job: JobRecord, cvOverride?: string): Promise<Fit> {
-  return assess(job, await cvText(cvOverride), await loadSnippets());
+export async function assessFit(
+  job: JobRecord,
+  cvOverride?: string,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<Fit> {
+  return assess(job, await cvText(cvOverride, profileId), await loadSnippets());
 }
 
 /** Batch version — loads the profile and snippets once. */
 export async function assessAll(
   jobs: JobRecord[],
   cvOverride?: string,
+  profileId = DEFAULT_PROFILE_ID,
 ): Promise<Map<string, Fit>> {
-  const cv = await cvText(cvOverride);
+  const cv = await cvText(cvOverride, profileId);
   const snippets = await loadSnippets();
 
   const result = new Map<string, Fit>();
@@ -77,10 +83,14 @@ export type RankedFit = Fit & {
   blockers: string[];
 };
 
-export async function rankAll(jobs: JobRecord[], cvOverride?: string): Promise<Map<string, RankedFit>> {
-  const cv = await cvText(cvOverride);
+export async function rankAll(
+  jobs: JobRecord[],
+  cvOverride?: string,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<Map<string, RankedFit>> {
+  const cv = await cvText(cvOverride, profileId);
   const snippets = await loadSnippets();
-  const prefs = await loadPreferences();
+  const prefs = await loadPreferences(profileId);
   const ranked = rankByFit(jobs, cv, snippets);
 
   const result = new Map<string, RankedFit>();

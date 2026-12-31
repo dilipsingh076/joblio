@@ -7,6 +7,7 @@ import {
   hasOptOutLine,
   type CompanyClaimIssue,
 } from "../../shared/company-claims.js";
+import { AiQuotaError, providerModel, resolveProvider } from "../ai.js";
 import { skillsIn } from "../../shared/match.js";
 import { classifyRelevance, matchCompanyIndustries } from "../../shared/relevance.js";
 import { findPlaceholder } from "../placeholders.js";
@@ -496,6 +497,7 @@ async function generateCompanyPitchBody(params: {
   relevantProjects: CompanyProject[];
   chatJson: ChatJsonFn;
   timeoutMs: number;
+  profileId?: string;
 }): Promise<{ subject: string; emailBody: string } | undefined> {
   const {
     lead,
@@ -512,6 +514,7 @@ async function generateCompanyPitchBody(params: {
     relevantProjects,
     chatJson,
     timeoutMs,
+    profileId,
   } = params;
 
   const safeFacts = sanitizeFactsForModel(facts, company.senderName);
@@ -538,9 +541,10 @@ async function generateCompanyPitchBody(params: {
         declaredTech,
         reason,
       });
-      rawResult = await chatJson(BODY_SYSTEM, user, BODY_SCHEMA, { timeoutMs });
-    } catch {
-      // Ollama unavailable, timed out, or returned invalid JSON — fall back to template immediately.
+      rawResult = await chatJson(BODY_SYSTEM, user, BODY_SCHEMA, { timeoutMs, profileId });
+    } catch (error) {
+      if (error instanceof AiQuotaError) throw error;
+      // AI provider unavailable, timed out, or returned invalid JSON — fall back to template immediately.
       return undefined;
     }
 
@@ -605,6 +609,8 @@ export interface DraftCompanyPitchOptions {
   extractTimeoutMs?: number;
   /** Timeout for local Ollama pitch body generation (defaults to 180s). */
   bodyTimeoutMs?: number;
+  /** Profile whose AI usage quota is checked/counted for hosted providers. */
+  profileId?: string;
 }
 
 // Long enough for a large model (gemma4:e4b) to load from cold before reading the post.
@@ -885,7 +891,7 @@ export function extractPostDeterministic(
  */
 export async function extractPostDetails(
   lead: Pick<JobRecord, "raw" | "role">,
-  options: { chatJson?: ChatJsonFn; timeoutMs?: number } = {},
+  options: { chatJson?: ChatJsonFn; timeoutMs?: number; profileId?: string } = {},
 ): Promise<ExtractedPostDetails> {
   const cleanedRaw = cleanPostText(lead.raw ?? "");
   const cleanedRole = cleanPostText(lead.role ?? "");
@@ -900,13 +906,17 @@ export async function extractPostDetails(
 
   try {
     const user = `Extract verbatim phrases from this untrusted posting:\n\n<post>\n${clippedPost}\n</post>`;
-    const rawResult = await callChatJson(EXTRACT_SYSTEM, user, EXTRACT_SCHEMA, { timeoutMs });
+    const rawResult = await callChatJson(EXTRACT_SYSTEM, user, EXTRACT_SCHEMA, {
+      timeoutMs,
+      profileId: options.profileId,
+    });
     const sanitized = sanitizeExtractedDetails(rawResult, combinedPost, "ollama");
     if (sanitized.building || sanitized.requirements.length > 0) {
       return sanitized;
     }
-  } catch {
-    // Ollama unavailable, timed out, or returned invalid JSON — fall through to deterministic extractor.
+  } catch (error) {
+    if (error instanceof AiQuotaError) throw error;
+    // AI provider unavailable, timed out, or returned invalid JSON — fall through to deterministic extractor.
   }
 
   return extractPostDeterministic(cleanedRaw, cleanedRole);
@@ -1877,17 +1887,19 @@ export async function draftCompanyPitch(
       relevantProjects: modelProjects,
       chatJson: options.chatJson ?? ollamaChatJson,
       timeoutMs: options.bodyTimeoutMs ?? DEFAULT_BODY_TIMEOUT_MS,
+      profileId: options.profileId,
     });
 
     if (modelDraft) {
       assertCompanyDraftAllowed(modelDraft, company, facts, lead);
+      const activeProvider = options.chatJson ? "ollama" : resolveProvider();
       return {
         subject: modelDraft.subject,
         emailBody: modelDraft.emailBody,
         coverLetter: "",
-        generatedBy: "ollama",
+        generatedBy: activeProvider,
         generatedAt: new Date().toISOString(),
-        model: DEFAULT_MODEL,
+        model: activeProvider === "ollama" ? DEFAULT_MODEL : providerModel(activeProvider),
       };
     }
   }
@@ -1906,6 +1918,7 @@ export async function draftCompanyPitch(
           : await extractPostDetails(lead, {
               chatJson: options.chatJson,
               timeoutMs: options.extractTimeoutMs,
+              profileId: options.profileId,
             })
       : { requirements: [], source: "none" };
   const hasUsablePost = Boolean(rawExtracted.building) || rawExtracted.requirements.length > 0;

@@ -37,6 +37,8 @@ export interface FetchOptions {
   limit?: number;
   /** Explicit permission to open the mailbox. Required by any source with `readsMailbox`. */
   consent?: boolean;
+  /** Profile scope for per-user sources (`alerts`, `imported`) in hosted mode. */
+  profileId?: string;
 }
 
 export interface SourceResult {

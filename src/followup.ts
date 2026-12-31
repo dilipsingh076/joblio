@@ -1,3 +1,5 @@
+import { AiQuotaError } from "./ai.js";
+import { DEFAULT_PROFILE_ID } from "./db.js";
 import { experienceFigure } from "./cvfacts.js";
 import { chatJson, DEFAULT_MODEL, OllamaError } from "./draft/ollama.js";
 import { polishText } from "./draft/polish.js";
@@ -37,8 +39,11 @@ export interface FollowUpCandidate {
 }
 
 /** Applications that are due a nudge, oldest first. */
-export async function candidates(now = Date.now()): Promise<FollowUpCandidate[]> {
-  const jobs = await store.load();
+export async function candidates(
+  now = Date.now(),
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<FollowUpCandidate[]> {
+  const jobs = await store.load(profileId);
   const wait = waitDays();
   const seen = new Set<string>();
   return jobs
@@ -68,8 +73,11 @@ export async function candidates(now = Date.now()): Promise<FollowUpCandidate[]>
 }
 
 /** How long a nudge waits when it is not due yet, for the UI to explain itself. */
-export async function nextDue(now = Date.now()): Promise<{ role: string; inDays: number } | undefined> {
-  const jobs = await store.load();
+export async function nextDue(
+  now = Date.now(),
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<{ role: string; inDays: number } | undefined> {
+  const jobs = await store.load(profileId);
   const wait = waitDays();
   const soonest = jobs
     .filter((j) => j.sentAt && j.contactEmail && !j.followUpSentAt && !j.repliedAt && !j.bouncedAt)
@@ -114,8 +122,12 @@ export function useModel(env = process.env): boolean {
   return (env.FOLLOW_UP_MODEL ?? "0").trim() === "1";
 }
 
-export async function compose(job: JobRecord, daysWaiting: number): Promise<FollowUp> {
-  const profile = await loadProfile();
+export async function compose(
+  job: JobRecord,
+  daysWaiting: number,
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<FollowUp> {
+  const profile = await loadProfile(profileId);
   const figure = experienceFigure(profile.cv);
   const sender = profile.sender;
 
@@ -167,7 +179,7 @@ export async function compose(job: JobRecord, daysWaiting: number): Promise<Foll
   let last: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const result = await chatJson(system, user, SCHEMA);
+      const result = await chatJson(system, user, SCHEMA, { profileId });
       const body = polishText(String(result.body ?? "").trim());
       const words = body.trim().split(/\s+/).length;
       // The floor matches the ask. A 40-word floor against a 60-word instruction
@@ -190,6 +202,7 @@ export async function compose(job: JobRecord, daysWaiting: number): Promise<Foll
       if (fault) throw new OllamaError(`the follow-up was rejected because ${fault}`, { retryable: true });
       return { subject: `Following up: ${job.role} — ${sender.name}`, body: withSignOff(body, sender.name) };
     } catch (error) {
+      if (error instanceof AiQuotaError) throw error;
       last = error;
       const retryable = error instanceof OllamaError && error.retryable;
       if (!retryable || attempt === 3) break;
