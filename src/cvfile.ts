@@ -52,7 +52,7 @@ export interface CvFacts {
  *
  * The person's own sentences are preserved word for word. Only the scaffolding is ours.
  */
-function toMarkdown(parsed: ReturnType<typeof extractProfile>, rawText: string): string {
+export function toMarkdown(parsed: ReturnType<typeof extractProfile>, rawText: string): string {
   const out: string[] = [];
 
   // ── Header: name, what they call themselves, then how to reach them.

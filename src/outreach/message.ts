@@ -1,10 +1,10 @@
 import { DEFAULT_PROFILE_ID } from "../db.js";
-import { findUnsupportedClaim } from "../claims.js";
+import { findProfileClaim } from "../claims.js";
+import { cvRecord } from "../cvdata.js";
 import { experienceFigure } from "../cvfacts.js";
 import { chatJson, OllamaError } from "../draft/ollama.js";
 import { findPlaceholder } from "../placeholders.js";
 import { loadProfile } from "../profile.js";
-import { findFabricatedSkills } from "../../shared/claims.js";
 import type { ParsedContact } from "./contacts.js";
 
 /**
@@ -72,7 +72,9 @@ export async function writeMessage(
   instructions: string,
   profileId = DEFAULT_PROFILE_ID,
 ): Promise<Message> {
-  const profile = await loadProfile(profileId);
+  const loaded = await loadProfile(profileId);
+  const record = await cvRecord(profileId);
+  const profile = { ...loaded, cv: record.text };
   const system = [
     "You write one short outreach email from a job seeker to a recruiter or hiring contact they have not met.",
     "The same email goes to many people, so write {name} where their first name goes and {company} for their company.",
@@ -103,8 +105,7 @@ export async function writeMessage(
           ? "it was empty"
           : (unknownTag(message) ??
             findPlaceholder(filled.subject, filled.body) ??
-            findUnsupportedClaim(profile.answers, filled.subject, filled.body) ??
-            findFabricatedSkills(filled.body, profile.cv)[0]?.skill);
+            findProfileClaim(`${filled.subject}\n${filled.body}`, profile, record));
       if (fault) throw new OllamaError(`the message was rejected: ${fault}`, { retryable: true });
       return message;
     } catch (error) {

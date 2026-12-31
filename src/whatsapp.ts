@@ -1,7 +1,8 @@
 import { DEFAULT_PROFILE_ID } from "./db.js";
 import { normalizePhone, whatsappLink } from "./phone.js";
 import { loadProfile } from "./profile.js";
-import { findUnsupportedClaim } from "./claims.js";
+import { findProfileClaim } from "./claims.js";
+import { cvRecord } from "./cvdata.js";
 import { findPlaceholder } from "./placeholders.js";
 import { jobLabel, type Draft, type JobRecord } from "./types.js";
 
@@ -80,11 +81,10 @@ export async function prepare(
     );
   }
 
-  const { answers } = await loadProfile(profileId);
-  const claim = findUnsupportedClaim(answers, message);
+  const claim = findProfileClaim(message, await loadProfile(profileId), await cvRecord(profileId), job);
   if (claim) {
     throw new WhatsAppError(
-      `message claims ${claim} — profile/answers.md does not state it`,
+      `message claims ${claim} — your CV and standing answers do not state it`,
     );
   }
 

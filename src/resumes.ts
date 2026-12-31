@@ -1,7 +1,7 @@
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { withFileLock, writeFileAtomic, writeJsonAtomic } from "./atomic.js";
-import { DEFAULT_PROFILE_ID } from "./db.js";
+import { DEFAULT_PROFILE_ID, database } from "./db.js";
 import { profileDirFor } from "./paths.js";
 import { CvError, parseResume, type ParsedResume } from "./cvfile.js";
 
@@ -253,6 +253,7 @@ export async function removeResume(id: string, profileId = DEFAULT_PROFILE_ID): 
      */
     await rm(directory, { recursive: true, force: true });
     await writeJsonAtomic(file, next);
+    database().prepare("DELETE FROM cv_data WHERE profile_id = ? AND resume_id = ?").run(profileId, id);
     return next;
   });
 }

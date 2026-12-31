@@ -45,6 +45,26 @@ export interface Match {
   inField: boolean;
   /** Rules that make applying pointless. Jobs with any are never written or bulk-sent automatically. */
   blockers: string[];
+  /** The post names no skill, so the percentage is a placeholder rather than a match. */
+  skillsUnknown: boolean;
+}
+
+/** What matching needs to know about a CV. A plain string is read into this. */
+export interface MatchCv {
+  skills: Set<string>;
+  /** Total years of experience, when the CV gives them. */
+  years?: number;
+  engineering: boolean;
+}
+
+export function matchCvFromText(cv: string): MatchCv {
+  const skills = jobSkillsIn(cv);
+  const stated = /(\d{1,2})\+?\s*years?\s+of\s+experience/i.exec(cv)?.[1];
+  return {
+    skills,
+    years: stated ? Number(stated) : undefined,
+    engineering: ENGINEERING_TITLE.test(cv.slice(0, 600)) || skills.size >= 4,
+  };
 }
 
 export interface MatchJob {
@@ -56,7 +76,7 @@ export interface MatchJob {
 
 /* ─────────────────────────────── skills ─────────────────────────────── */
 
-/** Display name → patterns. A pattern is matched on word boundaries, case-insensitively. */
+/** Display name → patterns. Patterns are case-insensitive. */
 const SKILLS: Array<[string, RegExp]> = (
   [
     ["React", /\breact(?:\.?js)?\b(?!\s*native)/],
@@ -158,6 +178,107 @@ export function skillsIn(text: string): Set<string> {
   const found = new Set<string>();
   for (const [name, pattern] of SKILLS) if (pattern.test(text)) found.add(name);
   return found;
+}
+
+/**
+ * Specialist platforms, read only when matching a job to a person.
+ *
+ * Without them "Lead Salesforce Developer" named no skill but Git, and scored 65% on it. They are
+ * kept out of `skillsIn` because company pitches are written from that list.
+ */
+const SPECIALIST_SKILLS: Array<[string, RegExp]> = [
+  ["Salesforce", /\bsalesforce\b|\bvisualforce\b|\bapex (?:class|trigger|code|developer)/i],
+  ["SAP", /\bSAP\b|\bABAP\b/],
+  ["Mainframe", /\bcobol\b|\bmainframes?\b|\bz\/os\b/i],
+  ["ServiceNow", /\bservicenow\b/i],
+  ["Odoo", /\bodoo\b/i],
+  ["Dynamics 365", /\bdynamics (?:365|crm|ax|nav)\b/i],
+  ["SharePoint", /\bsharepoint\b/i],
+  ["Embedded", /\bfirmware\b|\brtos\b|\bembedded (?:c\b|c\+\+|systems?|software|linux|engineer|developer)/i],
+  ["FPGA", /\bfpgas?\b|\bverilog\b|\bvhdl\b/i],
+  ["ROS", /\bROS ?2?\b/],
+  ["PLC", /\bplcs?\b|\bscada\b/i],
+  ["Unity", /\bunity ?3d\b|\bunity (?:developer|engineer|engine|games?)\b/i],
+  ["Unreal Engine", /\bunreal\b/i],
+  ["Drupal", /\bdrupal\b/i],
+  ["Magento", /\bmagento\b/i],
+  ["Perl", /\bperl\b/i],
+  ["MATLAB", /\bmatlab\b|\bsimulink\b/i],
+  ["Haskell", /\bhaskell\b/i],
+  ["Clojure", /\bclojure\b/i],
+  ["Objective-C", /\bobjective-c\b/i],
+  ["Power BI", /\bpower ?bi\b/i],
+  ["Tableau", /\btableau\b/i],
+  ["Databricks", /\bdatabricks\b/i],
+  ["SQL Server", /\bsql server\b|\bmssql\b|\bt-sql\b/i],
+  ["Oracle Database", /\boracle (?:db|database|dba|ebs|developer|apex|fusion)\b|\bpl\/sql\b/i],
+  ["Ansible", /\bansible\b/i],
+  ["Cisco", /\bcisco\b|\bccn[ap]\b/i],
+];
+
+/** Every skill named in a job post or a CV, specialist platforms included. */
+export function jobSkillsIn(text: string): Set<string> {
+  const found = skillsIn(text);
+  for (const [name, pattern] of SPECIALIST_SKILLS) if (pattern.test(text)) found.add(name);
+  return found;
+}
+
+/** Where a sentence names a specialist platform, under any of its names: "ABAP" is SAP. */
+export function specialistMentions(text: string): Array<{ name: string; written: string; index: number }> {
+  return SPECIALIST_SKILLS.flatMap(([name, pattern]) => {
+    const hit = pattern.exec(text);
+    return hit ? [{ name, written: hit[0], index: hit.index }] : [];
+  });
+}
+
+/** `text` with every mention of one skill taken out, for a skill the person says is not theirs. */
+export function withoutSkill(text: string, name: string): string {
+  const known = [...SKILLS, ...SPECIALIST_SKILLS].find(([label]) => label.toLowerCase() === name.toLowerCase());
+  const pattern = known?.[1].source ?? `(?<![\\w+#.])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w+#])`;
+  return text.replace(new RegExp(pattern, "gi"), " ");
+}
+
+/* ─────────────────────────────── years ─────────────────────────────── */
+
+const YEARS_WORDS: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, twelve: 12, fifteen: 15,
+};
+
+/**
+ * The most years of experience the post requires, or undefined when it names none.
+ *
+ * "5+ years", "3-5 years" (counts as 3), "at least five years". A figure about the employer ("20 years in
+ * business", "we have 10 years of experience") or one that is only preferred is not a requirement.
+ */
+export function requiredYears(post: string): number | undefined {
+  const figure =
+    /\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen)\s*(?:\(\d{1,2}\)\s*)?(?:\+|plus\b)?\s*(?:(?:-|–|—|to)\s*\d{1,2}\s*\+?\s*)?(?:years?|yrs?)\b/gi;
+  let most: number | undefined;
+  for (const sentence of post.split(/\n+|(?<=[.!?;])\s+/)) {
+    const asked: number[] = [];
+    for (const hit of sentence.matchAll(figure)) {
+      const years = YEARS_WORDS[hit[1]!.toLowerCase()] ?? Number(hit[1]);
+      if (years < 1 || years > 20) continue;
+      const before = sentence.slice(Math.max(0, hit.index - 60), hit.index);
+      const after = sentence.slice(hit.index + hit[0].length, hit.index + hit[0].length + 70);
+      if (/\b(?:prefer(?:red|ably)?|nice[- ]to[- ]have|bonus|ideally|desirable)\b/i.test(before)) continue;
+      if (/\b(?:preferred|nice[- ]to[- ]have|a bonus|a plus|desirable)\b/i.test(after)) continue;
+      if (/^\s*(?:ago|old|in business|of (?:age|growth|history|innovation)|contract|degree|warranty)\b/i.test(after)) continue;
+      // The employer's own years: "we have 10 years of experience", "our 20 years". Not "we're looking for 10".
+      if (/\b(?:we(?:['’]ve| have| bring)|our|founded|firm|last|past|next|every|within)\b[^,;:]*$/i.test(before)) continue;
+      const asksForExperience =
+        /\b(?:experience|exp)\b/i.test(after) ||
+        /\b(?:experience|minimum|min|at least|requires?|required)\b[^.]{0,30}$/i.test(before) ||
+        /^['’]?\s*(?:in|with|as|working|building|developing|designing|writing|shipping|hands[- ]on)\b/i.test(after) ||
+        // A bullet that opens with the figure: "3+ years, strong Python and SQL".
+        (/^\W*$/.test(sentence.slice(0, hit.index)) && /^\s*,/.test(after));
+      if (asksForExperience) asked.push(years);
+    }
+    if (asked.length === 0) continue;
+    // "a Bachelor's and 8 years, or a Master's and 6": alternatives, and the first is the usual one.
+    most = Math.max(most ?? 0, /\bor\b/i.test(sentence) ? asked[0]! : Math.max(...asked));
+  }
+  return most;
 }
 
 /* ─────────────────────────────── role ─────────────────────────────── */
@@ -262,12 +383,19 @@ export function locationVerdict(job: MatchJob, prefs: MatchPreferences): Locatio
 
 /* ─────────────────────────────── score ─────────────────────────────── */
 
-export function matchJob(job: MatchJob, cv: string, prefs: MatchPreferences = {}): Match {
+/** An engineering job whose post names no skill: below every real match, above a poor one. */
+const UNKNOWN_SKILLS_PERCENT = 40;
+/** The most a job can score when its title skill, or its years, are far from the CV. */
+const FAR_OFF_PERCENT = 30;
+
+const plain = (years: number) => String(Math.floor(years * 10) / 10);
+
+export function matchJob(job: MatchJob, cv: string | MatchCv, prefs: MatchPreferences = {}): Match {
   const title = job.role ?? "";
   const body = `${job.raw ?? ""}\n${job.notes ?? ""}`;
-  const cvSkills = skillsIn(cv);
-  const titleSkills = skillsIn(title);
-  const jdSkills = new Set([...titleSkills, ...skillsIn(body)]);
+  const { skills: cvSkills, years, engineering: cvIsEngineering } = typeof cv === "string" ? matchCvFromText(cv) : cv;
+  const titleSkills = jobSkillsIn(title);
+  const jdSkills = new Set([...titleSkills, ...jobSkillsIn(body)]);
 
   const matched = [...jdSkills].filter((skill) => cvSkills.has(skill));
   const missing = [...jdSkills].filter((skill) => !cvSkills.has(skill));
@@ -279,7 +407,6 @@ export function matchJob(job: MatchJob, cv: string, prefs: MatchPreferences = {}
   const otherJob = OTHER_JOB.test(title) || coreTitle !== title;
   const inField =
     engineering && !(otherJob && !/\b(?:engineers?|developers?)\b/i.test(coreTitle.replace(OTHER_JOB, " ")));
-  const cvIsEngineering = ENGINEERING_TITLE.test(cv.slice(0, 600)) || cvSkills.size >= 4;
 
   // Coverage: skills in the title count twice. Damped toward 50% when the listing names few skills,
   // so "React developer" alone is not a 100% match on one word.
@@ -296,10 +423,30 @@ export function matchJob(job: MatchJob, cv: string, prefs: MatchPreferences = {}
   if (!cvIsEngineering) {
     percent = Math.round(20 + 70 * coverage);
   } else if (inField) {
-    percent = jdSkills.size === 0 ? 50 : Math.round(30 + 70 * coverage);
+    percent = jdSkills.size === 0 ? UNKNOWN_SKILLS_PERCENT : Math.round(30 + 70 * coverage);
   } else {
     percent = Math.round(5 + 25 * coverage);
     reasons.push(otherJob ? "A different kind of role" : "Not an engineering role");
+  }
+
+  // The skill a job is named after is the job: Git does not make up for Salesforce.
+  const mainSkillMissing =
+    cvIsEngineering && titleSkills.size > 0 && ![...titleSkills].some((skill) => cvSkills.has(skill));
+  if (mainSkillMissing) {
+    percent = Math.min(percent, FAR_OFF_PERCENT);
+    reasons.push(`The main skill is not on your CV: ${[...titleSkills].slice(0, 3).join(", ")}`);
+  }
+
+  const asked = requiredYears(`${title}\n${body}`);
+  if (asked !== undefined && years !== undefined) {
+    const gap = asked - years;
+    if (gap <= 0) {
+      reasons.push(`Asks for ${asked}+ years, you have ${plain(years)}`);
+    } else {
+      reasons.push(`Asks for ${asked}+ years, your CV shows ${plain(years)}`);
+      if (gap >= 4 || asked >= years * 2) percent = Math.min(percent, FAR_OFF_PERCENT);
+      else percent -= gap > 1 ? 15 : 5;
+    }
   }
 
   if (LEADERSHIP.test(title)) {
@@ -308,8 +455,9 @@ export function matchJob(job: MatchJob, cv: string, prefs: MatchPreferences = {}
   }
 
   if (matched.length) reasons.unshift(`Matches ${matched.slice(0, 5).join(", ")}`);
-  else if (jdSkills.size === 0) reasons.push("The listing names no specific skills");
-  if (missing.length) reasons.push(`Not on your CV: ${missing.slice(0, 4).join(", ")}`);
+  else if (jdSkills.size === 0) reasons.unshift("The post does not name any skills, so this is not a real match score");
+  const alsoMissing = missing.filter((skill) => !mainSkillMissing || !titleSkills.has(skill));
+  if (alsoMissing.length) reasons.push(`Not on your CV: ${alsoMissing.slice(0, 4).join(", ")}`);
 
   const location = locationVerdict(job, prefs);
   const blockers = [
@@ -330,5 +478,6 @@ export function matchJob(job: MatchJob, cv: string, prefs: MatchPreferences = {}
     location,
     inField,
     blockers,
+    skillsUnknown: jdSkills.size === 0,
   };
 }

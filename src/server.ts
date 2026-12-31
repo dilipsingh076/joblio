@@ -76,6 +76,7 @@ import {
 import * as alerts from "./sources/alerts.js";
 import * as imported from "./sources/imported.js";
 import * as registry from "./sources/registry.js";
+import { SAVED_TEXT_LIMIT } from "./sources/types.js";
 import * as ollama from "./draft/ollama.js";
 import { jobId } from "./id.js";
 import { parseJobList } from "./ingest.js";
@@ -135,6 +136,7 @@ import { handleLinkedIn } from "./linkedin/routes.js";
 import { handleOutreach } from "./outreach/routes.js";
 import { loadPreferences, savePreferences } from "./preferences.js";
 import { generateFormAnswers } from "./draft/formanswers.js";
+import { cvDetails, saveCvEdits } from "./cvdata.js";
 
 dotenv.config({ path: ENV_FILE, quiet: true });
 
@@ -1425,7 +1427,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     return;
   }
 
-  const resumeMatch = /^\/api\/resumes\/([^/]+)(\/activate|\/text)?$/.exec(path);
+  const resumeMatch = /^\/api\/resumes\/([^/]+)(\/activate|\/text|\/details)?$/.exec(path);
   if (resumeMatch) {
     const id = decodeURIComponent(resumeMatch[1]!);
     const action = resumeMatch[2];
@@ -1437,6 +1439,15 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       // Any resume's text, so two can be compared before one is chosen.
       if (action === "/text" && method === "GET") {
         sendJson(response, 200, await resumeText(id, profileId));
+        return;
+      }
+      // What was read from this resume, with the person's corrections. Matching and the claim check use it.
+      if (action === "/details" && method === "GET") {
+        sendJson(response, 200, await cvDetails(id, profileId));
+        return;
+      }
+      if (action === "/details" && method === "PUT") {
+        sendJson(response, 200, await saveCvEdits(id, await readJsonBody(request), profileId));
         return;
       }
       if (!action && method === "PATCH") {
@@ -1635,7 +1646,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         applyUrl: l.applyUrl,
         sourceUrl: l.sourceUrl,
         notes,
-        raw: (l.excerpt || l.role).slice(0, 4000),
+        raw: (l.excerpt || l.role).slice(0, SAVED_TEXT_LIMIT),
         source: l.sourceKey,
         status: "NEW",
         addedAt: new Date().toISOString(),

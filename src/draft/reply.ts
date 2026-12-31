@@ -1,5 +1,6 @@
 import { AiQuotaError } from "../ai.js";
-import { answeredFacts, findUnsupportedClaim } from "../claims.js";
+import { answeredFacts, findProfileClaim } from "../claims.js";
+import { cvRecord } from "../cvdata.js";
 import { DEFAULT_PROFILE_ID } from "../db.js";
 import { experienceFigure } from "../cvfacts.js";
 import { loadProfile } from "../profile.js";
@@ -108,13 +109,9 @@ export async function draftReply(
       if (words < 15 || words > 170) {
         throw new OllamaError(`the reply was ${words} words (want 40-90)`, { retryable: true });
       }
-      // The same guard as the letters: nothing stated that the file does not state.
-      const claim = findUnsupportedClaim(profile.answers, body);
-      if (claim) {
-        throw new OllamaError(`the reply claimed ${claim}, which answers.md does not state`, {
-          retryable: true,
-        });
-      }
+      // The same guard as the letters: nothing the CV or the standing answers do not state.
+      const claim = findProfileClaim(body, profile, await cvRecord(profileId), job);
+      if (claim) throw new OllamaError(`the reply claimed ${claim}`, { retryable: true });
       return { body: withSignOff(body, profile.sender.name), usedFacts, missing };
     } catch (error) {
       if (error instanceof AiQuotaError) throw error;

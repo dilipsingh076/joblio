@@ -1,10 +1,11 @@
 import { isHosted } from "../auth.js";
 import { enrichInBackground } from "../company-enrich.js";
-import { database, putJobCore, splitJobRecord, transaction } from "../db.js";
+import { database, mergeJobCore, putJobCore, splitJobRecord, transaction } from "../db.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { loadProfile } from "../profile.js";
 import { fetchSources } from "./registry.js";
+import { SAVED_TEXT_LIMIT } from "./types.js";
 import { upsertMany } from "../store.js";
 import { inferJobKind, type JobRecord } from "../types.js";
 import { dataDir } from "../paths.js";
@@ -177,7 +178,7 @@ export async function runAutoFetch(): Promise<{
       const notes = [l.remote ? "remote" : "", `via ${l.sourceName}: ${l.sourceUrl}`]
         .filter(Boolean)
         .join("; ");
-      const raw = (l.excerpt || l.role).slice(0, 4000);
+      const raw = (l.excerpt || l.role).slice(0, SAVED_TEXT_LIMIT);
       return {
         id: l.id,
         kind: inferJobKind({ role: l.role, notes, text: l.excerpt }),
@@ -251,16 +252,7 @@ function upsertGlobalJobs(records: JobRecord[]): { added: number; updated: numbe
         continue;
       }
       if (existing.ownerProfileId) continue;
-      const merged: Record<string, unknown> = { ...existing };
-      let changed = false;
-      for (const [key, value] of Object.entries(incomingCore)) {
-        if (key === "addedAt" || key === "ownerProfileId") continue;
-        if (value === undefined || value === "") continue;
-        if (merged[key] === undefined || merged[key] === "") {
-          merged[key] = value;
-          changed = true;
-        }
-      }
+      const { merged, changed } = mergeJobCore(existing, incomingCore);
       if (changed) {
         putJobCore(db, merged);
         byId.set(record.id, merged);

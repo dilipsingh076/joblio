@@ -1,8 +1,10 @@
 import { DEFAULT_PROFILE_ID } from "./db.js";
+import { cvRecord } from "./cvdata.js";
 import { loadProfile } from "./profile.js";
 import { loadSnippets } from "./snippets.js";
 import type { JobRecord } from "./types.js";
 import { assessFit as assess, rankByFit, type Fit } from "../shared/fit.js";
+import { matchCvFrom } from "../shared/cv-data.js";
 import { matchJob, type LocationVerdict } from "../shared/match.js";
 import { loadPreferences } from "./preferences.js";
 
@@ -28,7 +30,7 @@ export { cvVocabulary, rankByFit, scoreAgainstCv } from "../shared/fit.js";
 async function cvText(cvOverride: string | undefined, profileId = DEFAULT_PROFILE_ID): Promise<string> {
   if (cvOverride !== undefined) return cvOverride;
   const profile = await loadProfile(profileId);
-  return `${profile.cv} ${profile.answers}`;
+  return `${(await cvRecord(profileId)).text} ${profile.answers}`;
 }
 
 export async function assessFit(
@@ -81,6 +83,8 @@ export type RankedFit = Fit & {
   reasons: string[];
   location: LocationVerdict;
   blockers: string[];
+  /** The post names no skill: show that, not the placeholder score. */
+  skillsUnknown: boolean;
 };
 
 export async function rankAll(
@@ -92,10 +96,12 @@ export async function rankAll(
   const snippets = await loadSnippets();
   const prefs = await loadPreferences(profileId);
   const ranked = rankByFit(jobs, cv, snippets);
+  // Skills and years come from the CV record, so a correction in Profile changes the score.
+  const matchCv = cvOverride === undefined ? matchCvFrom(await cvRecord(profileId)) : cvOverride;
 
   const result = new Map<string, RankedFit>();
   for (const entry of ranked) {
-    const match = matchJob(entry.item, cv, prefs);
+    const match = matchJob(entry.item, matchCv, prefs);
     result.set(entry.item.id, {
       ...entry.fit,
       // A role the old check already called out of field cannot score high on skills alone.
@@ -107,6 +113,7 @@ export async function rankAll(
       reasons: match.reasons,
       location: match.location,
       blockers: match.blockers,
+      skillsUnknown: match.skillsUnknown && match.inField,
     });
   }
   return result;

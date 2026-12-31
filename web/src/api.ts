@@ -248,6 +248,8 @@ export interface Job {
     reasons?: string[];
     /** Whether the location works for you: true yes, false no, null unclear. */
     location?: { ok: boolean | null; note: string };
+    /** The post names no skill, so `score` is a placeholder: say so instead of showing it. */
+    skillsUnknown?: boolean;
     /** The old word-overlap score, kept for comparison. */
     raw?: number;
   };
@@ -508,6 +510,29 @@ export interface ResumeEntry {
   chars: number;
   sections: string[];
   notes: string[];
+}
+
+/** Corrections to what was read from a resume. */
+export interface CvEdits {
+  years?: number;
+  skills: { added: string[]; removed: string[] };
+  jobs: { added: string[]; removed: string[] };
+  education: { added: string[]; removed: string[] };
+  certifications: { added: string[]; removed: string[] };
+}
+
+/** What was read from one resume, corrections applied. Matching and the claim check use this. */
+export interface CvDetails {
+  record: {
+    years?: number;
+    yearsFrom?: "you" | "cv" | "dates";
+    yearsEvidence?: string;
+    skills: Array<{ name: string; where: "work" | "project" | "listed" | "you"; evidence: string; years?: number; lastUsed?: string }>;
+    jobs: Array<{ role: string; company: string; start: string; end: string; line: string; years?: number }>;
+    education: string[];
+    certifications: string[];
+  };
+  edits: CvEdits;
 }
 
 export interface ResumeLibrary {
@@ -1022,6 +1047,14 @@ export const api = {
   resumeText: (id: string) =>
     request<{ entry: ResumeEntry; text: string }>("/api/resumes/" + encodeURIComponent(id) + "/text"),
 
+  cvDetails: (id: string) => request<CvDetails>("/api/resumes/" + encodeURIComponent(id) + "/details"),
+
+  saveCvEdits: (id: string, edits: CvEdits) =>
+    request<CvDetails>("/api/resumes/" + encodeURIComponent(id) + "/details", {
+      method: "PUT",
+      body: JSON.stringify(edits),
+    }),
+
   activateResume: (id: string) =>
     post<ResumeLibrary>("/api/resumes/" + encodeURIComponent(id) + "/activate", {}),
 
@@ -1275,6 +1308,11 @@ export const STRONG_MATCH = 70;
 /** The match percentage. The server already scores 0–99; this only clamps it. */
 export function normalizeFitScore(score?: number): number {
   return Math.max(0, Math.min(99, Math.round(score ?? 0)));
+}
+
+/** The score as text. A post that names no skill has no real score to show. */
+export function matchText(fit: { score: number; skillsUnknown?: boolean }): string {
+  return fit.skillsUnknown ? "No skills listed" : `${normalizeFitScore(fit.score)}%`;
 }
 
 /** Maximum jobs allowed in one bulk draft batch (enforced by server too). */

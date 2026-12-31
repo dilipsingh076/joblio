@@ -4,6 +4,7 @@ import { answersForJob } from "../claims.js";
 import { DEFAULT_PROFILE_ID } from "../db.js";
 import {
   answeredFacts,
+  findCvClaim,
   findExperienceMismatch,
   findUnsupportedClaim,
   hasAvailabilityFacts,
@@ -23,7 +24,7 @@ import {
   type WritingContext,
 } from "./writing.js";
 import { findPlaceholder } from "../placeholders.js";
-import { findFabricatedSkills } from "../../shared/claims.js";
+import { cvRecord } from "../cvdata.js";
 import { loadProfile, type Profile } from "../profile.js";
 import type { Draft, JobRecord } from "../types.js";
 
@@ -521,20 +522,15 @@ function parseJson(
      *   "My background in Go, as evidenced by my experience with micro frontends"
      *   "I am comfortable with SQL and with the interface layer that sits on top of it"
      *
-     * `findFabricatedSkills` caught all five. Running it here turns a letter that would be refused at
+     * The CV check caught all five. Running it here turns a letter that would be refused at
      * send time into a retry, which is the difference between a clean draft and a blocked one — and
      * for `draft --all`, between 202 usable letters and 202 with nine landmines in them.
      *
-     * Both are kept. They fail differently: this one knows a list of technologies and finds them
-     * anywhere; the other spots a claim about a tool nobody has heard of.
+     * Both are kept. They fail differently: this one knows a list of technologies (and employers, degrees,
+     * certificates and figures) and finds them anywhere; the other spots a claim about a tool nobody has heard of.
      */
-    const fabricated = findFabricatedSkills(texts.join("\n\n"), cv, writing.company);
-    if (fabricated.length > 0) {
-      throw new OllamaError(
-        `the model claimed ${fabricated.map((item) => item.skill).join(", ")}, which the CV does not mention`,
-        { retryable: true },
-      );
-    }
+    const invented = findCvClaim(texts.join("\n\n"), { text: cv, years: writing.years, answers }, writing);
+    if (invented) throw new OllamaError(`the model claimed ${invented}`, { retryable: true });
 
     const fault = findWritingFault(writing, ...texts);
     if (fault) throw new OllamaError(`the draft was rejected because ${fault}`, { retryable: true });
@@ -675,7 +671,9 @@ export async function draftWithOllama(
   const profileId = options.profileId ?? DEFAULT_PROFILE_ID;
   const loaded = await loadProfile(profileId);
   const answers = answersForJob(loaded.answers, `${job.location ?? ""} ${job.role} ${job.raw ?? ""}`);
-  const profile = { ...loaded, answers };
+  // The CV with the person's corrections, for the prompt and for every check on what comes back.
+  const record = await cvRecord(profileId);
+  const profile = { ...loaded, answers, cv: record.text };
   const system = buildSystemPrompt(profile, {
     role: job.role,
     cv: profile.cv,
@@ -687,6 +685,7 @@ export async function draftWithOllama(
     cv: profile.cv,
     hasListingDetails: describesTheJob(job.raw || job.notes),
     company: job.company?.trim() || undefined,
+    years: record.years,
   };
   lastEvalCount = 0;
 

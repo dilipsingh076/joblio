@@ -4,6 +4,7 @@ import { matchesCompanyServices, rankCompanyJobs } from "@shared/relevance";
 import {
   api,
   MAX_DRAFT_BATCH_SIZE,
+  matchText,
   normalizeFitScore,
   isGoodMatch,
   isStale,
@@ -916,7 +917,7 @@ export function DashboardView({
                           isHighFit ? "bg-emerald-500" : isMediumFit ? "bg-indigo-500" : "bg-slate-400"
                         }`}
                       />
-                      <span>{score}% Match</span>
+                      <span>{job.fit?.skillsUnknown ? matchText(job.fit) : `${score}% Match`}</span>
                     </Badge>
 
                     {/* Matched CV Skills Pills */}

@@ -1,5 +1,6 @@
 import { classifyRelevance } from "../../shared/relevance.js";
 import { extractEmails } from "../email-extract.js";
+import { isHiringAddress } from "../hiring-email.js";
 import { jobId } from "../id.js";
 import {
   applyFilters,
@@ -141,14 +142,15 @@ export const FEED_SPECS: FeedSpec[] = [
       const where = Array.isArray(row.locationRestrictions)
         ? (row.locationRestrictions as string[]).slice(0, 2).join(", ")
         : "";
-      const rawDescription = s(row.excerpt) || s(row.description);
+      const rawDescription = s(row.description) || s(row.excerpt);
       const excerpt = toText(rawDescription);
       return {
         company,
         role,
         location: where || "Remote",
         remote: true,
-        contactEmail: extractEmails(rawDescription, excerpt)[0],
+        // Full descriptions also name accommodation and support desks; those never take applications.
+        contactEmail: extractEmails(rawDescription, excerpt).find(isHiringAddress),
         applyUrl: s(row.applicationLink) || s(row.guid) || undefined,
         sourceUrl: s(row.guid) || s(row.applicationLink),
         excerpt,
@@ -174,14 +176,15 @@ export const FEED_SPECS: FeedSpec[] = [
       const role = s(row.jobTitle);
       const company = s(row.companyName);
       if (!role || !company) return undefined;
-      const rawDescription = s(row.jobExcerpt) || s(row.jobDescription);
+      const rawDescription = s(row.jobDescription) || s(row.jobExcerpt);
       const excerpt = toText(rawDescription);
       return {
         company,
         role,
         location: s(row.jobGeo) || "Remote",
         remote: looksRemote(s(row.jobGeo), s(row.jobTitle)) || true,
-        contactEmail: extractEmails(rawDescription, excerpt)[0],
+        // Full descriptions also name accommodation and support desks; those never take applications.
+        contactEmail: extractEmails(rawDescription, excerpt).find(isHiringAddress),
         applyUrl: s(row.url) || undefined,
         sourceUrl: s(row.url),
         excerpt,

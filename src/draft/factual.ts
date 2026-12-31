@@ -1,6 +1,7 @@
 import { answersForJob, answeredFacts } from "../claims.js";
 import { cvProjects, experienceFigure, projectsForRole } from "../cvfacts.js";
 import { skillsIn } from "../../shared/match.js";
+import type { CvRecord } from "../../shared/cv-data.js";
 import type { Profile } from "../profile.js";
 import type { Draft, JobRecord } from "../types.js";
 
@@ -27,18 +28,19 @@ function firstPerson(bullet: string, employer?: string): string {
   return employer ? `At ${employer}, ${rest}` : rest;
 }
 
-export function draftFromFacts(job: JobRecord, profile: Profile): Draft {
-  const { sender, cv } = profile;
-  if (!cv.trim()) throw new Error("upload your CV first — the letter is built from it");
-  const post = `${job.role}\n${job.raw ?? job.notes ?? ""}`;
-
+/**
+ * What the CV offers this job: an opening line on skills and years, and the two closest projects in the
+ * CV's own words. Letters and form answers are both built from it.
+ */
+export function cvForJob(job: JobRecord, profile: Profile, record?: CvRecord): { skills: string; projects: string[] } {
+  const { cv } = profile;
+  const wanted = skillsIn(postText(job));
   // Skills the post asks for and the CV has. Never the ones only the post has.
-  const wanted = skillsIn(post);
-  const shared = [...skillsIn(cv)].filter((skill) => wanted.has(skill)).slice(0, 6);
+  const mine = skillsIn(record?.text ?? cv);
+  const shared = [...mine].filter((skill) => wanted.has(skill)).slice(0, 6);
   const figure = experienceFigure(cv);
 
-  const opening = [
-    `I am applying for the ${job.role} position${job.company ? ` at ${job.company}` : ""}.`,
+  const skills = [
     figure ? `I have ${figure} years of experience.` : "",
     shared.length
       ? `From what your post mentions, my CV covers ${new Intl.ListFormat("en-GB").format(shared)}.`
@@ -56,6 +58,8 @@ export function draftFromFacts(job: JobRecord, profile: Profile): Draft {
       const lines = p.bullets
         .flatMap((b) => b.split(/(?<=[.!?])\s+(?=[A-Z])/))
         .filter((b) => !/^Built with\b/.test(b))
+        // A line naming a skill the person took off their CV record is not quoted.
+        .filter((b) => [...skillsIn(b)].every((skill) => mine.has(skill)))
         .map((b) => ({ text: firstPerson(b), score: overlap(b) }))
         .filter((b) => b.text)
         .sort((a, b) => b.score - a.score)
@@ -65,6 +69,20 @@ export function draftFromFacts(job: JobRecord, profile: Profile): Draft {
       return `${p.name}${p.employer ? ` (${p.employer})` : ""}: ${lines.join(" ")}`;
     })
     .filter(Boolean);
+  return { skills, projects };
+}
+
+const postText = (job: JobRecord) => `${job.role}\n${job.raw ?? job.notes ?? ""}`;
+
+export function draftFromFacts(job: JobRecord, profile: Profile, record?: CvRecord): Draft {
+  const { sender } = profile;
+  if (!profile.cv.trim()) throw new Error("upload your CV first — the letter is built from it");
+  const post = postText(job);
+  const { skills, projects } = cvForJob(job, profile, record);
+  const opening = [
+    `I am applying for the ${job.role} position${job.company ? ` at ${job.company}` : ""}.`,
+    skills,
+  ].filter(Boolean).join(" ");
 
   const answers = answeredFacts(answersForJob(profile.answers, post));
   const facts = [sender.location ? `Based in: ${sender.location}` : "", ...answers]

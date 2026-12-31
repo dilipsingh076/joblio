@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { CvDetailsCard } from "../components/CvDetailsCard";
 import { MailboxesSection } from "../components/MailboxesSection";
 import { WorkPreferences } from "../components/WorkPreferences";
 import { api, type AiUsage, type Health, type CvStatus, type Sender, type ResumeLibrary, type ResumeEntry } from "../api";
@@ -472,6 +473,8 @@ export function ProfileView({ health, cv, onRefresh }: ProfileViewProps) {
               </div>
             )}
           </Card>
+
+          {library?.active && <CvDetailsCard resumeId={library.active} onChanged={onRefresh} />}
 
           {/* All Resumes in Library */}
           <Card variant="elevated" radius="3xl" padding="panel" className="space-y-4">

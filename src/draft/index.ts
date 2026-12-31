@@ -15,6 +15,7 @@ import type { Draft, JobRecord } from "../types.js";
 import { claudeDisabledReason, draftWithClaude, hasResolvableCredential } from "./claude.js";
 import { available as ollamaAvailable, draftWithOllama, type DraftField } from "./ollama.js";
 import { draftFromTemplate } from "./template.js";
+import { cvRecord } from "../cvdata.js";
 import { draftFromFacts } from "./factual.js";
 import { draftCompanyPitch } from "./pitch.js";
 import { requiredSubject } from "../../shared/requirements.js";
@@ -145,7 +146,7 @@ async function runProvider(
   existing: Draft | undefined,
   profileId: string,
 ): Promise<Draft> {
-  if (provider === "facts") return draftFromFacts(job, await loadProfile(profileId));
+  if (provider === "facts") return draftFromFacts(job, await loadProfile(profileId), await cvRecord(profileId));
   if (provider === "claude") return draftWithClaude(job, profileId);
   if (provider === "ollama") {
     return draftWithOllama(job, {

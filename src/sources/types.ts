@@ -186,6 +186,12 @@ function stripTags(text: string): string {
 }
 
 /**
+ * How much of a description is kept with a job. Requirements come last in a post: at 4,000 characters 15 of
+ * 100 Jobicy posts still showed no skill, at 6,000 it was 12, and past that nothing changed.
+ */
+export const SAVED_TEXT_LIMIT = 6000;
+
+/**
  * Strips HTML a board returned, so an excerpt is readable text.
  *
  * ── Decode before stripping, and why that order is the whole function ─────────

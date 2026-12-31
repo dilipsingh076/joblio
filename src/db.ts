@@ -149,6 +149,19 @@ const AI_USAGE_SCHEMA = `
   );
 `;
 
+/** What was read from each resume, and the person's corrections to it. See cvdata.ts. */
+const CV_DATA_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS cv_data (
+    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    resume_id TEXT NOT NULL,
+    cv_hash TEXT NOT NULL,
+    data TEXT NOT NULL,
+    edits TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, resume_id)
+  );
+`;
+
 const PROFILES_SCHEMA = `
   CREATE TABLE IF NOT EXISTS profiles (
     id TEXT PRIMARY KEY,
@@ -243,6 +256,34 @@ export function putJobCore(db: DatabaseSync, jobData: Record<string, unknown>): 
      ON CONFLICT(id) DO UPDATE SET company=excluded.company, email=excluded.email,
        source=excluded.source, added_at=excluded.added_at, data=excluded.data`,
   ).run(id, "NEW", company, email, source, addedAt, null, JSON.stringify(jobData));
+}
+
+/**
+ * An existing job with what a new fetch knows about it. Known fields are never overwritten, except that a
+ * longer description from the same source replaces a shorter one: some feeds were first saved from their
+ * two-line summary, which names no skills to match on.
+ */
+export function mergeJobCore(
+  existing: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+): { merged: Record<string, unknown>; changed: boolean } {
+  const merged: Record<string, unknown> = { ...existing };
+  let changed = false;
+  for (const [key, value] of Object.entries(incoming)) {
+    if (key === "addedAt" || key === "ownerProfileId" || TRACKING_FIELD_SET.has(key)) continue;
+    if (value === undefined || value === "") continue;
+    const fuller =
+      key === "raw" &&
+      existing.source === incoming.source &&
+      typeof value === "string" &&
+      typeof existing.raw === "string" &&
+      value.length > existing.raw.length;
+    if (merged[key] === undefined || merged[key] === "" || fuller) {
+      merged[key] = value;
+      changed = true;
+    }
+  }
+  return { merged, changed };
 }
 
 /** Writes per-profile tracking fields for one job into `applications`. */
@@ -421,6 +462,7 @@ export function database(): DatabaseSync {
     migrateAuth(db);
     migrateMailboxes(db);
     migrateAiUsage(db);
+    db.exec(CV_DATA_SCHEMA);
     migrateBounces(db);
     open.set(dir, db);
   }

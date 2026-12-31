@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { api, type Job, type JobDetail, type Health, type CvStatus, type FormAnswers } from "../api";
+import { api, matchText, type Job, type JobDetail, type Health, type CvStatus, type FormAnswers } from "../api";
 import { useToast } from "./Toast";
 import { AccountSelect, useAccount } from "./AccountSelect";
 import { Badge, Button, Card, Field, IconButton, Input, Tabs, Textarea } from "../primitives";
@@ -612,7 +612,7 @@ export function JobDrawer({
                 )}
                 {activeJob.fit && (
                   <Badge tone="purple" size="chip-black" bordered>
-                    {activeJob.fit.score}% match
+                    {matchText(activeJob.fit)}{activeJob.fit.skillsUnknown ? "" : " match"}
                   </Badge>
                 )}
               </div>
@@ -834,7 +834,7 @@ export function JobDrawer({
                 <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
                   {job.fit?.reasons?.length ? (
                     <div>
-                      <span className="font-bold text-slate-900">Why {job.fit.score}%: </span>
+                      <span className="font-bold text-slate-900">{job.fit.skillsUnknown ? "Match" : `Why ${matchText(job.fit)}`}: </span>
                       <span className="text-slate-700">{job.fit.reasons.join(" · ")}</span>
                     </div>
                   ) : null}
@@ -1273,7 +1273,7 @@ export function JobDrawer({
                             {copiedField === "relevantExperience" ? "✓ Copied!" : "📋 Copy Answer"}
                           </Button>
                         </div>
-                        <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-100 font-sans">
+                        <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-100 font-sans whitespace-pre-wrap">
                           {formAnswers.relevantExperience}
                         </p>
                       </Card>
@@ -1293,7 +1293,7 @@ export function JobDrawer({
                             {copiedField === "coverNote" ? "✓ Copied!" : "📋 Copy Pitch"}
                           </Button>
                         </div>
-                        <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-100 font-sans">
+                        <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-100 font-sans whitespace-pre-wrap">
                           {formAnswers.coverNote}
                         </p>
                       </Card>
@@ -1304,61 +1304,32 @@ export function JobDrawer({
                           Quick Candidate Facts (1-Click Copy)
                         </h5>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                          <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
-                            <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-xs font-bold">Notice Period</span>
-                              <span className="font-semibold text-slate-800">{formAnswers.quickFacts.noticePeriod}</span>
+                          {(
+                            [
+                              ["notice", "Notice Period", formAnswers.quickFacts.noticePeriod],
+                              ["visa", "Visa / Work Auth", formAnswers.quickFacts.visaStatus],
+                              ["salary", "Salary Expectation", formAnswers.quickFacts.salaryExpectation],
+                              ["phone", "Phone", formAnswers.quickFacts.phone],
+                            ] as const
+                          ).map(([key, label, value]) => (
+                            <div key={key} className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
+                              <div className="truncate mr-2">
+                                <span className="text-slate-400 block text-xs font-bold">{label}</span>
+                                <span className={value ? "font-semibold text-slate-800" : "text-amber-800"}>
+                                  {value || "Not answered yet. Add it in Profile."}
+                                </span>
+                              </div>
+                              {value && (
+                                <button
+                                  type="button"
+                                  onClick={() => copyField(value, key)}
+                                  className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
+                                >
+                                  {copiedField === key ? "Copied!" : "Copy"}
+                                </button>
+                              )}
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => copyField(formAnswers.quickFacts.noticePeriod, "notice")}
-                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
-                            >
-                              {copiedField === "notice" ? "Copied!" : "Copy"}
-                            </button>
-                          </div>
-
-                          <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
-                            <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-xs font-bold">Visa / Work Auth</span>
-                              <span className="font-semibold text-slate-800">{formAnswers.quickFacts.visaStatus}</span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => copyField(formAnswers.quickFacts.visaStatus, "visa")}
-                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
-                            >
-                              {copiedField === "visa" ? "Copied!" : "Copy"}
-                            </button>
-                          </div>
-
-                          <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
-                            <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-xs font-bold">Salary Expectation</span>
-                              <span className="font-semibold text-slate-800">{formAnswers.quickFacts.salaryExpectation}</span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => copyField(formAnswers.quickFacts.salaryExpectation, "salary")}
-                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
-                            >
-                              {copiedField === "salary" ? "Copied!" : "Copy"}
-                            </button>
-                          </div>
-
-                          <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
-                            <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-xs font-bold">Phone</span>
-                              <span className="font-semibold text-slate-800">{formAnswers.quickFacts.phone || "On Profile"}</span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => copyField(formAnswers.quickFacts.phone, "phone")}
-                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
-                            >
-                              {copiedField === "phone" ? "Copied!" : "Copy"}
-                            </button>
-                          </div>
+                          ))}
                         </div>
                       </div>
                     </div>

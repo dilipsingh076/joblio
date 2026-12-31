@@ -131,9 +131,17 @@ const TOPICS: Topic[] = [
  * the difference matters — `npm run bundle:functions` refused to flatten the send function while they
  * shared a name, because inlining would have made one silently shadow the other.
  */
-function claimSentences(text: string): string[] {
+export function claimSentences(text: string): string[] {
   // A full stop ends a sentence only before a space: "React.js" must not cut a claim in half.
   return text.replace(/\s+/g, " ").match(/(?:[^.!?]|[.!?](?=[^\s.!?]))+[.!?]*/g) ?? [text];
+}
+
+/** The same, but a greeting, a list item or a sign-off never runs into the sentence beside it. */
+export function letterSentences(letter: string): string[] {
+  return letter
+    .split(/\n\s*\n|\n(?=\s*[-*•])/)
+    .filter((paragraph) => paragraph.trim())
+    .flatMap(claimSentences);
 }
 
 export interface UnsupportedClaim {
@@ -264,6 +272,7 @@ export function unknownTopicsRule(answers: string): string | undefined {
 /* ─────────────────── a technology the CV does not mention ─────────────────── */
 
 import { KNOWN_SKILLS } from "./enhance.js";
+import { jobSkillsIn, specialistMentions } from "./match.js";
 
 /**
  * The most serious thing a letter can get wrong, and the one this file did not check.
@@ -319,6 +328,8 @@ const QUOTING_THE_ROLE = [
 export interface FabricatedSkill {
   /** The technology named in the letter and absent from the CV. */
   skill: string;
+  /** The same, as the letter spells it. */
+  written: string;
   /** The sentence it appeared in, so the user can see exactly what was written. */
   sentence: string;
 }
@@ -377,6 +388,40 @@ const CONCEDES_THE_GAP = [
  */
 const HEADER_LINE = /^\s*(?:to|from|subject|cc|bcc|reply-to|attachments?|date)\s*:/i;
 
+/** Wanting, not having: "I would love to work with Go", "keen to learn Rust". */
+const WANTS =
+  /\b(?:learn(?:ing)?|(?:would|'d|to) (?:love|like)|love to|excited|eager|keen|interested|interest in|look(?:ing)? forward|hope|curious|drawn|admire|impressed|appl(?:y|ying))\b/i;
+
+/** "I have not used Go", "not Rails", "without iOS experience". "Not only React" is still a claim. */
+const DENIES = /(?:\b(?:not(?! only)|never|without|no|nor|neither)\b|n['’]t\b)[^,;:]*$/i;
+
+/** "your focus on …", "your need for …": what follows is the employer's. */
+const THE_EMPLOYERS = /\byour\s+(?:[\w-]+\s+){0,2}(?:on|in|of|with|for)\s+$/i;
+
+/** "Built…", "Led…", "Reduced…": a sentence with no "I" that is still about the writer. */
+const OPENS_WITH_A_DEED = /^\W*(?:[A-Z][a-z]+ed|Led|Built|Wrote|Ran|Grew|Cut|Drove|Made)\b/;
+
+/**
+ * Whether the words at `index` are said about the writer.
+ *
+ * The nearest pronoun before them decides. "I built services in Rust, which your team needs" is a claim;
+ * "I saw that you use Kubernetes" and "with your focus on Rust, I bring…" are about the employer.
+ */
+export function saidOfWriter(sentence: string, index: number): boolean {
+  const before = sentence.slice(0, index);
+  const mine = Math.max(...[...before.matchAll(/\b(?:I|my|me|mine)\b/gi)].map((m) => m.index), -1);
+  const yours = Math.max(...[...before.matchAll(/\b(?:you|your|yours|the (?:role|position|post|company|team))\b/gi)].map((m) => m.index), -1);
+  if (yours > mine || DENIES.test(before)) return false;
+  if (mine === -1) return OPENS_WITH_A_DEED.test(sentence) || /\b(?:I|I've) (?:use|have used|know|work with)\b/.test(sentence.slice(index));
+  return !WANTS.test(before.slice(mine));
+}
+
+/** Skill names that are also ordinary words. They count only when written as a name: "Go", not "go". */
+const ORDINARY_WORDS = new Set([
+  "go", "rest", "express", "solid", "less", "bun", "spark", "swift", "dart", "helm", "flask", "expo", "node", "react",
+  "sentry", "graphite", "apache", "spring", "ruby", "rust", "rails", "accessibility", "agile", "lambda", "looker", "vue",
+]);
+
 export function findFabricatedSkills(letter: string, cv: string, company?: string): FabricatedSkill[] {
   const body = letter
     .split("\n")
@@ -384,6 +429,7 @@ export function findFabricatedSkills(letter: string, cv: string, company?: strin
     .join("\n");
   const cvText = cv.toLowerCase();
   const cvTight = normaliseForComparison(cv);
+  const cvSkills = jobSkillsIn(cv);
   const found: FabricatedSkill[] = [];
   const seen = new Set<string>();
 
@@ -396,12 +442,24 @@ export function findFabricatedSkills(letter: string, cv: string, company?: strin
    */
   const employer = company ? normaliseForComparison(company) : "";
 
-  for (const sentence of claimSentences(body)) {
+  for (const sentence of letterSentences(body)) {
     if (QUOTING_THE_ROLE.some((pattern) => pattern.test(sentence))) continue;
     if (CONCEDES_THE_GAP.some((pattern) => pattern.test(sentence))) continue;
-    if (!CLAIMS_ABILITY.some((pattern) => pattern.test(sentence))) continue;
+    const claimsAbility = CLAIMS_ABILITY.some((pattern) => pattern.test(sentence));
 
-    const low = sentence.toLowerCase();
+    const add = (skill: string, written: string) => {
+      if (seen.has(skill)) return;
+      seen.add(skill);
+      found.push({ skill, written, sentence: sentence.trim() });
+    };
+
+    for (const mention of specialistMentions(sentence)) {
+      if (cvSkills.has(mention.name) || (employer && employer.includes(normaliseForComparison(mention.name)))) continue;
+      const before = sentence.slice(0, mention.index);
+      if (DENIES.test(before) || THE_EMPLOYERS.test(before)) continue;
+      if (claimsAbility || saidOfWriter(sentence, mention.index)) add(mention.name.toLowerCase(), mention.written);
+    }
+
     for (const skill of KNOWN_SKILLS) {
       if (seen.has(skill)) continue;
 
@@ -410,18 +468,26 @@ export function findFabricatedSkills(letter: string, cv: string, company?: strin
 
       /**
        * Whole words, or short names match inside longer ones — "go" inside "going", "ai" inside
-       * "retail". Both of those have caused a wrong match elsewhere in this codebase.
+       * "retail". Both of those have caused a wrong match elsewhere in this codebase. A full stop is
+       * part of a name only when more follows it: "Next.js", but "…in Rust and Kubernetes."
        */
       const escaped = skill.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const boundary = new RegExp(`(?:^|[^a-z0-9+#.])${escaped}(?:$|[^a-z0-9+#.])`, "i");
-
-      if (!boundary.test(low)) continue;
-      if (boundary.test(cvText)) continue;
+      const boundary = new RegExp(`(?<![a-z0-9+#.])${escaped}(?![a-z0-9+#]|\\.[a-z0-9])`, "gi");
+      const uses = [...sentence.matchAll(boundary)].filter((hit) => {
+        if (ORDINARY_WORDS.has(skill) && !(/^[A-Z]/.test(hit[0]) && hit.index > 0)) return false;
+        const before = sentence.slice(0, hit.index);
+        return !DENIES.test(before) && !THE_EMPLOYERS.test(before);
+      });
+      if (uses.length === 0) continue;
+      if (!claimsAbility && !uses.some((hit) => saidOfWriter(sentence, hit.index))) continue;
+      if (cvText.search(boundary) !== -1) continue;
       // And again with separators collapsed, so a hyphen is not the difference between fine and false.
       if (tight.length >= 4 && cvTight.includes(tight)) continue;
+      // The same skill under another name: the CV says "Mongo DB", the letter "MongoDB".
+      const canonical = [...jobSkillsIn(skill)];
+      if (canonical.length > 0 && canonical.every((name) => cvSkills.has(name))) continue;
 
-      seen.add(skill);
-      found.push({ skill, sentence: sentence.trim() });
+      add(skill, uses[0]![0]);
     }
   }
 

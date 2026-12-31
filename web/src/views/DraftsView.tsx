@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { filterCompanyJobs, matchesCompanyServices, rankCompanyJobs } from "@shared/relevance";
-import { MAX_DRAFT_BATCH_SIZE, api, type Job, type Health } from "../api";
+import { MAX_DRAFT_BATCH_SIZE, api, matchText, type Job, type Health } from "../api";
 import { useToast } from "../components/Toast";
 import {
   BulkDraftProgress,
@@ -421,7 +421,7 @@ export function DraftsView({
                 </Badge>
               </div>
               <p className="truncate text-xs text-slate-600">
-                {[isCompany && !job.role ? "" : job.company, job.location, job.fit && `${job.fit.score}% match`].filter(Boolean).join(" · ")}
+                {[isCompany && !job.role ? "" : job.company, job.location, job.fit && (job.fit.skillsUnknown ? matchText(job.fit) : `${job.fit.score}% match`)].filter(Boolean).join(" · ")}
               </p>
               {job.contactEmail && <p className="truncate text-xs text-slate-500">{job.contactEmail}</p>}
               {isCompany && job.relevance && (job.relevance.services.length > 0 || job.relevance.industries.length > 0 || (!job.relevance.relevant && job.kind !== "lead")) && (

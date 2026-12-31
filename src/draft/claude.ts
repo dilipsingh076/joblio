@@ -8,10 +8,12 @@ import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 // The SDK's zod helper is built against zod v4; import the matching subpath so
 // the schema types line up (zod >=3.25 ships v4 under `zod/v4`).
 import * as z from "zod/v4";
+import { cvRecord } from "../cvdata.js";
 import { loadProfile, type Profile } from "../profile.js";
 import type { Draft, JobRecord } from "../types.js";
 import {
   answeredFacts,
+  findCvClaim,
   findExperienceMismatch,
   findUnsupportedClaim,
   unknownTopicsRule,
@@ -214,6 +216,7 @@ async function callOnce(
   answers: string,
   cv: string,
   senderName: string,
+  years: number | undefined,
   profileId: string,
 ): Promise<Draft> {
   assertAiQuota(profileId);
@@ -278,6 +281,9 @@ async function callOnce(
     );
   }
 
+  const invented = findCvClaim(`${parsed.emailBody}\n\n${parsed.coverLetter}`, { text: cv, years, answers }, job);
+  if (invented) throw new ClaudeDraftError(`Claimed ${invented}`, { retryable: true });
+
   const usage = response.usage;
   const polished = polishEmailBody(parsed.emailBody, {
     greetingName: job.contactName?.trim() || "Hiring Team",
@@ -308,7 +314,9 @@ export async function draftWithClaude(
   if (disabledReason) throw new ClaudeDraftError(disabledReason);
 
   const loaded = await loadProfile(profileId);
-  const profile = { ...loaded, answers: answersForJob(loaded.answers, `${job.location ?? ""} ${job.role} ${job.raw ?? ""}`) };
+  const record = await cvRecord(profileId);
+  const answers = answersForJob(loaded.answers, `${job.location ?? ""} ${job.role} ${job.raw ?? ""}`);
+  const profile = { ...loaded, answers, cv: record.text };
   const system = buildSystemPrompt(profile);
 
   const maxAttempts = 3;
@@ -316,7 +324,7 @@ export async function draftWithClaude(
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await callOnce(system, job, profile.answers, profile.cv, profile.sender.name, profileId);
+      return await callOnce(system, job, profile.answers, profile.cv, profile.sender.name, record.years, profileId);
     } catch (error) {
       if (error instanceof AiQuotaError) throw error;
       lastError = error;

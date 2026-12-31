@@ -4,6 +4,7 @@ import {
   DEFAULT_PROFILE_ID,
   TRACKING_FIELDS,
   database,
+  mergeJobCore,
   mergeJobRecord,
   putApplication,
   putJobCore,
@@ -460,17 +461,7 @@ export async function upsertMany(
         continue;
       }
 
-      const merged: Record<string, unknown> = { ...existing };
-      let changed = false;
-      for (const [key, value] of Object.entries(incomingCore)) {
-        // Never let an ingest clobber addedAt, ownership, or overwrite known fields.
-        if (key === "addedAt" || key === "ownerProfileId" || TRACKING_FIELD_SET.has(key)) continue;
-        if (value === undefined || value === "") continue;
-        if (merged[key] === undefined || merged[key] === "") {
-          merged[key] = value;
-          changed = true;
-        }
-      }
+      const { merged, changed } = mergeJobCore(existing, incomingCore);
       if (changed) {
         putJobCore(db, merged);
       }

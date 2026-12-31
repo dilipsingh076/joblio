@@ -6,13 +6,15 @@ import { database } from "./db.js";
 import { checkAddress } from "./emailcheck.js";
 import { extractEmails } from "./email-extract.js";
 import { listProfiles } from "./profiles.js";
+import { SAVED_TEXT_LIMIT, toText } from "./sources/types.js";
 import * as store from "./store.js";
 import type { JobRecord } from "./types.js";
 
 /**
  * Checks jobs' apply links and removes dead or repeatedly blocked postings.
  *
- * - Alive (2xx/3xx after redirects): resets `linkFailures` to 0 and records `linkCheckedAt`.
+ * - Alive (2xx/3xx after redirects): resets `linkFailures` to 0 and records `linkCheckedAt`. A job saved with
+ *   only a feed's summary also gets the full description from the page just loaded.
  * - DEAD (404/410 or DNS ENOTFOUND, confirmed by a second probe after ~2.5 s): removed immediately
  *   across both profiles (remembered so it is not re-fetched).
  * - BLOCKED (401/403/429/451/5xx, 999, timeout or connection error after the same retry): adds one
@@ -201,6 +203,28 @@ async function pickEmail(body: string, company: string): Promise<string | undefi
   return undefined;
 }
 
+/** Shorter than this, a saved post is a feed's summary: too little to match skills or years on. */
+const SUMMARY_LENGTH = 600;
+
+/** The description in a page's own JobPosting data, when the page is about exactly one job. */
+export function postingDescription(body: string): string | undefined {
+  const postings: string[] = [];
+  for (const [, json] of body.matchAll(/<script[^>]*application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
+    let data: unknown;
+    try {
+      data = JSON.parse(json!);
+    } catch {
+      continue;
+    }
+    const graph = (data as { "@graph"?: unknown } | null)?.["@graph"];
+    for (const node of Array.isArray(data) ? data : Array.isArray(graph) ? graph : [data]) {
+      const { "@type": type, description } = (node ?? {}) as { "@type"?: unknown; description?: unknown };
+      if (type === "JobPosting" && typeof description === "string") postings.push(description);
+    }
+  }
+  return postings.length === 1 ? toText(postings[0]!).slice(0, SAVED_TEXT_LIMIT) : undefined;
+}
+
 function protectedJobIds(): Set<string> {
   const db = database();
   const rows = db
@@ -302,7 +326,13 @@ export async function runLinkCheck(options: LinkCheckOptions = {}): Promise<Link
 
           if (result.verdict === "alive") {
             if (apply) {
-              await store.update(job.id, { linkCheckedAt: nowIso, linkFailures: 0 }, entry.profile);
+              const saved = job.raw?.length ?? 0;
+              const full = saved < SUMMARY_LENGTH && result.body ? postingDescription(result.body) : undefined;
+              await store.update(
+                job.id,
+                { linkCheckedAt: nowIso, linkFailures: 0, ...(full && full.length > saved ? { raw: full } : {}) },
+                entry.profile,
+              );
             }
           } else if (removableDead) {
             toRemoveIds.push(job.id);

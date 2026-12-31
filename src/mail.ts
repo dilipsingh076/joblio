@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { checkAddress, describe as describeCheck, type MailCheck } from "./emailcheck.js";
 import { basename } from "node:path";
 import nodemailer, { type Transporter } from "nodemailer";
-import { answersForJob, findExperienceMismatch, findUnsupportedClaim } from "./claims.js";
-import { findFabricatedSkills } from "../shared/claims.js";
+import { answersForJob, describeCvClaim, findCvClaims, findExperienceMismatch, findUnsupportedClaim } from "./claims.js";
+import { cvRecord } from "./cvdata.js";
 import {
   findCompanyUnsupportedClaims,
   formatCompanyClaimErrors,
@@ -396,33 +396,18 @@ export async function prepare(
   if (mismatch) throw new SendError(`draft says ${mismatch}`);
 
   /**
-   * A technology the CV does not mention, claimed as the candidate's own.
+   * Anything about the writer that the CV does not show: a skill, an employer, a degree, a certificate,
+   * a figure. Two real drafts: "My background in Go … suits the role at Stripe", from a CV without Go, and
+   * "my skills in .NET and Angular".
    *
-   * This check existed in `shared/` and in the web app and not here, which is the wrong way round:
-   * this is the path that actually sends, and it can send 206 letters from one command.
-   *
-   * Measured on the 206 drafts on disk, nine were claiming something the CV does not contain. Two of
-   * them are worth quoting, because they are what an unguarded `send --all` would have posted:
-   *
-   *   to Stripe, for a Go role — "My background in Go, as evidenced by my experience with micro
-   *   frontends and REST APIs, suits the role at Stripe."
-   *
-   *   to a GPU algorithms role — "excited to work with C++ as I have extensive experience in
-   *   front-end development using React.js and single-spa-react, which are close equivalents to C++."
-   *
-   * Neither is a phrasing problem. Both are a claim of competence the CV does not support, and the
-   * recruiter reading it knows the CV better than the model that wrote the sentence.
-   *
-   * A refusal, not a warning. The alternative — printing a caution and sending anyway — is the same
-   * as not checking, because the whole point of `--all` is that nobody is reading each one.
+   * A refusal, not a warning: in a bulk run nobody is reading each letter.
    */
-  const fabricated = findFabricatedSkills(draft.emailBody, profile.cv, job.company);
-  if (fabricated.length > 0) {
-    const first = fabricated[0]!;
+  const claims = findCvClaims(draft.emailBody, { ...(await cvRecord(effectiveProfileId)), answers: profile.answers }, job);
+  if (claims.length > 0) {
     throw new SendError(
-      `draft claims ${fabricated.map((item) => item.skill).join(", ")}, which your CV does not ` +
-        `mention:\n      "${first.sentence.replace(/\s+/g, " ").slice(0, 160)}"\n` +
-        `    Redraft it (\`draft --id ${job.id} --force\`), or add the skill to your CV if you do have it.`,
+      `draft claims ${describeCvClaim(claims[0]!)}\n` +
+        (claims.length > 1 ? `    Also: ${claims.slice(1).map((claim) => claim.claim).join(", ")}.\n` : "") +
+        "    Edit the letter or redraft it. If it is true, add it in Profile → Resume & CV.",
     );
   }
 
