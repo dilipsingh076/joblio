@@ -5,45 +5,16 @@
 .env
 .env.local
 
-profile/cv.md
-profile/cv.pdf
-profile/cv.doc
-profile/cv.docx
-profile/answers.md
-profile/sender.json
-profile/preferences.json
-
-data/jobs.json
-data/deleted-jobs.json
-data/autofetch.json
-data/jobs.json.tmp
-data/batches.json
-data/batches.json.tmp
-data/*.bak
-data/sent-addresses.json
-
+# Whole folders, so a new resume, company or backup copy is never picked up by accident.
+profile/*
+data/
 out/
 
-# The examples are the point — they show the shape without the contents.
+# The guide and the examples are the point — they show the shape without the contents.
+!profile/README.md
 !profile/*.example
 !profile/*.example.*
 
 node_modules/
 *.tsbuildinfo
 .DS_Store
-
-# LinkedIn: the session (encrypted cookies), the action log, and saved responses for debugging.
-data/linkedin-session.json
-data/linkedin-log.json
-data/linkedin-debug/
-
-# Contacts uploaded for outreach: other people's names and addresses.
-data/outreach.json
-
-# local data backups
-data/_backup-*/
-
-# the database
-data/joblio.db*
-data/backups/
-data/*.migrated
