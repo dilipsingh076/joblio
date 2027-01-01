@@ -35,11 +35,10 @@ import {
 } from "./company-send.js";
 import {
   applicationBlock,
-  commitReservation,
   dailyLimit,
   dailyLimitReason,
   lastSendEventAt,
-  releaseReservation,
+  deliver,
   reserveSend,
   sentToday,
 } from "./sendguard.js";
@@ -1341,21 +1340,13 @@ async function sendFollowUpItem(
     profileId,
     address: message.to,
     jobId: job.id,
-    skipCooldown: true,
+    purpose: "followup",
   });
   if (!reservation.ok) {
     finishItem(item, "skipped", reservation.reason);
     return "skipped";
   }
-  let messageId: string;
-  try {
-    messageId = await mail.send(message, env, profileId);
-  } catch (error) {
-    releaseReservation(reservation.reservation.id, (error as Error).message);
-    throw error;
-  }
-  commitReservation(reservation.reservation.id);
-  await store.update(job.id, { followUpSentAt: new Date().toISOString(), lastError: undefined }, profileId);
+  const { messageId } = await deliver(reservation.reservation, () => mail.send(message, env, profileId));
   finishItem(item, "sent", `follow-up after ${days} days — ${messageId}`);
   return "sent";
 }
@@ -1512,17 +1503,7 @@ async function sendEmailItem(
       ? { status: "skipped", stopReason: reservation.reason }
       : { status: "skipped" };
   }
-  let messageId: string;
-  try {
-    messageId = await mail.send(message, env, profileId);
-  } catch (error) {
-    releaseReservation(reservation.reservation.id, (error as Error).message);
-    throw error;
-  }
-  const sentAt = new Date().toISOString();
-  // Commits send_events AND updates the shared sent_addresses ledger atomically.
-  commitReservation(reservation.reservation.id, sentAt);
-  await store.update(job.id, { status: "SENT", sentAt, sentFrom: message.account, lastError: undefined }, profileId);
+  const { messageId } = await deliver(reservation.reservation, () => mail.send(message, env, profileId));
   finishItem(item, "sent", messageId);
   return { status: "sent" };
 }

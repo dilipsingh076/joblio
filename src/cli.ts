@@ -27,9 +27,8 @@ import { loadProfile, profileGaps } from "./profile.js";
 import * as registry from "./sources/registry.js";
 import {
   applicationBlock,
-  commitReservation,
   dailyLimitReason,
-  releaseReservation,
+  deliver,
   reserveSend,
 } from "./sendguard.js";
 import * as store from "./store.js";
@@ -552,22 +551,12 @@ async function cmdSend(values: {
     }
 
     try {
-      const messageId = await mail.send(message);
-      const sentAt = new Date().toISOString();
-      commitReservation(reservation.reservation.id, sentAt);
-      await store.update(job.id, {
-        status: "SENT",
-        sentAt,
-        appliedVia: "mail",
-        sentFrom: message.account,
-        lastError: undefined,
-      });
+      const { messageId } = await deliver(reservation.reservation, () => mail.send(message));
       sent++;
       console.log(`${job.id}: sent (${messageId})\n`);
     } catch (error) {
       // Record and continue — one bad address must not abort the batch.
       const reason = (error as Error).message;
-      releaseReservation(reservation.reservation.id, reason);
       await store.update(job.id, { lastError: reason });
       console.error(`${job.id}: send failed — ${reason}\n`);
       continue;

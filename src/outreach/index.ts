@@ -7,7 +7,7 @@ import { DEFAULT_PROFILE_ID } from "../db.js";
 import * as mail from "../mail.js";
 import { defaultMailboxFor, findMailbox } from "../mailboxes.js";
 import { knownDead } from "../emailcheck.js";
-import { commitReservation, dailyLimit, releaseReservation, reserveSend, sentToday } from "../sendguard.js";
+import { dailyLimit, deliver, reserveSend, sentToday } from "../sendguard.js";
 import { dataDirFor } from "../paths.js";
 import { loadProfile } from "../profile.js";
 import * as store from "../store.js";
@@ -279,19 +279,13 @@ async function work(
               mailboxId: prepared.account,
               profileId,
               address: prepared.to,
+              purpose: "outreach",
               limit: dailyLimit(process.env, prepared.account),
             });
             if (!reservation.ok) {
               await mark(contact.email, { status: "skipped", detail: reservation.reason }, profileId);
             } else {
-              try {
-                await mail.send(prepared, process.env, profileId);
-              } catch (error) {
-                releaseReservation(reservation.reservation.id, (error as Error).message);
-                throw error;
-              }
-              const sentAt = new Date().toISOString();
-              commitReservation(reservation.reservation.id, sentAt);
+              const { sentAt } = await deliver(reservation.reservation, () => mail.send(prepared, process.env, profileId));
               sent = true;
               await mark(contact.email, { status: "sent", sentAt }, profileId);
             }

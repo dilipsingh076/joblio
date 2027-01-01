@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cvDetails, cvRecord, saveCvEdits } from "../src/cvdata.js";
+import { cvChangedSince, cvDetails, cvRecord, cvVersion, saveCvEdits } from "../src/cvdata.js";
 import { database } from "../src/db.js";
 import { generateFormAnswers } from "../src/draft/formanswers.js";
 import { draftFromFacts } from "../src/draft/factual.js";
+import { draftJob } from "../src/draft/index.js";
 import { rankAll } from "../src/fit.js";
-import { postingDescription, runLinkCheck } from "../src/linkcheck.js";
+import { fillShortDescriptions, postingDescription, runLinkCheck } from "../src/linkcheck.js";
 import { loadProfile } from "../src/profile.js";
 import { addResume, removeResume } from "../src/resumes.js";
 import { FEED_SPECS } from "../src/sources/feeds.js";
@@ -72,8 +73,12 @@ test("corrections change the record, the text letters are checked against, and n
   assert.equal(applyEdits(CV, readCv(CV)).text, CV);
 });
 
+/** The CV as someone would upload it: plain text with capital headings. */
+const upload = () =>
+  addResume("cv.txt", Buffer.from(CV.replace(/^#+ |\*\*/gm, "").replace(/^(Skills|Experience|Education)$/gm, (s) => s.toUpperCase())));
+
 test("the CV record is stored, corrections survive a changed CV, and go with the resume", async () => {
-  const { entry } = await addResume("cv.txt", Buffer.from(CV.replace(/^#+ |\*\*/gm, "").replace(/^(Skills|Experience|Education)$/gm, (s) => s.toUpperCase())));
+  const { entry } = await upload();
   const read = await cvDetails(entry.id);
   assert.ok(read.record.skills.some((skill) => skill.name === "React"));
 
@@ -217,4 +222,48 @@ test("the link check fills in a summary from the page it already loads", async (
     fetchPage: async () => ({ status: 200, contentType: "text/html", body: page(1) }),
   });
   assert.equal((await store.get("l1"))?.raw, full.trim());
+});
+
+test("a letter knows when the CV it was written from has changed", async () => {
+  const { entry } = await upload();
+  const { draft } = await draftJob(job({ id: "cv-changed", raw: "We need React." }), { force: true });
+  const current = async () => ({ version: cvVersion(await cvRecord()), resumeId: (await loadProfile()).resumeId });
+  assert.equal(cvChangedSince(draft, await current()), false);
+  await saveCvEdits(entry.id, { skills: { added: ["Docker"] } });
+  assert.equal(cvChangedSince(draft, await current()), true);
+  await saveCvEdits(entry.id, {});
+  assert.equal(cvChangedSince(draft, await current()), false, "undoing the correction settles it");
+
+  // A letter from before versions were kept: only a different resume is known to be a change.
+  assert.equal(cvChangedSince({ resumeId: draft.resumeId }, await current()), false);
+  assert.equal(cvChangedSince({ resumeId: "older" }, await current()), true);
+  assert.equal(cvChangedSince({}, await current()), false);
+  await removeResume(entry.id);
+});
+
+test("short posts are filled in one run, and a site that refuses is left alone", async () => {
+  const full = `${"Build things with React. ".repeat(40)}`.trim();
+  const body = `<script type="application/ld+json">${JSON.stringify({ "@type": "JobPosting", description: full })}</script>`;
+  const at = new Date().toISOString();
+  const short = (id: string, host: string, over: Partial<JobRecord> = {}) =>
+    job({ id, company: id, raw: "Two lines.", applyUrl: `https://${host}/${id}`, linkCheckedAt: at, ...over });
+  await store.upsertMany([
+    short("fill-1", "open.example"),
+    short("fill-gone", "open.example"),
+    short("fill-long", "open.example", { raw: full }),
+    ...[1, 2, 3, 4, 5].map((n) => short(`fill-no-${n}`, "refuses.example")),
+  ]);
+  const asked: string[] = [];
+  const result = await fillShortDescriptions({
+    delayMs: 0,
+    fetchPage: async (url) => {
+      asked.push(url);
+      if (url.includes("refuses")) return { status: 429 };
+      return url.includes("gone") ? { status: 404 } : { status: 200, contentType: "text/html", body };
+    },
+  });
+  assert.deepEqual([result.filled, asked.filter((url) => url.includes("refuses")).length], [1, 3]);
+  assert.equal(asked.some((url) => url.includes("fill-long")), false);
+  assert.equal((await store.get("fill-1"))?.raw, full);
+  assert.equal((await store.get("fill-gone"))?.raw, "Two lines.", "a dead page is for the link check to judge");
 });

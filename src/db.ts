@@ -44,6 +44,21 @@ export const TRACKING_FIELDS = [
 
 const TRACKING_FIELD_SET = new Set<string>(TRACKING_FIELDS);
 
+/**
+ * Fields of a shared job that a person can correct. The correction is kept as `edits` in that profile's
+ * `applications` row, so one profile's notes or new title never show up for anyone else.
+ */
+export const EDITABLE_JOB_FIELDS = [
+  "kind",
+  "company",
+  "role",
+  "contactName",
+  "contactPhone",
+  "location",
+  "notes",
+  "applyUrl",
+] as const satisfies readonly (keyof JobRecord)[];
+
 const open = new Map<string, DatabaseSync>();
 
 const SCHEMA = `
@@ -79,7 +94,8 @@ const SEND_SAFETY_SCHEMA = `
     status TEXT NOT NULL CHECK (status IN ('reserved', 'sent', 'failed')),
     error TEXT,
     created_at TEXT NOT NULL,
-    sent_at TEXT
+    sent_at TEXT,
+    purpose TEXT
   );
   CREATE INDEX IF NOT EXISTS send_events_mailbox_day ON send_events(mailbox_id, day, status);
   CREATE INDEX IF NOT EXISTS send_events_address_status ON send_events(address, status);
@@ -215,20 +231,32 @@ export function splitJobRecord(record: Record<string, unknown>): {
   return { job, tracking };
 }
 
-/** Rebuilds a JobRecord from its `jobs.data` JSON and optional `applications` row. */
+/**
+ * Rebuilds a JobRecord from its `jobs.data` JSON and optional `applications` row.
+ * `withEdits: false` leaves out the profile's own corrections and gives the job as everyone shares it.
+ */
 export function mergeJobRecord(
   jobData: string,
   appStatus: string | null,
   appData: string | null,
+  withEdits = true,
 ): JobRecord {
   const base = JSON.parse(jobData) as Record<string, unknown>;
-  const app = appData ? (JSON.parse(appData) as Record<string, unknown>) : {};
+  const { edits, ...app } = (appData ? JSON.parse(appData) : {}) as Record<string, unknown> & {
+    edits?: Record<string, unknown>;
+  };
   const status = (appStatus ?? app.status ?? base.status ?? "NEW") as Status;
   const merged: Record<string, unknown> = { ...base, ...app, id: base.id, status };
   if (typeof app.contactEmailOverride === "string") {
     const override = app.contactEmailOverride.trim();
     if (override) merged.contactEmail = override;
     else delete merged.contactEmail;
+  }
+  if (withEdits) {
+    for (const [field, value] of Object.entries(edits ?? {})) {
+      if (value === null) delete merged[field]; // Cleared by this profile.
+      else merged[field] = value;
+    }
   }
   return merged as unknown as JobRecord;
 }
@@ -403,6 +431,14 @@ export function migrateMailboxes(db: DatabaseSync): void {
   }
 }
 
+/** Ensures `send_events` exists and says what each mail was for. Safe to re-run. */
+export function migrateSendEvents(db: DatabaseSync): void {
+  db.exec(SEND_SAFETY_SCHEMA);
+  if (!db.prepare("PRAGMA table_info(send_events)").all().some((col) => col.name === "purpose")) {
+    db.exec("ALTER TABLE send_events ADD COLUMN purpose TEXT");
+  }
+}
+
 /** Ensures `ai_usage` exists. Safe to re-run. */
 export function migrateAiUsage(db: DatabaseSync): void {
   db.exec(AI_USAGE_SCHEMA);
@@ -458,7 +494,7 @@ export function database(): DatabaseSync {
     // Ensures already-migrated Phase 1 databases gain removed_sources, Phase 5 safety tables,
     // hosted auth tables, encrypted per-profile mailboxes, and AI usage tracking without re-running migrateProfiles.
     db.exec(REMOVED_SOURCES_SCHEMA);
-    db.exec(SEND_SAFETY_SCHEMA);
+    migrateSendEvents(db);
     migrateAuth(db);
     migrateMailboxes(db);
     migrateAiUsage(db);

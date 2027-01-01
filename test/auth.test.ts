@@ -410,6 +410,30 @@ test("hosted HTTP mode enforces auth, Origin checks, and strict per-user profile
   assert.equal((await store.get("shared-role", profileA))?.status, "DRAFTED");
   assert.equal((await store.get("shared-role", profileB))?.status, "REJECTED");
 
+  // What A corrects on a shared job is A's alone, and saving the pipeline back edits nothing.
+  const asA = { cookie: cookieA, origin: "https://app.example.com" };
+  const asB = { cookie: cookieB, origin: "https://app.example.com" };
+  const edit = { notes: "asked for 40 LPA", role: "Lead Engineer", applyUrl: "https://mine.example/apply" };
+  assert.equal((await callHttp({ method: "PATCH", url: "/api/jobs/shared-role", headers: asA, body: edit })).status, 200);
+  await callHttp({ method: "POST", url: "/api/jobs/shared-role/pipeline", headers: asA, body: { nextAction: "Call" } });
+  const editedA = await store.get("shared-role", profileA);
+  const seenByB = await store.get("shared-role", profileB);
+  assert.deepEqual([editedA?.notes, editedA?.role, editedA?.applyUrl, editedA?.nextAction], [edit.notes, edit.role, edit.applyUrl, "Call"]);
+  assert.deepEqual([seenByB?.notes, seenByB?.role, seenByB?.applyUrl], [undefined, "Engineer", undefined]);
+
+  // A job added or pasted by hand belongs to the person who added it, even when two people add the same one.
+  const byHand = { company: "Quiet Co", role: "Designer", notes: "referred by a friend" };
+  const addedA = await callHttp({ method: "POST", url: "/api/jobs", headers: asA, body: byHand });
+  const addedB = await callHttp({ method: "POST", url: "/api/jobs", headers: asB, body: { ...byHand, notes: "saw a poster" } });
+  assert.deepEqual([addedA.status, addedB.status], [200, 200]);
+  const pasted = "Company: Hidden Ltd\nRole: Tester\nEmail: jobs@hidden.example";
+  assert.equal((await callHttp({ method: "POST", url: "/api/ingest", headers: asA, body: { text: pasted, dryRun: false } })).status, 200);
+  const notesOf = async (id: string) => (await store.load(id)).filter((j) => j.company === "Quiet Co").map((j) => j.notes);
+  assert.deepEqual(await notesOf(profileA), ["referred by a friend"]);
+  assert.deepEqual(await notesOf(profileB), ["saw a poster"]);
+  assert.equal((await store.load(profileA)).some((j) => j.company === "Hidden Ltd"), true);
+  assert.equal((await store.load(profileB)).some((j) => j.company === "Hidden Ltd"), false);
+
   // User A requesting user B's profile id gets 404 (never 403).
   const crossProfileJobs = await callHttp({
     method: "GET",

@@ -2,6 +2,7 @@ import { rm } from "node:fs/promises";
 import type { DatabaseSync } from "node:sqlite";
 import {
   DEFAULT_PROFILE_ID,
+  EDITABLE_JOB_FIELDS,
   TRACKING_FIELDS,
   database,
   mergeJobCore,
@@ -20,11 +21,20 @@ import { effectiveJobKind, type JobRecord, type Status } from "./types.js";
  * The only module that reads or writes jobs. They live in SQLite (see db.ts);
  * drafts stay as files under out/<id>/.
  *
- * Job fields stay in `jobs`; per-profile tracking fields live in `applications`
+ * Job fields stay in `jobs`; per-profile tracking fields and corrections live in `applications`
  * and per-profile deletions live in `hidden_jobs`.
  */
 
 const TRACKING_FIELD_SET = new Set<string>(TRACKING_FIELDS);
+const EDITABLE_FIELD_SET = new Set<string>(EDITABLE_JOB_FIELDS);
+
+/**
+ * True for a source that reads one person's own mailbox or browser: what it finds is not a public listing.
+ * Listings carry the site after a colon, e.g. "alerts:indeed" or "imported:linkedin".
+ */
+export function isPersonalSource(source: string | undefined): boolean {
+  return /^(?:alerts|imported|linkedin)(?::|$)/.test(source ?? "");
+}
 
 const SELECT_FOR_PROFILE = `
   SELECT j.data AS job_data, a.status AS app_status, a.data AS app_data
@@ -45,12 +55,13 @@ function enrichContactEmail(job: JobRecord): JobRecord {
   return recovered ? { ...job, contactEmail: recovered } : job;
 }
 
-const toJob = (row: Record<string, unknown>): JobRecord =>
+const toJob = (row: Record<string, unknown>, withEdits = true): JobRecord =>
   enrichContactEmail(
     mergeJobRecord(
       row.job_data as string,
       (row.app_status as string | null) ?? null,
       (row.app_data as string | null) ?? null,
+      withEdits,
     ),
   );
 
@@ -72,13 +83,20 @@ function isVisibleToProfile(
   return true;
 }
 
-export async function load(profileId = DEFAULT_PROFILE_ID): Promise<JobRecord[]> {
+/**
+ * `shared: true` leaves out the profile's own corrections. Work done once for everybody (the link check, the
+ * company lookup) must use it: a link one person typed must not decide whether the job stays for the rest.
+ */
+export async function load(
+  profileId = DEFAULT_PROFILE_ID,
+  options: { shared?: boolean } = {},
+): Promise<JobRecord[]> {
   const db = database();
   const profile = assertProfileInDb(db, profileId);
   return db
     .prepare(`${SELECT_FOR_PROFILE} ORDER BY j.rowid`)
     .all(profileId, profileId)
-    .map(toJob)
+    .map((row) => toJob(row, !options.shared))
     .filter((job) => isVisibleToProfile(job, profile));
 }
 
@@ -103,7 +121,7 @@ export async function query(
   return db
     .prepare(`${SELECT_FOR_PROFILE} AND COALESCE(a.status, 'NEW') = ? ORDER BY j.rowid`)
     .all(profileId, profileId, filter.status)
-    .map(toJob)
+    .map((row) => toJob(row))
     .filter((job) => isVisibleToProfile(job, profile));
 }
 
@@ -137,15 +155,21 @@ export async function update(
     const nextCore: Record<string, unknown> = { ...coreBase };
     const nextTracking: Record<string, unknown> = { ...appBase };
 
-    // On shared jobs (not owned exclusively by this profile), keep contactEmail edits
+    // On shared jobs (not owned exclusively by this profile), keep contactEmail and other edits
     // scoped to this profile's `applications` row so one profile never surprises another.
+    const shared = existing.ownerProfileId !== profileId;
+    const edits = { ...(appBase.edits as Record<string, unknown> | undefined) };
     const effectivePatch: Record<string, unknown> = { ...patch };
-    if ("contactEmail" in effectivePatch && existing.ownerProfileId !== profileId) {
+    const shownEmail = enrichContactEmail(existing).contactEmail;
+    if (shared && "contactEmail" in effectivePatch && effectivePatch.contactEmail === shownEmail) {
+      delete effectivePatch.contactEmail; // Unchanged: a caller that saves the whole record back edits nothing.
+    }
+    if ("contactEmail" in effectivePatch && shared) {
       const rawEmail = effectivePatch.contactEmail;
       effectivePatch.contactEmailOverride =
         typeof rawEmail === "string" ? rawEmail.trim() : "";
       delete effectivePatch.contactEmail;
-    } else if ("contactEmail" in effectivePatch && existing.ownerProfileId === profileId) {
+    } else if ("contactEmail" in effectivePatch) {
       effectivePatch.contactEmailOverride = undefined;
     }
 
@@ -153,7 +177,12 @@ export async function update(
     let touchesTracking = !row.app_data;
     for (const [key, value] of Object.entries(effectivePatch)) {
       if (key === "id" || key === "ownerProfileId") continue;
-      if (TRACKING_FIELD_SET.has(key)) {
+      if (shared && EDITABLE_FIELD_SET.has(key)) {
+        // Back to what everyone sees: nothing to keep, and later corrections to the job show again.
+        if (value === coreBase[key] || (!value && !coreBase[key])) delete edits[key];
+        else edits[key] = value ?? null;
+        touchesTracking = true;
+      } else if (TRACKING_FIELD_SET.has(key)) {
         touchesTracking = true;
         if (value === undefined) delete nextTracking[key];
         else nextTracking[key] = value;
@@ -163,6 +192,9 @@ export async function update(
         else nextCore[key] = value;
       }
     }
+
+    if (Object.keys(edits).length > 0) nextTracking.edits = edits;
+    else delete nextTracking.edits;
 
     nextCore.id = existing.id;
     if (existing.ownerProfileId === undefined) delete nextCore.ownerProfileId;
@@ -244,7 +276,9 @@ export async function remove(
       db.prepare("DELETE FROM applications WHERE profile_id = ? AND job_id = ?").run(profileId, id);
       // Explicit removal overrides any earlier removeBySource marker so it stays hidden.
       db.prepare("DELETE FROM removed_sources WHERE profile_id = ? AND job_id = ?").run(profileId, id);
-      if (options.remember !== false && !existingData?.ownerProfileId) {
+      // An owned job from an alert or import is found again by the next fetch, so it is remembered too.
+      const foundAgain = !existingData?.ownerProfileId || isPersonalSource(existingData.source);
+      if (options.remember !== false && foundAgain) {
         db.prepare("INSERT OR IGNORE INTO hidden_jobs (profile_id, job_id) VALUES (?, ?)").run(profileId, id);
       }
 
@@ -254,7 +288,7 @@ export async function remove(
         (ownedByThisProfile || (onlyDefault && options.remember === false) || allProfilesHideJob(db, id));
       if (shouldDrop) {
         // Keep hidden_jobs/removed_sources for shared jobs so future fetches do not resurrect them.
-        if (ownedByThisProfile) {
+        if (ownedByThisProfile && !foundAgain) {
           db.prepare("DELETE FROM hidden_jobs WHERE profile_id = ? AND job_id = ?").run(profileId, id);
         }
         db.prepare("DELETE FROM jobs WHERE id = ?").run(id);

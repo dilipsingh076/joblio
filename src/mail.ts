@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { checkAddress, describe as describeCheck, type MailCheck } from "./emailcheck.js";
 import { basename } from "node:path";
-import nodemailer, { type Transporter } from "nodemailer";
+import { PassThrough } from "node:stream";
+import nodemailer, { type SendMailOptions, type Transporter } from "nodemailer";
 import { answersForJob, describeCvClaim, findCvClaims, findExperienceMismatch, findUnsupportedClaim } from "./claims.js";
 import { cvRecord } from "./cvdata.js";
 import {
@@ -35,9 +36,12 @@ import { jobLabel, type Draft, type JobRecord } from "./types.js";
 export { findPlaceholder } from "./placeholders.js";
 
 export class SendError extends Error {
-  constructor(message: string, options: { cause?: unknown } = {}) {
+  /** The server had the whole letter but never answered: it may have been delivered. */
+  readonly maybeSent: boolean;
+  constructor(message: string, options: { cause?: unknown; maybeSent?: boolean } = {}) {
     super(message, { cause: options.cause });
     this.name = "SendError";
+    this.maybeSent = options.maybeSent === true;
   }
 }
 
@@ -483,8 +487,44 @@ function getTransporter(
     secure: config.secure,
     auth: { user: config.user, pass: config.pass },
   });
+  // Tells `handOver` when the last byte of a letter has been passed on, which nodemailer's own errors do not say.
+  transporter.use("stream", (letter, done) => {
+    const { onHandedOver } = letter.data as { onHandedOver?: () => void };
+    // The last stream in the chain, and its "end": earlier ones finish into a buffer before the server is even
+    // asked to take a short letter.
+    if (onHandedOver) {
+      letter.message.processFunc((input) => {
+        const last = new PassThrough().once("end", onHandedOver);
+        input.once("error", (error) => last.destroy(error)); // An attachment that cannot be read.
+        return input.pipe(last);
+      });
+    }
+    done();
+  });
   transporters.set(cacheKey, transporter);
   return transporter;
+}
+
+/** Gives one letter to the mail server and returns its message id. */
+async function handOver(transporter: Transporter, letter: SendMailOptions): Promise<string> {
+  let handedOver = false;
+  const onHandedOver = () => {
+    handedOver = true;
+  };
+  try {
+    const info = await withSendSlot(() => transporter.sendMail({ ...letter, onHandedOver } as SendMailOptions));
+    return info.messageId;
+  } catch (error) {
+    const reason = (error as Error).message;
+    // An answer from the server means it refused the letter. Silence after it had all of it means nobody knows.
+    if (handedOver && (error as { responseCode?: number }).responseCode === undefined) {
+      throw new SendError(`the connection dropped after the letter was handed over, so it may have been sent (${reason})`, {
+        cause: error,
+        maybeSent: true,
+      });
+    }
+    throw new SendError(reason, { cause: error });
+  }
 }
 
 /**
@@ -616,21 +656,14 @@ export async function sendCompany(
 
   assertCompanyMessageText(message.subject, message.text, company, facts, job);
 
-  try {
-    const info = await withSendSlot(() =>
-      getTransporter(mailboxId, env, effectiveProfileId).sendMail({
-        replyTo: message.replyTo,
-        from: message.from,
-        to,
-        subject: message.subject,
-        text: message.text,
-        attachments: [],
-      }),
-    );
-    return info.messageId;
-  } catch (error) {
-    throw new SendError((error as Error).message, { cause: error });
-  }
+  return handOver(getTransporter(mailboxId, env, effectiveProfileId), {
+    replyTo: message.replyTo,
+    from: message.from,
+    to,
+    subject: message.subject,
+    text: message.text,
+    attachments: [],
+  });
 }
 
 /** A plain follow-up or reply from a company mailbox (2–5 or db:<id>). No attachments, never mailbox 1. */
@@ -651,21 +684,14 @@ export async function sendCompanyText(
   if (suppressed) throw new SendError(suppressed);
   const name = assertSafeHeaderValue(input.displayName, "company name").replace(/"/g, "");
   const replyTo = mailbox.replyTo;
-  try {
-    const info = await withSendSlot(() =>
-      getTransporter(mailboxId, env, effectiveProfileId).sendMail({
-        from: name ? `"${name}" <${mailboxFrom}>` : mailboxFrom,
-        replyTo: replyTo ? assertSafeAddress(replyTo, "reply-to") : undefined,
-        to,
-        subject: assertSafeHeaderValue(input.subject, "subject"),
-        text: input.text,
-        attachments: [],
-      }),
-    );
-    return info.messageId;
-  } catch (error) {
-    throw new SendError((error as Error).message, { cause: error });
-  }
+  return handOver(getTransporter(mailboxId, env, effectiveProfileId), {
+    from: name ? `"${name}" <${mailboxFrom}>` : mailboxFrom,
+    replyTo: replyTo ? assertSafeAddress(replyTo, "reply-to") : undefined,
+    to,
+    subject: assertSafeHeaderValue(input.subject, "subject"),
+    text: input.text,
+    attachments: [],
+  });
 }
 
 /** Verifies the SMTP credentials without sending anything. */
@@ -728,21 +754,14 @@ export async function send(
       );
     }
   }
-  try {
-    const info = await withSendSlot(() =>
-      getTransporter(message.account, env, effectiveProfileId).sendMail({
-        replyTo: message.replyTo,
-        from: message.from,
-        to: message.to,
-        subject: message.subject,
-        text: message.text,
-        attachments: message.attachments,
-      }),
-    );
-    return info.messageId;
-  } catch (error) {
-    throw new SendError((error as Error).message, { cause: error });
-  }
+  return handOver(getTransporter(message.account, env, effectiveProfileId), {
+    replyTo: message.replyTo,
+    from: message.from,
+    to: message.to,
+    subject: message.subject,
+    text: message.text,
+    attachments: message.attachments,
+  });
 }
 
 export function sendDelaySeconds(env: NodeJS.ProcessEnv = process.env): number {

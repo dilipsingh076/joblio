@@ -59,6 +59,7 @@ export function JobDrawer({
   const [recipientEmailError, setRecipientEmailError] = useState<string | null>(null);
   const [savingRecipientEmail, setSavingRecipientEmail] = useState(false);
   const [markingApplied, setMarkingApplied] = useState(false);
+  const [settlingSend, setSettlingSend] = useState(false);
   const [sendingTest, setSendingTest] = useState(false);
   const [sendingFollowUp, setSendingFollowUp] = useState(false);
   const [loadingAnswers, setLoadingAnswers] = useState(false);
@@ -135,6 +136,7 @@ export function JobDrawer({
     setSending(false);
     setSavingRecipientEmail(false);
     setMarkingApplied(false);
+    setSettlingSend(false);
     setSendingTest(false);
     setSendingFollowUp(false);
     setDeleting(false);
@@ -455,6 +457,23 @@ export function JobDrawer({
       toast((err as Error).message || "Failed to mark as applied", "error");
     } finally {
       if (stillOpen()) setMarkingApplied(false);
+    }
+  };
+
+  const handleSettleSend = async (sent: boolean) => {
+    setSettlingSend(true);
+    try {
+      const res = await api.settleSend(activeJob.id, sent);
+      if (stillOpen()) {
+        setCurrentStatus(res.job.status);
+        setDetail(res);
+      }
+      toast(sent ? "Saved as sent." : "Saved as not sent. You can send it again.", "success");
+      onUpdated();
+    } catch (err) {
+      toast((err as Error).message || "Could not save that", "error");
+    } finally {
+      if (stillOpen()) setSettlingSend(false);
     }
   };
 
@@ -829,6 +848,34 @@ export function JobDrawer({
                 </div>
               )}
 
+              {activeDetail?.maybeSent && (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1 basis-64">
+                    <div className="font-bold">
+                      Did this {activeDetail.maybeSent.purpose === "followup" ? "follow-up" : "mail"} go out?
+                    </div>
+                    <p className="mt-0.5">
+                      Sending to {activeDetail.maybeSent.address} was cut off on{" "}
+                      {new Date(activeDetail.maybeSent.at).toLocaleString()}. Look in your Sent folder. It will not be sent
+                      again until you answer.
+                    </p>
+                  </div>
+                  <div className="flex gap-2">
+                    {([true, false] as const).map((sent) => (
+                      <button
+                        key={String(sent)}
+                        type="button"
+                        onClick={() => void handleSettleSend(sent)}
+                        disabled={settlingSend}
+                        className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-bold disabled:opacity-50 cursor-pointer"
+                      >
+                        {sent ? "Yes, it was sent" : "No, it was not"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Why this match, and the job description to check the letter against */}
               {(job.fit?.reasons?.length || job.raw) && (
                 <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
@@ -929,7 +976,15 @@ export function JobDrawer({
                     </div>
                   )}
 
-                  {activeDetail?.blockedReason && (
+                  {activeDetail?.cvChanged && (
+                    <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                      <span className="font-bold">Your CV changed after this letter was written.</span> Regenerate it to use
+                      the new facts, or press Save Edits to keep this one.
+                    </div>
+                  )}
+
+                  {/* "Did this mail go out?" above already says why, and holds the answer buttons. */}
+                  {activeDetail?.blockedReason && activeDetail.maybeSent?.purpose !== "application" && (
                     <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800 whitespace-pre-wrap">
                       {isCompany ? activeDetail.blockedReason : `This letter cannot be sent yet: ${activeDetail.blockedReason}`}
                     </div>

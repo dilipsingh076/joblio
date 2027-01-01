@@ -6,9 +6,8 @@ import { cooldownUntil } from "./batch.js";
 import { holdReasons } from "../shared/requirements.js";
 import {
   applicationBlock,
-  commitReservation,
   dailyLimitReason,
-  releaseReservation,
+  deliver,
   reserveSend,
 } from "./sendguard.js";
 import { DEFAULT_PROFILE_ID } from "./db.js";
@@ -277,23 +276,7 @@ export async function runAutopilotCycle(profileId = DEFAULT_PROFILE_ID): Promise
               if (reservation.reason.startsWith("today's limit")) break;
               continue;
             }
-            try {
-              await mail.send(message, process.env, profileId);
-            } catch (error) {
-              releaseReservation(reservation.reservation.id, (error as Error).message);
-              throw error;
-            }
-            const sentAt = new Date().toISOString();
-            commitReservation(reservation.reservation.id, sentAt);
-
-            await store.update(job.id, {
-              status: "SENT",
-              sentAt,
-              appliedVia: "mail",
-              sentFrom: message.account,
-              lastError: undefined,
-            }, profileId);
-
+            await deliver(reservation.reservation, () => mail.send(message, process.env, profileId));
             sent++;
             memoryState.todaySends++;
             break; // Send at most 1 per cycle to space them out naturally

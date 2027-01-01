@@ -15,7 +15,7 @@ import type { Draft, JobRecord } from "../types.js";
 import { claudeDisabledReason, draftWithClaude, hasResolvableCredential } from "./claude.js";
 import { available as ollamaAvailable, draftWithOllama, type DraftField } from "./ollama.js";
 import { draftFromTemplate } from "./template.js";
-import { cvRecord } from "../cvdata.js";
+import { cvRecord, cvVersion } from "../cvdata.js";
 import { draftFromFacts } from "./factual.js";
 import { draftCompanyPitch } from "./pitch.js";
 import { requiredSubject } from "../../shared/requirements.js";
@@ -191,6 +191,8 @@ export async function draftJob(job: JobRecord, options: DraftOptions = {}): Prom
   }
 
   const attempts: DraftResult["attempts"] = [];
+  // Read before writing starts: a CV changed while a slow model is at work must still show as changed.
+  const writtenFrom = cvVersion(await cvRecord(profileId));
 
   for (const provider of chain) {
     try {
@@ -204,6 +206,7 @@ export async function draftJob(job: JobRecord, options: DraftOptions = {}): Prom
         subject: requiredSubject(job.raw ?? "", job.role, profile.sender.name) ?? generated.subject,
         resumeId: profile.resumeId,
         resumeLabel: profile.resumeLabel,
+        cvVersion: writtenFrom,
       };
       await writeDraft(job, draft, profileId);
       return { draft, cached: false, attempts };

@@ -52,10 +52,11 @@ import { readRequirements } from "../shared/requirements.js";
 import {
   appliedBefore,
   applicationBlock,
-  commitReservation,
   dailyLimit,
   dailyLimitReason,
-  releaseReservation,
+  deliver,
+  settleSends,
+  unsettledSends,
   reserveSend,
   sentToday,
 } from "./sendguard.js";
@@ -136,7 +137,7 @@ import { handleLinkedIn } from "./linkedin/routes.js";
 import { handleOutreach } from "./outreach/routes.js";
 import { loadPreferences, savePreferences } from "./preferences.js";
 import { generateFormAnswers } from "./draft/formanswers.js";
-import { cvDetails, saveCvEdits } from "./cvdata.js";
+import { cvChangedSince, cvDetails, cvRecord, cvVersion, saveCvEdits } from "./cvdata.js";
 
 dotenv.config({ path: ENV_FILE, quiet: true });
 
@@ -595,9 +596,24 @@ function withLinks(job: JobRecord): JobRecord & { kind: JobKind; sourceUrl?: str
   return { ...job, kind: effectiveJobKind(job), sourceUrl: sourceUrlOf(job) };
 }
 
+/** This job's mail whose outcome is unknown, while it still matters: same address, and nothing recorded since. */
+function unsettledFor(job: JobRecord, unsettled: ReturnType<typeof unsettledSends>) {
+  const send = unsettled.get(job.id);
+  if (!send || send.address !== job.contactEmail?.trim().toLowerCase()) return undefined;
+  return (send.purpose === "followup" ? job.followUpSentAt : job.sentAt) ? undefined : send;
+}
+
+/** The CV that letters are compared with. */
+async function currentCv(profileId: string) {
+  return { version: cvVersion(await cvRecord(profileId)), resumeId: (await loadProfile(profileId)).resumeId };
+}
+
 async function jobDetail(job: JobRecord, profileId = DEFAULT_PROFILE_ID) {
   const draft = await readDraft(job.id, profileId);
   const companyProfile = isCompanyProfile(profileId);
+  const cvChanged = Boolean(
+    draft && !companyProfile && !job.sentAt && cvChangedSince(draft, await currentCv(profileId)),
+  );
 
   let preview: string | undefined;
   let previewHash: string | undefined;
@@ -672,8 +688,11 @@ async function jobDetail(job: JobRecord, profileId = DEFAULT_PROFILE_ID) {
     }
   }
 
+  const maybeSent = unsettledFor(job, unsettledSends(profileId));
   return {
     job: withLinks(job),
+    ...(maybeSent ? { maybeSent } : {}),
+    ...(cvChanged ? { cvChanged } : {}),
     draft: draft ?? null,
     preview,
     ...(previewHash ? { previewHash } : {}),
@@ -772,6 +791,8 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   // and every resolved profile must belong to the session user.
   let profileId = DEFAULT_PROFILE_ID;
   let isCompany = false;
+  /** Owner to put on a job this request adds by hand: only that profile sees it. Local mode shares with your own profiles. */
+  let privateOwner: string | undefined;
   if (path.startsWith("/api/")) {
     if (isHosted()) {
       if (STATE_CHANGING_METHODS.has(method) && !isAllowedOrigin(request)) {
@@ -818,6 +839,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     }
 
     isCompany = isCompanyProfile(profileId);
+    privateOwner = isCompany || isHosted() ? profileId : undefined;
     if (isCompany) {
       const refusal = companyRouteRefusal(method, path);
       if (refusal) {
@@ -928,13 +950,13 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
      */
     const fits: Awaited<ReturnType<typeof rankAll>> = isCompany ? new Map() : await rankAll(jobs, undefined, profileId);
     const applied = appliedBefore(jobs, (await sentlog.all(profileId)).map((e) => e.address));
-    const drafted = await Promise.all(jobs.map(async (job) => Boolean(await readDraft(job.id, profileId))));
+    const drafts = await Promise.all(jobs.map((job) => readDraft(job.id, profileId)));
+    const cvNow = isCompany ? undefined : await currentCv(profileId);
     const blocked = isCompany
       ? await Promise.all(
           jobs.map(async (job, index) => {
-            if (!drafted[index] || !companyData) return undefined;
-            const draft = await readDraft(job.id, profileId);
-            if (!draft) return undefined;
+            const draft = drafts[index];
+            if (!draft || !companyData) return undefined;
             const placeholder = findPlaceholder(draft.subject, draft.emailBody);
             if (placeholder) {
               return `Pitch contains an unfilled placeholder ${JSON.stringify(placeholder)}.`;
@@ -949,14 +971,15 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
           }),
         )
       : await Promise.all(
-          jobs.map(async (job) => {
-            if (job.status !== "DRAFTED" || !job.contactEmail) return undefined;
-            const draft = await readDraft(job.id, profileId);
-            if (!draft) return undefined;
+          jobs.map(async (job, index) => {
+            const draft = drafts[index];
+            if (!draft || job.status !== "DRAFTED" || !job.contactEmail) return undefined;
             return mail.prepare(job, draft, undefined, profileId).then(() => undefined, (error: Error) => error.message);
           }),
         );
+    const unsettled = unsettledSends(profileId);
     const rows = jobs.map((job, index) => {
+      const maybeSent = unsettledFor(job, unsettled);
       const fit = companyData
         ? matchCompanyLead(job, companyData.company, companyData.facts)
         : fits.get(job.id);
@@ -973,8 +996,12 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         ...withLinks(job),
         ...(fit ? { fit } : {}),
         ...(relevance ? { relevance } : {}),
-        hasDraft: drafted[index],
-        blockedReason: blocked[index],
+        hasDraft: Boolean(drafts[index]),
+        ...(cvNow && !job.sentAt && drafts[index] && cvChangedSince(drafts[index], cvNow) ? { cvChanged: true } : {}),
+        blockedReason:
+          maybeSent?.purpose === "application"
+            ? `This may already have gone to ${maybeSent.address}. Open it and say whether it did.`
+            : blocked[index],
         appliedBefore: applied.get(job.id),
         deadAddress: job.contactEmail && !job.sentAt ? knownDead(job.contactEmail) : undefined,
         stale: job.status === "NEW" && Date.now() - Date.parse(job.addedAt) > 60 * 86_400_000,
@@ -1148,12 +1175,15 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     }
 
     const existing = new Set((await store.load(profileId)).map((job) => job.id));
-    let id = jobId(company, role || "role");
-    for (let n = 2; existing.has(id); n++) id = `${jobId(company, role || "role")}-${n}`;
+    // An owned job carries its owner in the id: another person may have added the same company and role.
+    const baseId = `${privateOwner ? `${privateOwner}-` : ""}${jobId(company, role || "role")}`.slice(0, 110);
+    let id = baseId;
+    for (let n = 2; existing.has(id); n++) id = `${baseId}-${n}`;
 
     const record: JobRecord = {
       id,
       kind: isJobKind(body.kind) && body.kind !== "lead" ? body.kind : "job",
+      ...(privateOwner ? { ownerProfileId: privateOwner } : {}),
       company,
       role: role || "Unspecified Role",
       contactEmail: str(body.contactEmail),
@@ -1635,10 +1665,13 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         });
         return;
       }
+      // A public listing joins the shared pool. One from this person's mailbox or browser stays theirs when hosted.
+      const ownerOf = (sourceKey: string) =>
+        isCompany || store.isPersonalSource(sourceKey) ? privateOwner : undefined;
       const records: JobRecord[] = companySavable.map(({ listing: l, notes, kind }) => ({
-        id: isCompany ? `${profileId}-${l.id}`.slice(0, 110) : l.id,
+        id: ownerOf(l.sourceKey) ? `${profileId}-${l.id}`.slice(0, 110) : l.id,
         kind,
-        ...(isCompany ? { ownerProfileId: profileId } : {}),
+        ...(ownerOf(l.sourceKey) ? { ownerProfileId: profileId } : {}),
         company: l.company,
         role: l.role,
         contactEmail: l.contactEmail,
@@ -2159,7 +2192,13 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
           kind: "lead" as const,
           ownerProfileId: profileId,
         }))
-      : records;
+      : privateOwner
+        ? records.map((record) => ({
+            ...record,
+            id: `${profileId}-${record.id}`.slice(0, 110),
+            ownerProfileId: profileId,
+          }))
+        : records;
 
     if (body.dryRun !== false) {
       sendJson(response, 200, { dryRun: true, layout, warnings, records: tagged });
@@ -2314,6 +2353,8 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         coverLetter: typeof body.coverLetter === "string" ? body.coverLetter : existing.coverLetter,
         // The model still wrote it; a person changed it afterwards, and both are worth knowing.
         editedAt: new Date().toISOString(),
+        // Whoever saves it has just read it against the CV as it is now.
+        ...(isCompany ? {} : { cvVersion: cvVersion(await cvRecord(profileId)) }),
       }, profileId);
       sendJson(response, 200, await jobDetail((await store.get(job.id, profileId))!, profileId));
       return;
@@ -2376,6 +2417,21 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       }
       // Fields that were cleared are undefined here, which removes them on save.
       sendJson(response, 200, { job: withLinks(await store.update(job.id, next, profileId)) });
+      return;
+    }
+
+    // After a crash or a lost connection: the person looked in their Sent folder and says whether the mail went.
+    if (action === "/settle-send" && method === "POST") {
+      const body = await readJsonBody(request);
+      if (typeof body.sent !== "boolean") {
+        sendJson(response, 400, { error: "say whether the mail was sent" });
+        return;
+      }
+      if (settleSends(profileId, job.id, body.sent) === 0) {
+        sendJson(response, 409, { error: "there is no unconfirmed mail for this job" });
+        return;
+      }
+      sendJson(response, 200, await jobDetail((await store.get(job.id, profileId)) ?? job, profileId));
       return;
     }
 
@@ -2543,20 +2599,11 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       }
 
       try {
-        const messageId = await mail.send(message, process.env, profileId);
-        const sentAt = new Date().toISOString();
-        commitReservation(reservation.reservation.id, sentAt);
-        const updated = await store.update(job.id, {
-          status: "SENT",
-          sentAt,
-          appliedVia: "mail",
-          sentFrom: message.account,
-          lastError: undefined,
-        }, profileId);
+        const { messageId } = await deliver(reservation.reservation, () => mail.send(message, process.env, profileId));
+        const updated = (await store.get(job.id, profileId)) ?? job;
         sendJson(response, 200, { dryRun: false, messageId, job: withLinks(updated) });
       } catch (error) {
         const reason = (error as Error).message;
-        releaseReservation(reservation.reservation.id, reason);
         await store.update(job.id, { lastError: reason }, profileId);
         sendJson(response, 502, { error: reason });
       }
@@ -2654,23 +2701,15 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
           profileId,
           address: message.to,
           jobId: job.id,
-          skipCooldown: true,
+          purpose: "followup",
         });
         if (!reservation.ok) {
           sendJson(response, 409, { error: reservation.reason });
           return;
         }
 
-        try {
-          await mail.send(message, process.env, profileId);
-        } catch (error) {
-          releaseReservation(reservation.reservation.id, (error as Error).message);
-          throw error;
-        }
-        commitReservation(reservation.reservation.id);
-        const updated = await store.update(job.id, {
-          followUpSentAt: new Date().toISOString(),
-        }, profileId);
+        await deliver(reservation.reservation, () => mail.send(message, process.env, profileId));
+        const updated = (await store.get(job.id, profileId)) ?? job;
         sendJson(response, 200, { success: true, job: await jobDetail(updated, profileId), subject: nudge.subject });
       } catch (error) {
         if (error instanceof AiQuotaError) {

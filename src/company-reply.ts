@@ -7,7 +7,7 @@ import { candidates, waitDays, type FollowUpCandidate } from "./followup.js";
 import * as mail from "./mail.js";
 import { replyTarget } from "./replies.js";
 import { readCompanyData } from "./profiles.js";
-import { commitReservation, dailyLimit, releaseReservation, reserveSend } from "./sendguard.js";
+import { dailyLimit, deliver, reserveSend } from "./sendguard.js";
 import * as store from "./store.js";
 import type { JobRecord } from "./types.js";
 import { companyFollowUpMessage } from "../shared/company-followup.js";
@@ -89,28 +89,26 @@ export async function sendCompanyMessage(input: {
     address: to,
     jobId: job.id,
     limit: dailyLimit(env, mailbox.id),
-    skipCooldown: true,
+    purpose: input.kind,
   });
   if (!reservation.ok) throw new CompanyReplyError(reservation.reason, 409);
 
   try {
-    const messageId = await mail.sendCompanyText(
-      {
-        mailboxId: mailbox.id,
-        displayName: company.name,
-        to,
-        subject,
-        text: input.kind === "followup" && !body.includes(OPT_OUT_LINE) ? `${body}\n\n${OPT_OUT_LINE}` : body,
-        profileId: input.profileId,
-      },
-      env,
+    const { messageId } = await deliver(reservation.reservation, () =>
+      mail.sendCompanyText(
+        {
+          mailboxId: reservation.reservation.mailboxId,
+          displayName: company.name,
+          to,
+          subject,
+          text: input.kind === "followup" && !body.includes(OPT_OUT_LINE) ? `${body}\n\n${OPT_OUT_LINE}` : body,
+          profileId: input.profileId,
+        },
+        env,
+      ),
     );
-    const sentAt = new Date().toISOString();
-    commitReservation(reservation.reservation.id, sentAt);
-    if (input.kind === "followup") await store.update(job.id, { followUpSentAt: sentAt }, input.profileId);
     return { to, messageId };
   } catch (error) {
-    releaseReservation(reservation.reservation.id, (error as Error).message);
     throw new CompanyReplyError((error as Error).message, 502, error);
   }
 }

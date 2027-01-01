@@ -6,7 +6,7 @@ import { polishText } from "./draft/polish.js";
 import { findPlaceholder } from "./placeholders.js";
 import { findWritingFault } from "./draft/writing.js";
 import { loadProfile } from "./profile.js";
-import { followUpBlock } from "./sendguard.js";
+import { followUpBlock, unsettledSends } from "./sendguard.js";
 import * as store from "./store.js";
 import type { JobRecord } from "./types.js";
 
@@ -68,8 +68,10 @@ export async function candidates(
 ): Promise<FollowUpCandidate[]> {
   const jobs = await store.load(profileId);
   const seen = new Set<string>();
+  const unsettled = unsettledSends(profileId);
   return jobs
-    .filter((job) => notDueReason(job, jobs, now) === undefined)
+    // One that may already have gone out waits for you to say so, on the job itself.
+    .filter((job) => notDueReason(job, jobs, now) === undefined && unsettled.get(job.id)?.purpose !== "followup")
     .map((job) => ({
       job,
       daysWaiting: Math.floor((now - Date.parse(job.sentAt!)) / 86_400_000),

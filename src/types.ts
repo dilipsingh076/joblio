@@ -71,7 +71,8 @@ export interface JobRecord {
   /** Kind of opportunity: job (default), contract, project, or lead. */
   kind?: JobKind;
   /**
-   * Profile that owns a manually added or imported record. Owned records are
+   * Profile that owns a manually added or imported record (every company profile; every profile in
+   * hosted mode). Owned records are
    * strictly invisible to every other profile in store.ts.
    */
   ownerProfileId?: string;
@@ -194,6 +195,8 @@ export interface Draft {
    */
   resumeId?: string;
   resumeLabel?: string;
+  /** The CV facts it was written from (see `cvVersion`), to notice when they have changed since. */
+  cvVersion?: string;
   generatedBy: "claude" | "ollama" | "groq" | "gemini" | "template" | "facts" | "pitch";
   /**
    * When the text was last changed by hand.

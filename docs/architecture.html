@@ -203,9 +203,9 @@
       <rect class="store" x="40" y="780" width="440" height="130" rx="8"/>
       <text class="t" x="56" y="802">SQLite  data/joblio.db  (node:sqlite, WAL)</text>
       <text class="s" x="56" y="822">Shared: jobs · deleted_jobs · sent_addresses · suppressed_addresses</text>
-      <text class="s" x="56" y="839">Per profile: applications (status) · hidden_jobs · removed_sources</text>
+      <text class="s" x="56" y="839">Per profile: applications (status, edits) · hidden_jobs</text>
       <text class="s" x="56" y="856">cv_data (CV facts + your edits) · mailboxes, aliases (AES-GCM)</text>
-      <text class="s" x="56" y="873">send_events · ai_usage · profiles · meta</text>
+      <text class="s" x="56" y="873">send_events · ai_usage · removed_sources · profiles · meta</text>
       <text class="s hs" x="56" y="890">+ hosted: users · sessions</text>
       <rect class="store" x="500" y="780" width="200" height="130" rx="8"/>
       <text class="t" x="516" y="802">JSON files  data/*.json</text>
@@ -240,10 +240,10 @@
   <h2>Ye kaise kaam karta hai (step by step)</h2>
   <ol>
     <li><b>Fetch</b> — Hacker News thread, company boards (Greenhouse, Lever, Ashby, Workable, SmartRecruiters), remote feeds, Adzuna aur job alert emails se posts aate hain. Ab post ka poora description save hota hai.</li>
-    <li><b>Rank &amp; dedupe</b> — same job do boards se aaye to ek hi record banta hai. <code>jobs</code> table sab profiles ke liye shared hai, status har profile ka alag.</li>
+    <li><b>Rank &amp; dedupe</b> — same job do boards se aaye to ek hi record banta hai. <code>jobs</code> table sab profiles ke liye shared hai. Status, notes aur job mein kiye gaye sudhaar har profile ke alag rehte hain.</li>
     <li><b>Fit check</b> — CV ki skills aur saal, post ki maang se milaye jaate hain. Main skill CV mein na ho ya saal bahut kam hon to score 30 se upar nahi jaata. Post koi skill na bataye to “No skills listed” dikhta hai.</li>
     <li><b>Draft</b> — personal letter by default CV ke facts se banta hai, bina AI ke. AI tab likhta hai jab <code>LETTER_STYLE=ai</code> ho ya kisi letter ke liye instructions do.</li>
-    <li><b>Claims guard</b> — aisi skill, saal, employer, degree, certificate ya figure jo CV mein nahi hai, letter mein ho to mail nahi jaata.</li>
+    <li><b>Claims guard</b> — aisi skill, saal, employer, degree, certificate ya figure jo CV mein nahi hai, letter mein ho to mail nahi jaata. Letter likhne ke baad CV badle to draft par “CV changed” dikhta hai.</li>
     <li><b>Form answers</b> — application form ke jawab bante hain. Notice period, visa ya salary aapne nahi bataya to jawab khaali rehta hai.</li>
     <li><b>Queue</b> — bulk draft aur bulk send server par chalte hain, har mail ke beech pause ke saath.</li>
     <li><b>Send guard</b> — bhejne se theek pehle limit, gap aur stop list check hoti hai (neeche poori list).</li>
@@ -312,6 +312,7 @@
     <li>Har claim sach hai: personal letter CV aur answers se, company pitch company ke facts se.</li>
     <li>Company pitch mein “reply stop” wali line hai.</li>
     <li>Us address par koi send abhi chal nahi raha, aur pichhle 7 din mein mail nahi gaya (ye gap follow-up aur reply par nahi lagta).</li>
+    <li>Isi job ka mail us address par pehle nahi gaya. Bhejte waqt app band ho jaye ya connection toote to job poochta hai “Did this mail go out?”, aur jawab milne tak dobara nahi bhejta.</li>
     <li>Mailbox ki daily limit baaki hai (default 40).</li>
   </ol>
 
@@ -325,7 +326,7 @@
   <div class="grid">
     <div class="card"><h3>Deploy</h3><p>Hosted mode ka code bana hai, par kahin deploy nahi hua. Dockerfile, domain, HTTPS, roz ka database backup aur admin page baaki hain.</p></div>
     <div class="card"><h3>Users ke liye zaroori</h3><p>Forgot password, delete my account, terms aur privacy page abhi nahi hain.</p></div>
-    <div class="card"><h3>Isolation ki kami</h3><p>Haath se joda gaya job shared <code>jobs</code> table mein jaata hai, isliye doosre users ko dikh sakta hai. Company profile ki id bhi sab users mein common hai.</p></div>
+    <div class="card"><h3>Isolation ki kami</h3><p>Haath se joda ya mailbox se aaya job ab sirf usi user ko dikhta hai. Baaki ye hai ki do users ek hi company profile id nahi le sakte, kyunki id sab ke beech common hai.</p></div>
   </div>
 </main>
 </body>

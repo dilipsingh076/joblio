@@ -411,6 +411,17 @@ export function DraftsView({
                   />
                 )}
                 <p className="flex-1 min-w-0 truncate font-semibold text-slate-900" title={title}>{title}</p>
+                {job.cvChanged && (
+                  <Badge
+                    tone="amber"
+                    size="sm"
+                    bordered
+                    className="shrink-0 text-[11px]"
+                    title="Your CV changed after this letter was written"
+                  >
+                    CV changed
+                  </Badge>
+                )}
                 <Badge
                   tone={job.contactEmail ? "emerald" : "slate"}
                   size="sm"

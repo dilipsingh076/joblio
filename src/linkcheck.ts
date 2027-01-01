@@ -24,6 +24,7 @@ import type { JobRecord } from "./types.js";
  * - Jobs with status SENT, REPLIED, or REJECTED in any profile are never checked or auto-removed.
  *
  * CLI usage: tsx src/linkcheck.ts <report.json> [--apply]
+ *            tsx src/linkcheck.ts --fill   (once: full descriptions for every job saved with only a summary)
  */
 
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
@@ -225,6 +226,59 @@ export function postingDescription(body: string): string | undefined {
   return postings.length === 1 ? toText(postings[0]!).slice(0, SAVED_TEXT_LIMIT) : undefined;
 }
 
+export interface FillResult {
+  short: number;
+  filled: number;
+  /** The page did not answer, or does not describe exactly one job. Left as it is. */
+  unread: number;
+}
+
+/**
+ * Reads the page of every open job saved with only a feed's summary, now rather than over several daily link
+ * checks. It only adds text: a page that is gone or refuses is left for the link check to judge.
+ */
+export async function fillShortDescriptions(
+  options: { fetchPage?: FetchPageFn; delayMs?: number; onProgress?: (done: number, total: number) => void } = {},
+): Promise<FillResult> {
+  const fetchPage = options.fetchPage ?? defaultFetchPage;
+  const delayMs = options.delayMs ?? HOST_DELAY_MS;
+  const applied = protectedJobIds();
+  const byHost = new Map<string, Map<string, Entry>>();
+  for (const { id: profile } of listProfiles()) {
+    for (const job of await store.load(profile, { shared: true })) {
+      if (applied.has(job.id) || (job.raw?.length ?? 0) >= SUMMARY_LENGTH) continue;
+      const url = job.applyUrl?.trim() ?? "";
+      if (!/^https?:\/\//i.test(url) || !URL.canParse(url) || isBotHostileHost(url)) continue;
+      const host = new URL(url).host.toLowerCase();
+      if (!byHost.has(host)) byHost.set(host, new Map());
+      byHost.get(host)!.set(job.id, { job, profile });
+    }
+  }
+  const total = [...byHost.values()].reduce((sum, entries) => sum + entries.size, 0);
+  const result: FillResult = { short: total, filled: 0, unread: 0 };
+  let done = 0;
+  await Promise.all(
+    [...byHost.values()].map(async (entries) => {
+      let refusals = 0;
+      for (const { job, profile } of entries.values()) {
+        // A site that keeps refusing is asking to be left alone.
+        const page = refusals < 3 ? await singleProbe(job.applyUrl!, fetchPage) : undefined;
+        refusals = page?.verdict === "blocked" ? refusals + 1 : page ? 0 : refusals;
+        const full = page?.body ? postingDescription(page.body) : undefined;
+        if (full && full.length > (job.raw?.length ?? 0)) {
+          await store.update(job.id, { raw: full }, profile);
+          result.filled++;
+        } else {
+          result.unread++;
+        }
+        options.onProgress?.(++done, total);
+        if (page && delayMs > 0) await sleep(delayMs);
+      }
+    }),
+  );
+  return result;
+}
+
 function protectedJobIds(): Set<string> {
   const db = database();
   const rows = db
@@ -257,7 +311,7 @@ export async function runLinkCheck(options: LinkCheckOptions = {}): Promise<Link
 
   const seen = new Map<string, Entry>();
   for (const profile of targetProfiles) {
-    for (const job of await store.load(profile)) {
+    for (const job of await store.load(profile, { shared: true })) {
       if (!seen.has(job.id)) seen.set(job.id, { job, profile });
       if (PROTECTED_STATUSES.has(job.status)) protectedIds.add(job.id);
     }
@@ -420,6 +474,14 @@ export async function runLinkCheck(options: LinkCheckOptions = {}): Promise<Link
 }
 
 async function main(): Promise<void> {
+  if (process.argv.includes("--fill")) {
+    const onProgress = (done: number, total: number) => {
+      if (done % 50 === 0 || done === total) console.log(`  ${done}/${total}`);
+    };
+    const { short, filled, unread } = await fillShortDescriptions({ onProgress });
+    console.log(`${short} short posts: ${filled} filled, ${unread} left as they were`);
+    return;
+  }
   const reportPath = process.argv[2];
   const apply = process.argv.includes("--apply");
   if (!reportPath) throw new Error("usage: tsx src/linkcheck.ts <report.json> [--apply]");

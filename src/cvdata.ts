@@ -59,6 +59,20 @@ export async function cvRecord(profileId = DEFAULT_PROFILE_ID): Promise<CvRecord
   return applyEdits(cv, data, edits);
 }
 
+/** Changes whenever what a letter may say changes: the CV's text, or a correction to what was read from it. */
+export function cvVersion(record: CvRecord): string {
+  return createHash("sha256").update(`${record.years ?? ""}\n${record.text}`).digest("hex").slice(0, 16);
+}
+
+/** Whether the CV has changed since this letter was written. Letters from before versions existed know only their resume. */
+export function cvChangedSince(
+  draft: { cvVersion?: string; resumeId?: string },
+  current: { version: string; resumeId?: string },
+): boolean {
+  if (draft.cvVersion) return draft.cvVersion !== current.version;
+  return Boolean(draft.resumeId && current.resumeId && draft.resumeId !== current.resumeId);
+}
+
 export interface CvDetails {
   record: Omit<CvRecord, "text">;
   edits: CvEdits;

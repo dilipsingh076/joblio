@@ -222,6 +222,8 @@ export interface Job {
   /** SMTP account id the application went from. */
   sentFrom?: string;
   hasDraft?: boolean;
+  /** The CV has changed since the letter was written. */
+  cvChanged?: boolean;
   /** Why the written letter cannot be sent as it stands. */
   blockedReason?: string;
   /** Unapplied and older than 60 days. */
@@ -297,6 +299,10 @@ export interface DraftClaimIssue {
 
 export interface JobDetail {
   job: Job;
+  /** The CV has changed since the letter was written. */
+  cvChanged?: boolean;
+  /** A mail that may or may not have gone out: the app closed or the connection dropped while sending. */
+  maybeSent?: { address: string; at: string; purpose: "application" | "followup" };
   draft: Draft | null;
   /** The rendered message, headers and all. Only meaningful for the mail route. */
   preview?: string;
@@ -606,6 +612,8 @@ export interface ScanResult {
   bounces: InboxMatch[];
   /** Jobs whose status this scan changed. */
   updated: string[];
+  /** Mailboxes that could not be read, when at least one other could. */
+  failed?: string[];
 }
 
 export interface FollowUps {
@@ -932,6 +940,10 @@ export const api = {
    */
   setStatus: (id: string, status: Status) =>
     post<{ job: Job }>(`/api/jobs/${encodeURIComponent(id)}/status`, { status }),
+
+  /** Says whether a mail that was cut off while sending did go out. */
+  settleSend: (id: string, sent: boolean) =>
+    post<JobDetail>(`/api/jobs/${encodeURIComponent(id)}/settle-send`, { sent }),
 
   /** Saves a letter you corrected by hand. The model still wrote it; `editedAt` records the change. */
   saveDraft: (id: string, draft: { subject?: string; emailBody: string }) =>

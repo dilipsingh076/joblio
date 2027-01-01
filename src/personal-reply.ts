@@ -7,7 +7,7 @@ import * as mail from "./mail.js";
 import { defaultMailboxFor, findMailbox, isDbMailboxId } from "./mailboxes.js";
 import { loadProfile } from "./profile.js";
 import { replyTarget } from "./replies.js";
-import { commitReservation, dailyLimit, releaseReservation, reserveSend } from "./sendguard.js";
+import { dailyLimit, deliver, reserveSend } from "./sendguard.js";
 import * as store from "./store.js";
 
 export class ReplyError extends Error {
@@ -60,29 +60,24 @@ export async function sendPersonalReply(input: {
     address: to,
     jobId: job.id,
     limit: dailyLimit(env, sender.id),
-    skipCooldown: true,
+    purpose: "reply",
   });
   if (!reservation.ok) throw new ReplyError(reservation.reason, 409);
 
   try {
     const name = (await loadProfile(profileId)).sender.name.replace(/["\r\n]/g, "");
-    const messageId = await mail.send(
-      {
-        account: sender.id,
-        profileId,
-        from: name ? `"${name}" <${sender.from}>` : sender.from,
-        to,
-        subject,
-        text,
-        attachments: [],
-      } as mail.PreparedMessage,
-      env,
+    const message = {
+      account: sender.id,
       profileId,
-    );
-    commitReservation(reservation.reservation.id, new Date().toISOString());
+      from: name ? `"${name}" <${sender.from}>` : sender.from,
+      to,
+      subject,
+      text,
+      attachments: [],
+    } as mail.PreparedMessage;
+    const { messageId } = await deliver(reservation.reservation, () => mail.send(message, env, profileId));
     return { to, messageId };
   } catch (error) {
-    releaseReservation(reservation.reservation.id, (error as Error).message);
     throw new ReplyError((error as Error).message, 502);
   }
 }

@@ -1,6 +1,6 @@
 import { isHosted } from "./auth.js";
 import { cooldownUntil } from "./batch.js";
-import { database, transaction } from "./db.js";
+import { DEFAULT_PROFILE_ID, database, putApplication, transaction } from "./db.js";
 import { envDailyLimit } from "./mailboxes.js";
 import * as sentlog from "./sentlog.js";
 import * as suppression from "./suppression.js";
@@ -130,9 +130,88 @@ export function lastSendEventAt(
 /**
  * A reservation left 'reserved' longer than this is treated as possibly sent
  * (process crashed mid-send): no longer "in progress", but still counted for
- * cooldown and the daily limit.
+ * cooldown and the daily limit, and never sent again until the person says it did not go.
  */
 export const STALE_RESERVATION_MS = 15 * 60_000;
+
+/** What a mail is for. It decides what is written on the job once it has gone, and what may not go twice. */
+export type SendPurpose = "application" | "followup" | "reply" | "outreach";
+
+/** Nobody knows whether this one went: the app closed, or the connection dropped, before the server answered. */
+const UNSETTLED = `status = 'reserved' AND (error IS NOT NULL OR created_at <= ?)`;
+const staleBefore = (now = Date.now()) => new Date(now - STALE_RESERVATION_MS).toISOString();
+
+export interface UnsettledSend {
+  address: string;
+  at: string;
+  purpose: SendPurpose;
+}
+
+const unsettledReason = (address: string, at: string) =>
+  `this mail may already have gone to ${address} on ${at.slice(0, 10)}: the app closed or the connection dropped ` +
+  "while it was being sent. Look in your Sent folder, then open the job and say whether it went";
+
+/** Why this job's application or follow-up must not go to this address again, however long ago it was. */
+function sentBefore(
+  profileId: string,
+  jobId: string,
+  address: string,
+  purpose: SendPurpose,
+  now = Date.now(),
+): string | undefined {
+  if (purpose !== "application" && purpose !== "followup") return undefined;
+  const row = database()
+    .prepare(
+      `SELECT status, COALESCE(sent_at, created_at) AS at FROM send_events
+       WHERE profile_id = ? AND job_id = ? AND address = ? AND (status = 'sent' OR (${UNSETTLED}))
+         ${purpose === "followup" ? "AND purpose = 'followup'" : ""}
+       ORDER BY status = 'sent' DESC, id DESC LIMIT 1`,
+    )
+    .get(profileId, jobId, address, staleBefore(now));
+  if (!row) return undefined;
+  if (row.status !== "sent") return unsettledReason(address, row.at as string);
+  return purpose === "followup"
+    ? "a follow-up has already gone out"
+    : `a mail about this job already went to ${address} on ${(row.at as string).slice(0, 10)}`;
+}
+
+/** Applications and follow-ups whose outcome is not known, by job id. */
+export function unsettledSends(profileId: string): Map<string, UnsettledSend> {
+  const rows = database()
+    .prepare(
+      `SELECT job_id, address, created_at, purpose FROM send_events
+       WHERE profile_id = ? AND job_id IS NOT NULL AND COALESCE(purpose, 'application') IN ('application', 'followup')
+         AND ${UNSETTLED}
+       ORDER BY id`,
+    )
+    .all(profileId, staleBefore());
+  return new Map(
+    rows.map((row) => [
+      row.job_id as string,
+      {
+        address: row.address as string,
+        at: row.created_at as string,
+        purpose: (row.purpose ?? "application") as SendPurpose,
+      },
+    ]),
+  );
+}
+
+/** The person looked in their Sent folder. Returns how many sends that settled. */
+export function settleSends(profileId: string, jobId: string, sent: boolean): number {
+  const rows = database()
+    .prepare(
+      `SELECT id, created_at FROM send_events
+       WHERE profile_id = ? AND job_id = ? AND COALESCE(purpose, 'application') IN ('application', 'followup')
+         AND ${UNSETTLED}`,
+    )
+    .all(profileId, jobId, staleBefore());
+  for (const row of rows) {
+    if (sent) commitReservation(Number(row.id), row.created_at as string);
+    else releaseReservation(Number(row.id), "you said it was not sent");
+  }
+  return rows.length;
+}
 
 export interface SendReservation {
   id: number;
@@ -161,9 +240,10 @@ export function reserveSend(input: {
   profileId: string;
   address: string;
   jobId?: string;
+  /** "application" unless said otherwise. A follow-up or a reply continues a conversation, so it does not wait. */
+  purpose?: SendPurpose;
   limit?: number;
   cooldownDays?: number;
-  skipCooldown?: boolean;
   now?: Date;
 }): { ok: true; reservation: SendReservation } | { ok: false; reason: string } {
   const address = input.address.trim().toLowerCase();
@@ -172,6 +252,8 @@ export function reserveSend(input: {
   if (!isValidMailboxId(mailboxId)) {
     return { ok: false, reason: `invalid mailbox id ${JSON.stringify(input.mailboxId)}` };
   }
+  const purpose = input.purpose ?? "application";
+  const continues = purpose === "followup" || purpose === "reply";
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();
   const nowMs = now.getTime();
@@ -185,7 +267,7 @@ export function reserveSend(input: {
     const suppressed = suppression.blockReason(address);
     if (suppressed) return { ok: false as const, reason: suppressed };
 
-    // Always block while another send to this address is still in flight (even with skipCooldown).
+    // Always block while another send to this address is still in flight (even for a reply).
     // Reservations older than 15 minutes are treated as possibly sent instead of in progress.
     // In hosted mode, scope in-flight/cooldown checks to the sending profile (suppression remains global).
     const reservedRows = isHosted()
@@ -203,7 +285,10 @@ export function reserveSend(input: {
       return { ok: false as const, reason: `a send to ${address} is already in progress` };
     }
 
-    if (!input.skipCooldown && cooldownDays > 0) {
+    const before = input.jobId ? sentBefore(input.profileId, input.jobId, address, purpose, nowMs) : undefined;
+    if (before) return { ok: false as const, reason: before };
+
+    if (!continues && cooldownDays > 0) {
       const candidates = isHosted()
         ? [
             (() => {
@@ -254,10 +339,10 @@ export function reserveSend(input: {
 
     const res = db
       .prepare(
-        `INSERT INTO send_events (mailbox_id, profile_id, address, job_id, day, status, created_at)
-         VALUES (?, ?, ?, ?, ?, 'reserved', ?)`,
+        `INSERT INTO send_events (mailbox_id, profile_id, address, job_id, day, status, created_at, purpose)
+         VALUES (?, ?, ?, ?, ?, 'reserved', ?, ?)`,
       )
-      .run(mailboxId, input.profileId, address, input.jobId ?? null, day, nowIso);
+      .run(mailboxId, input.profileId, address, input.jobId ?? null, day, nowIso, purpose);
 
     return {
       ok: true as const,
@@ -274,17 +359,60 @@ export function reserveSend(input: {
 }
 
 /**
- * Marks a reserved send as sent and updates the shared `sent_addresses` ledger
- * atomically in a single SQLite transaction.
+ * Sends one reserved mail and records what happened. Every send path goes through here.
+ *
+ * Refused by the server: the reservation is released and may be tried again. No answer after the server had the
+ * whole letter: it stays reserved, because trying again could deliver it twice.
+ */
+export async function deliver(
+  reservation: SendReservation,
+  send: () => Promise<string>,
+): Promise<{ messageId: string; sentAt: string }> {
+  let messageId: string;
+  try {
+    messageId = await send();
+  } catch (error) {
+    const reason = (error as Error).message;
+    if ((error as { maybeSent?: boolean }).maybeSent) {
+      database().prepare("UPDATE send_events SET error = ? WHERE id = ?").run(reason.slice(0, 500), reservation.id);
+    } else {
+      releaseReservation(reservation.id, reason);
+    }
+    throw error;
+  }
+  const sentAt = new Date().toISOString();
+  commitReservation(reservation.id, sentAt);
+  return { messageId, sentAt };
+}
+
+/**
+ * Marks a reserved send as sent, updates the shared `sent_addresses` ledger and writes it on the job, in a
+ * single SQLite transaction: the app closing at any moment cannot leave a job that looks unsent.
  */
 export function commitReservation(id: number, sentAt = new Date().toISOString()): void {
   const db = database();
   transaction(db, () => {
     const row = db
-      .prepare("SELECT address FROM send_events WHERE id = ? AND status = 'reserved'")
+      .prepare(
+        `SELECT address, profile_id, job_id, mailbox_id, COALESCE(purpose, 'application') AS purpose
+         FROM send_events WHERE id = ? AND status = 'reserved'`,
+      )
       .get(id);
     if (!row) return;
     const address = row.address as string;
+    const [profileId, jobId] = [row.profile_id as string, row.job_id as string | null];
+    if (jobId && db.prepare("SELECT 1 FROM jobs WHERE id = ?").get(jobId)) {
+      const saved = db
+        .prepare("SELECT data FROM applications WHERE profile_id = ? AND job_id = ?")
+        .get(profileId, jobId);
+      const { lastError: _cleared, ...tracking } = (saved ? JSON.parse(saved.data as string) : {}) as Record<string, unknown>;
+      if (row.purpose === "application") {
+        Object.assign(tracking, { status: "SENT", sentAt, appliedVia: "mail", sentFrom: row.mailbox_id });
+      } else if (row.purpose === "followup") {
+        tracking.followUpSentAt = sentAt;
+      }
+      putApplication(db, profileId, jobId, tracking);
+    }
     db.prepare("UPDATE send_events SET status = 'sent', sent_at = ? WHERE id = ? AND status = 'reserved'").run(
       sentAt,
       id,
@@ -318,6 +446,8 @@ export async function applicationBlock(
   const suppressed = suppression.blockReason(job.contactEmail);
   if (suppressed) return suppressed;
   if (job.sentAt) return `you already applied to this job on ${job.sentAt.slice(0, 10)}`;
+  const before = sentBefore(profileId ?? DEFAULT_PROFILE_ID, job.id, key(job.contactEmail), "application");
+  if (before) return before;
   const bounced = sameAddress(job, jobs).find((other) => other.bouncedAt);
   if (bounced) return `mail to ${job.contactEmail} bounced on ${bounced.bouncedAt!.slice(0, 10)}`;
   const until = await cooldownUntil(jobs, job.contactEmail, profileId);

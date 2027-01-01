@@ -89,7 +89,7 @@ test("stale reserved row (>15m) is not in-flight, but still counts for cooldown 
     assert.ok(!blockedLimit.ok);
     assert.match(blockedLimit.reason, /limit of 2/);
 
-    // With cooldown bypassed (skipCooldown) or disabled (cooldownDays: 0), a stale row does not block as in-flight.
+    // With cooldown bypassed (a reply) or disabled (cooldownDays: 0), a stale row does not block as in-flight.
     const allowedAfterStale = reserveSend({
       mailboxId: "2",
       profileId: "co1",
@@ -120,7 +120,7 @@ test("stale reserved row (>15m) is not in-flight, but still counts for cooldown 
   });
 });
 
-test("reserveSend with skipCooldown still blocks concurrent in-flight sends", async () => {
+test("a reply still blocks concurrent in-flight sends", async () => {
   await withIsolatedEnv(async () => {
     const now = new Date("2026-06-15T12:00:00.000Z");
     const first = reserveSend({
@@ -128,7 +128,7 @@ test("reserveSend with skipCooldown still blocks concurrent in-flight sends", as
       profileId: "me",
       address: "lead@example.com",
       limit: 10,
-      skipCooldown: true,
+      purpose: "reply",
       now,
     });
     assert.ok(first.ok);
@@ -138,7 +138,7 @@ test("reserveSend with skipCooldown still blocks concurrent in-flight sends", as
       profileId: "me",
       address: "lead@example.com",
       limit: 10,
-      skipCooldown: true,
+      purpose: "reply",
       now: new Date(now.getTime() + 1000),
     });
     assert.ok(!second.ok);
@@ -151,7 +151,7 @@ test("reserveSend with skipCooldown still blocks concurrent in-flight sends", as
       profileId: "me",
       address: "lead@example.com",
       limit: 10,
-      skipCooldown: true,
+      purpose: "reply",
       now: new Date(now.getTime() + 2000),
     });
     assert.equal(third.ok, true);
