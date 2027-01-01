@@ -6,6 +6,7 @@ import * as store from "./store.js";
 import { companyMailboxStatus } from "./mail.js";
 import {
   envImapConfig,
+  explainImapError,
   findMailbox,
   imapConfigFor,
   resolveMailboxes,
@@ -128,6 +129,19 @@ export class InboxError extends Error {
   }
 }
 
+/** Opens a mailbox, or says in plain words which one could not be opened and why. */
+async function openMailbox(config: InboxConfig): Promise<ImapClientLike> {
+  const client = createImapClient(config);
+  try {
+    await client.connect();
+  } catch (error) {
+    // A refused login leaves the connection open, and each one counts against the mailbox's limit.
+    await client.logout().catch(() => {});
+    throw new InboxError(`Could not read ${config.user}. ${explainImapError(error, config.host, config.pass)}`, 502);
+  }
+  return client;
+}
+
 /** A message that matters to one of the applications. */
 export interface InboxMatch {
   /** The job the message relates to. */
@@ -155,6 +169,8 @@ export interface ScanResult {
   updated: string[];
   /** Addresses added to the shared suppression list from opt-out replies. */
   suppressed?: string[];
+  /** Mailboxes that could not be read, when at least one other could. */
+  failed?: string[];
 }
 
 function addressOf(value: unknown): string {
@@ -275,7 +291,10 @@ export function scan(
   const task = runScan({ ...options, profileId })
     .then(
       (result) => {
-        if (options.apply !== false) lastByProfile.set(profileId, { at: new Date().toISOString() });
+        if (options.apply !== false) {
+          const error = result.failed?.join(" ");
+          lastByProfile.set(profileId, { at: new Date().toISOString(), ...(error ? { error } : {}) });
+        }
         return result;
       },
       (error: Error) => {
@@ -288,11 +307,15 @@ export function scan(
   return task;
 }
 
-/** Before chasing someone: look again, unless we just did. */
+/**
+ * Before chasing someone: look again, unless we just did. Every mailbox must have been read: the answer may be
+ * in the one that could not be.
+ */
 export async function ensureFresh(maxAgeMs = 5 * 60_000, profileId = DEFAULT_PROFILE_ID): Promise<void> {
   const last = lastByProfile.get(profileId);
   if (last && !last.error && Date.now() - Date.parse(last.at) < maxAgeMs) return;
-  await scan({ profileId });
+  const { failed } = await scan({ profileId });
+  if (failed?.length) throw new InboxError(failed.join(" "), 502);
 }
 
 /**
@@ -405,16 +428,8 @@ async function runScan(options: {
   const optOutJobDates = new Map<string, string>();
   let scanned = 0;
 
-  for (const config of boxes) {
-    const client = createImapClient(config);
-    try {
-      await client.connect();
-    } catch (error) {
-      throw new InboxError(
-        `could not read ${config.user} — for Gmail, check IMAP is on and the app password is right ` +
-          `(${(error as Error).message})`,
-      );
-    }
+  const readMailbox = async (config: InboxConfig) => {
+    const client = await openMailbox(config);
     try {
       for (const folder of await foldersToRead(client)) {
         const lock = await client.getMailboxLock(folder, { readOnly: true });
@@ -486,7 +501,22 @@ async function runScan(options: {
     } finally {
       await client.logout().catch(() => {});
     }
+  };
+
+  // One mailbox that cannot be read must not hide the answers in the others.
+  const failed: string[] = [];
+  for (const config of boxes) {
+    try {
+      await readMailbox(config);
+    } catch (error) {
+      failed.push(
+        error instanceof InboxError
+          ? error.message
+          : `Could not finish reading ${config.user}. ${explainImapError(error, config.host, config.pass)}`,
+      );
+    }
   }
+  if (failed.length === boxes.length) throw new InboxError(failed.join(" "), 502);
 
   // One row per job: a thread of five answers is still one reply. The newest
   // message a person wrote counts; an acknowledgement only if there is nothing else.
@@ -599,6 +629,7 @@ async function runScan(options: {
     bounces: onePerJob(bounces),
     updated,
     suppressed,
+    ...(failed.length > 0 ? { failed } : {}),
   };
 }
 
@@ -625,8 +656,7 @@ async function fetchThreadByAddresses(
   const query = { since, or: [...theirs].flatMap((a) => [{ from: a }, { to: a }]) };
   const found = new Map<string, ThreadMessage>();
   for (const config of boxes) {
-    const client = createImapClient(config);
-    await client.connect();
+    const client = await openMailbox(config);
     try {
       const all = await client.list();
       const folders = await foldersToRead(client, all);
@@ -774,8 +804,7 @@ export async function fetchMessageBody(
 
   if (!isCompany) {
     const targetFolder = folder ?? "INBOX";
-    const client = createImapClient(config);
-    await client.connect();
+    const client = await openMailbox(config);
     try {
       const lock = await client.getMailboxLock(targetFolder, { readOnly: true });
       try {
@@ -831,8 +860,7 @@ export async function fetchMessageBody(
   }
 
   const targetFolder = folder ?? defaultFolder ?? "INBOX";
-  const client = createImapClient(config);
-  await client.connect();
+  const client = await openMailbox(config);
   try {
     const allowedFolders = await foldersToRead(client);
     if (!allowedFolders.includes(targetFolder)) {
@@ -968,32 +996,23 @@ export async function scanConfiguredProfiles(
     }
   }
 
-  if (isHosted(env)) {
-    await Promise.all(
-      targets.map((profileId) =>
-        withReplyScanSlot(async () => {
-          try {
-            await scan({ profileId, env });
-            checked.push(profileId);
-          } catch (error) {
-            const err = error instanceof Error ? error : new Error(String(error));
-            failed.push({ profileId, error: err.message });
-            options.onError?.(profileId, err);
-          }
-        }),
-      ),
-    );
-  } else {
-    for (const profileId of targets) {
-      try {
-        await scan({ profileId, env });
-        checked.push(profileId);
-      } catch (error) {
-        const err = error instanceof Error ? error : new Error(String(error));
-        failed.push({ profileId, error: err.message });
-        options.onError?.(profileId, err);
-      }
+  const scanOne = async (profileId: string) => {
+    const report = (err: Error) => {
+      failed.push({ profileId, error: err.message });
+      options.onError?.(profileId, err);
+    };
+    try {
+      const result = await scan({ profileId, env });
+      checked.push(profileId);
+      for (const message of result.failed ?? []) report(new InboxError(message, 502));
+    } catch (error) {
+      report(error instanceof Error ? error : new Error(String(error)));
     }
+  };
+  if (isHosted(env)) {
+    await Promise.all(targets.map((profileId) => withReplyScanSlot(() => scanOne(profileId))));
+  } else {
+    for (const profileId of targets) await scanOne(profileId);
   }
 
   return { checked, failed };

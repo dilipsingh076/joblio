@@ -215,14 +215,16 @@ export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, is
     try {
       const res = await api.scanInbox();
       toast(
-        `Scanned ${res.scanned} messages — found ${res.replies.length} replies and ${res.bounces.length} bounces.`,
-        "success",
+        `Scanned ${res.scanned} messages — found ${res.replies.length} replies and ${res.bounces.length} bounces.` +
+          (res.failed?.length ? ` Not complete: ${res.failed.join(" ")}` : ""),
+        res.failed?.length ? "error" : "success",
       );
       onRefresh();
       void loadFollowUps();
       void loadOutreach();
     } catch (err) {
       toast(err instanceof Error ? err.message : "Inbox scan failed.", "error");
+      onRefresh();
     } finally {
       setScanning(false);
     }
@@ -346,10 +348,10 @@ export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, is
       </Card>
 
       {/* Error banner if last scan failed */}
-      {!isCompany && health?.inboxLastScan?.error && (
+      {(!isCompany || health?.inbox) && health?.inboxLastScan?.error && (
         <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="text-xs text-rose-800">
-            <span className="font-black">Last mailbox scan failed:</span> {health.inboxLastScan.error}
+            <span className="font-black">Last mailbox scan had a problem:</span> {health.inboxLastScan.error}
           </div>
           <button
             type="button"

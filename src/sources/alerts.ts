@@ -6,7 +6,7 @@ import { writeJsonAtomic, withFileLock } from "../atomic.js";
 import { DEFAULT_PROFILE_ID } from "../db.js";
 import { jobId } from "../id.js";
 import { InboxError, guardImap } from "../inbox.js";
-import { imapConfigFor, resolveMailboxes } from "../mailboxes.js";
+import { explainImapError, imapConfigFor, resolveMailboxes } from "../mailboxes.js";
 import { dataDirFor } from "../paths.js";
 import { readableRole } from "../ingest.js";
 import {
@@ -388,12 +388,8 @@ export async function scanAlerts(
   try {
     await client.connect();
   } catch (error) {
-    const message = (error as Error).message;
-    throw new InboxError(
-      /auth|credential|login/i.test(message)
-        ? `the mailbox refused the login — for Gmail this needs an app password, the same one SMTP uses (${message})`
-        : `could not reach ${config.host}:${config.port} — ${message}`,
-    );
+    await client.logout().catch(() => {});
+    throw new InboxError(`Could not read ${config.user}. ${explainImapError(error, config.host, config.pass)}`);
   }
 
   try {

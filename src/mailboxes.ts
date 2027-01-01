@@ -442,14 +442,45 @@ function explainSmtpError(error: unknown, host: string, pass: string): string {
   return `SMTP verification failed: ${safe}`;
 }
 
-function explainImapError(error: unknown, host: string, pass: string): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  const safe = redactSecrets(raw, pass);
-  if (/auth|credential|login|invalid|535|534|password not accepted/i.test(safe)) {
-    const gmailHint = /gmail\.com|googlemail\.com/i.test(host)
-      ? " Check that IMAP is enabled and use a Gmail app password."
+/**
+ * Why a mailbox could not be opened, in plain words.
+ *
+ * ImapFlow's own message for any refusal is only "Command failed". What the server said is in
+ * `response`/`responseText`, and that is the part that tells a wrong password from IMAP being off.
+ */
+export function explainImapError(error: unknown, host: string, pass: string): string {
+  const details = (typeof error === "object" && error !== null ? error : {}) as {
+    authenticationFailed?: boolean;
+    serverResponseCode?: string;
+    response?: unknown;
+    responseText?: string;
+  };
+  const said = typeof details.response === "string" && details.response ? details.response : details.responseText;
+  const answer = said ? redactSecrets(said, pass).replace(/\s+/g, " ").trim().slice(0, 200) : "";
+  const quoted = answer ? ` ${host} said: "${answer}"` : "";
+  const gmail = /gmail\.com|googlemail\.com/i.test(host);
+  const safe = redactSecrets(error instanceof Error ? error.message : String(error), pass);
+
+  if (/too many (?:simultaneous )?connections/i.test(answer)) {
+    return (
+      `Other programs are holding every connection ${host} allows for this mailbox, so the login is not the problem. ` +
+      `Close Apple Notes, Mail or any other program that uses this mailbox, then scan again.${quoted}`
+    );
+  }
+  if (/throttled|try again later|bandwidth|OVERQUOTA/i.test(`${answer} ${details.serverResponseCode ?? ""}`)) {
+    return `${host} is refusing connections for now. Wait a while, then scan again.${quoted}`;
+  }
+  if (/not enabled for imap|imap (?:access )?is disabled/i.test(answer)) {
+    return `IMAP is turned off for this mailbox. Turn it on in the mailbox's own settings.${quoted}`;
+  }
+  if (/web ?browser|web ?login/i.test(`${answer} ${details.serverResponseCode ?? ""}`)) {
+    return `${host} wants you to sign in once in a browser and confirm it is you, then scan again.${quoted}`;
+  }
+  if (details.authenticationFailed || /auth|credential|login|invalid|535|534|password not accepted/i.test(safe)) {
+    const gmailHint = gmail
+      ? " Create a new Gmail app password and save it for this mailbox: the old one stops working when it is deleted or the Google password changes."
       : "";
-    return `IMAP username and password were refused by ${host}.${gmailHint}`;
+    return `IMAP username and password were refused by ${host}.${gmailHint}${quoted}`;
   }
   if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(safe)) {
     return `No IMAP mail server found at "${host}". Check the host name.`;
@@ -460,7 +491,7 @@ function explainImapError(error: unknown, host: string, pass: string): string {
   if (/self.signed|certificate/i.test(safe)) {
     return `IMAP server ${host} presented a certificate that could not be verified.`;
   }
-  return `IMAP verification failed: ${safe}`;
+  return `${host} did not open the mailbox: ${safe}.${quoted}`;
 }
 
 async function defaultSmtpVerify(config: {
