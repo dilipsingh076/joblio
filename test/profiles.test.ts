@@ -191,7 +191,8 @@ test("two profiles keep independent status, replies, hidden_jobs, and share jobs
   const coJob = (await store.get("shared-1", "co1"))!;
   assert.equal(meJob.status, "REPLIED");
   assert.equal(meJob.stage, "interview");
-  assert.equal(meJob.notes, "B2B pitch angle"); // non-tracking field stays shared on jobs
+  assert.equal(coJob.notes, "B2B pitch angle");
+  assert.equal(meJob.notes, undefined); // one profile's notes never show for another
   assert.equal(coJob.status, "DRAFTED");
   assert.equal(coJob.sentAt, undefined);
   assert.equal(coJob.stage, undefined);

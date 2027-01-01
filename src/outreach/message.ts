@@ -1,9 +1,10 @@
-import { findUnsupportedClaim } from "../claims.js";
+import { DEFAULT_PROFILE_ID } from "../db.js";
+import { findProfileClaim } from "../claims.js";
+import { cvRecord } from "../cvdata.js";
 import { experienceFigure } from "../cvfacts.js";
 import { chatJson, OllamaError } from "../draft/ollama.js";
 import { findPlaceholder } from "../placeholders.js";
 import { loadProfile } from "../profile.js";
-import { findFabricatedSkills } from "../../shared/claims.js";
 import type { ParsedContact } from "./contacts.js";
 
 /**
@@ -45,8 +46,8 @@ export function unknownTag(message: Message): string | undefined {
 }
 
 /** A starting point that states nothing the profile does not. */
-export async function starterMessage(): Promise<Message> {
-  const { sender, cv, cvAttachment } = await loadProfile();
+export async function starterMessage(profileId = DEFAULT_PROFILE_ID): Promise<Message> {
+  const { sender, cv, cvAttachment } = await loadProfile(profileId);
   const years = experienceFigure(cv);
   const signature = [sender.name, sender.phone, ...Object.values(sender.links ?? {})].filter(Boolean);
   return {
@@ -67,8 +68,13 @@ const SCHEMA = {
   required: ["subject", "body"],
 } as const;
 
-export async function writeMessage(instructions: string): Promise<Message> {
-  const profile = await loadProfile();
+export async function writeMessage(
+  instructions: string,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<Message> {
+  const loaded = await loadProfile(profileId);
+  const record = await cvRecord(profileId);
+  const profile = { ...loaded, cv: record.text };
   const system = [
     "You write one short outreach email from a job seeker to a recruiter or hiring contact they have not met.",
     "The same email goes to many people, so write {name} where their first name goes and {company} for their company.",
@@ -88,7 +94,7 @@ export async function writeMessage(instructions: string): Promise<Message> {
   let last: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const result = await chatJson(system, user, SCHEMA);
+      const result = await chatJson(system, user, SCHEMA, { profileId });
       const message = {
         subject: String(result.subject ?? "").replace(/\s+/g, " ").trim(),
         body: String(result.body ?? "").trim(),
@@ -99,8 +105,7 @@ export async function writeMessage(instructions: string): Promise<Message> {
           ? "it was empty"
           : (unknownTag(message) ??
             findPlaceholder(filled.subject, filled.body) ??
-            findUnsupportedClaim(profile.answers, filled.subject, filled.body) ??
-            findFabricatedSkills(filled.body, profile.cv)[0]?.skill);
+            findProfileClaim(`${filled.subject}\n${filled.body}`, profile, record));
       if (fault) throw new OllamaError(`the message was rejected: ${fault}`, { retryable: true });
       return message;
     } catch (error) {

@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { dataDir } from "../paths.js";
+import { DEFAULT_PROFILE_ID } from "../db.js";
+import { dataDirFor } from "../paths.js";
 import { writeJsonAtomic } from "../atomic.js";
 import { DEFAULT_MODEL, estimateSeconds, type DraftField } from "./ollama.js";
 
@@ -22,7 +23,8 @@ import { DEFAULT_MODEL, estimateSeconds, type DraftField } from "./ollama.js";
  * cold model should not either.
  */
 
-const SPEED_FILE = (): string => join(dataDir(), "draft-speed.json");
+const speedFile = (profileId = DEFAULT_PROFILE_ID): string =>
+  join(dataDirFor(profileId), "draft-speed.json");
 
 /** Enough to be stable, few enough to follow a change of model within one run. */
 const KEEP = 20;
@@ -49,13 +51,16 @@ interface Sample {
   model: string;
 }
 
-let cache: Sample[] | undefined;
+const caches = new Map<string, Sample[]>();
 
-async function load(): Promise<Sample[]> {
-  if (cache) return cache;
+async function load(profileId = DEFAULT_PROFILE_ID): Promise<Sample[]> {
+  const file = speedFile(profileId);
+  const existing = caches.get(file);
+  if (existing) return existing;
+  let samples: Sample[];
   try {
-    const parsed = JSON.parse(await readFile(SPEED_FILE(), "utf8")) as { samples?: unknown };
-    cache = Array.isArray(parsed.samples)
+    const parsed = JSON.parse(await readFile(file, "utf8")) as { samples?: unknown };
+    samples = Array.isArray(parsed.samples)
       ? parsed.samples.flatMap((entry): Sample[] => {
           // Readable either way, so a file written before models were recorded still counts for
           // whatever model is loaded now rather than being thrown away.
@@ -73,18 +78,23 @@ async function load(): Promise<Sample[]> {
       : [];
   } catch {
     // No file yet, or an unreadable one. An estimate that starts from scratch is not an error.
-    cache = [];
+    samples = [];
   }
-  return cache;
+  caches.set(file, samples);
+  return samples;
 }
 
 /** Records one finished draft. Never throws: a failed write must not fail the run it measured. */
-export async function recordDraftSeconds(seconds: number): Promise<void> {
+export async function recordDraftSeconds(
+  seconds: number,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<void> {
   if (!Number.isFinite(seconds) || seconds < FLOOR_SECONDS || seconds > CEILING_SECONDS) return;
   try {
-    const samples = [...(await load()), { seconds, model: DEFAULT_MODEL }].slice(-KEEP);
-    cache = samples;
-    await writeJsonAtomic(SPEED_FILE(), { samples });
+    const file = speedFile(profileId);
+    const samples = [...(await load(profileId)), { seconds, model: DEFAULT_MODEL }].slice(-KEEP);
+    caches.set(file, samples);
+    await writeJsonAtomic(file, { samples });
   } catch {
     // Measuring is a convenience; drafting is the job.
   }
@@ -97,9 +107,11 @@ function median(values: number[]): number {
 }
 
 /** The measured figure, or undefined until enough drafts have been timed to mean anything. */
-export async function measuredSecondsPerDraft(): Promise<number | undefined> {
+export async function measuredSecondsPerDraft(
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<number | undefined> {
   // Only this model's timings: another model's are a measurement of something else.
-  const mine = (await load()).filter((sample) => sample.model === DEFAULT_MODEL);
+  const mine = (await load(profileId)).filter((sample) => sample.model === DEFAULT_MODEL);
   if (mine.length < MIN_SAMPLES) return undefined;
   return Math.round(median(mine.map((sample) => sample.seconds)));
 }
@@ -110,6 +122,9 @@ export async function measuredSecondsPerDraft(): Promise<number | undefined> {
  * Falls back to the token arithmetic until this machine has been measured, so a fresh clone still
  * shows something rather than nothing.
  */
-export async function secondsPerDraft(fields: DraftField[]): Promise<number> {
-  return (await measuredSecondsPerDraft()) ?? estimateSeconds(fields);
+export async function secondsPerDraft(
+  fields: DraftField[],
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<number> {
+  return (await measuredSecondsPerDraft(profileId)) ?? estimateSeconds(fields);
 }

@@ -1,5 +1,11 @@
 import "../env.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  AiQuotaError,
+  hasConfiguredHostedProvider,
+  providerConfigured,
+  resolveProvider,
+} from "../ai.js";
 import { loadProfile } from "../profile.js";
 import { join } from "node:path";
 import { DEFAULT_PROFILE_ID } from "../db.js";
@@ -9,6 +15,7 @@ import type { Draft, JobRecord } from "../types.js";
 import { claudeDisabledReason, draftWithClaude, hasResolvableCredential } from "./claude.js";
 import { available as ollamaAvailable, draftWithOllama, type DraftField } from "./ollama.js";
 import { draftFromTemplate } from "./template.js";
+import { cvRecord, cvVersion } from "../cvdata.js";
 import { draftFromFacts } from "./factual.js";
 import { draftCompanyPitch } from "./pitch.js";
 import { requiredSubject } from "../../shared/requirements.js";
@@ -107,8 +114,13 @@ export async function resolveChain(options: DraftOptions = {}): Promise<Provider
   }
 
   const chain: Provider[] = [];
-  if (hasResolvableCredential() && !claudeDisabledReason()) chain.push("claude");
-  if (await ollamaAvailable()) chain.push("ollama");
+  const configuredAi = resolveProvider();
+  if (configuredAi !== "ollama" && providerConfigured(configuredAi)) {
+    chain.push("ollama");
+  } else {
+    if (hasResolvableCredential() && !claudeDisabledReason()) chain.push("claude");
+    if ((await ollamaAvailable()) || hasConfiguredHostedProvider()) chain.push("ollama");
+  }
 
   // Fallback to static template is strictly disabled: emails must be dynamically
   // generated based on the actual job description.
@@ -132,17 +144,19 @@ async function runProvider(
   job: JobRecord,
   options: DraftOptions,
   existing: Draft | undefined,
+  profileId: string,
 ): Promise<Draft> {
-  if (provider === "facts") return draftFromFacts(job, await loadProfile());
-  if (provider === "claude") return draftWithClaude(job);
+  if (provider === "facts") return draftFromFacts(job, await loadProfile(profileId), await cvRecord(profileId));
+  if (provider === "claude") return draftWithClaude(job, profileId);
   if (provider === "ollama") {
     return draftWithOllama(job, {
       fields: options.fields ?? defaultFields(),
       base: options.merge ? existing : undefined,
       instructions: options.instructions,
+      profileId,
     });
   }
-  return draftFromTemplate(job);
+  return draftFromTemplate(job, undefined, profileId);
 }
 
 /**
@@ -163,7 +177,7 @@ export async function draftJob(job: JobRecord, options: DraftOptions = {}): Prom
     const profileRecord = assertProfileExists(profileId);
     if (profileRecord.type === "company") {
       const { company, facts } = await readCompanyData(profileId);
-      const draft = await draftCompanyPitch(job, company, facts);
+      const draft = await draftCompanyPitch(job, company, facts, { profileId });
       await writeDraft(job, draft, profileId);
       return { draft, cached: false, attempts: [] };
     }
@@ -177,23 +191,27 @@ export async function draftJob(job: JobRecord, options: DraftOptions = {}): Prom
   }
 
   const attempts: DraftResult["attempts"] = [];
+  // Read before writing starts: a CV changed while a slow model is at work must still show as changed.
+  const writtenFrom = cvVersion(await cvRecord(profileId));
 
   for (const provider of chain) {
     try {
-      const generated = await runProvider(provider, job, options, existing);
+      const generated = await runProvider(provider, job, options, existing, profileId);
       // Stamped here rather than inside each provider: they all quote the same profile, and one
       // of them forgetting would leave a letter whose source could not be identified later.
-      const profile = await loadProfile();
+      const profile = await loadProfile(profileId);
       const draft = {
         ...generated,
         // A subject the post dictates wins, whoever wrote the letter.
         subject: requiredSubject(job.raw ?? "", job.role, profile.sender.name) ?? generated.subject,
         resumeId: profile.resumeId,
         resumeLabel: profile.resumeLabel,
+        cvVersion: writtenFrom,
       };
-      await writeDraft(job, draft);
+      await writeDraft(job, draft, profileId);
       return { draft, cached: false, attempts };
     } catch (error) {
+      if (error instanceof AiQuotaError) throw error;
       attempts.push({
         provider,
         error: error instanceof Error ? error.message : String(error),

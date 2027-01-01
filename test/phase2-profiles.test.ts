@@ -319,8 +319,6 @@ test("companyRouteRefusal blocks disallowed send routes, scheduler, linkedin, an
     ["GET", "/api/outreach"],
     ["POST", "/api/outreach/send"],
     ["POST", "/api/outreach/test"],
-    ["GET", "/api/followups"],
-    ["POST", "/api/followups/send"],
     ["POST", "/api/reply/draft"],
     ["GET", "/api/autopilot"],
     ["POST", "/api/autopilot/trigger"],

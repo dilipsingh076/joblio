@@ -1,11 +1,33 @@
 import "./env.js";
+import * as ai from "./ai.js";
+import { AiQuotaError } from "./ai.js";
 import { type ChatTurn, draftFromInstruction, ReplyDraftError } from "./reply-draft.js";
 import { ReplyError, sendPersonalReply } from "./personal-reply.js";
-import { CompanyReplyError, sendCompanyMessage } from "./company-reply.js";
+import {
+  CompanyReplyError,
+  companyFollowUpsDue,
+  companyFollowUpText,
+  sendCompanyMessage,
+} from "./company-reply.js";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
+import {
+  AuthError,
+  checkAuthRateLimit,
+  clearSessionCookie,
+  effectiveSignupPolicy,
+  isHosted,
+  login,
+  logout,
+  parseSessionCookie,
+  sessionCookie,
+  sessionUser,
+  signup,
+  userOwnsProfile,
+} from "./auth.js";
 import * as batch from "./batch.js";
 import {
   CompanySendError,
@@ -30,11 +52,11 @@ import { readRequirements } from "../shared/requirements.js";
 import {
   appliedBefore,
   applicationBlock,
-  commitReservation,
   dailyLimit,
   dailyLimitReason,
-  followUpBlock,
-  releaseReservation,
+  deliver,
+  settleSends,
+  unsettledSends,
   reserveSend,
   sentToday,
 } from "./sendguard.js";
@@ -55,10 +77,12 @@ import {
 import * as alerts from "./sources/alerts.js";
 import * as imported from "./sources/imported.js";
 import * as registry from "./sources/registry.js";
+import { SAVED_TEXT_LIMIT } from "./sources/types.js";
 import * as ollama from "./draft/ollama.js";
 import { jobId } from "./id.js";
 import { parseJobList } from "./ingest.js";
 import * as mail from "./mail.js";
+import * as mailboxes from "./mailboxes.js";
 import { DEFAULT_PROFILE_ID } from "./db.js";
 import { ENV_FILE, ROOT } from "./paths.js";
 import { findPhone } from "./phone.js";
@@ -66,11 +90,14 @@ import { fillSenderGaps, loadProfile, profileGaps, writeSender } from "./profile
 import {
   ProfileError,
   companyRouteRefusal,
+  firstProfileForOwner,
   isCompanyProfile,
+  listProfiles,
   readCompanyData,
   resolveProfileId,
 } from "./profiles.js";
 import { handleProfiles } from "./profiles-routes.js";
+import { parseJobPath } from "./job-path.js";
 import { LeadError, addCompanyLead, importCompanyLeadsCsv } from "./leads.js";
 import { matchCompanyLead } from "../shared/company-match.js";
 import {
@@ -110,6 +137,7 @@ import { handleLinkedIn } from "./linkedin/routes.js";
 import { handleOutreach } from "./outreach/routes.js";
 import { loadPreferences, savePreferences } from "./preferences.js";
 import { generateFormAnswers } from "./draft/formanswers.js";
+import { cvChangedSince, cvDetails, cvRecord, cvVersion, saveCvEdits } from "./cvdata.js";
 
 dotenv.config({ path: ENV_FILE, quiet: true });
 
@@ -148,11 +176,11 @@ function sendBatchError(
   sendJson(response, status, { error: (error as Error).message });
 }
 
-async function sampleJob(id?: string): Promise<JobRecord | undefined> {
+async function sampleJob(id?: string, profileId = DEFAULT_PROFILE_ID): Promise<JobRecord | undefined> {
   // None of the real listings carry a company, so the clauses around one would
   // never be visible in a preview without an explicit complete example.
   if (id === EXAMPLE_JOB.id) return EXAMPLE_JOB;
-  const jobs = await store.load();
+  const jobs = await store.load(profileId);
   if (id) {
     const wanted = jobs.find((job) => job.id === id);
     if (wanted) return wanted;
@@ -162,35 +190,300 @@ async function sampleJob(id?: string): Promise<JobRecord | undefined> {
   );
 }
 
-const HOST = "127.0.0.1";
-const PORT = Number(process.env.UI_PORT ?? 4321);
+const HOST = process.env.HOST?.trim() || "127.0.0.1";
+const PORT = Number(process.env.PORT ?? process.env.UI_PORT ?? 4321);
+const STATE_CHANGING_METHODS = new Set(["POST", "PUT", "DELETE", "PATCH"]);
 
-/**
- * The page can trigger email sends and reads your CV, so it is bound to
- * loopback only. The Host check additionally blocks DNS-rebinding, where a
- * hostile page resolves its own domain to 127.0.0.1 and talks to this server
- * from the browser's context.
- */
-const ALLOWED_HOSTS = new Set([
-  `127.0.0.1:${PORT}`,
-  `localhost:${PORT}`,
-  `[::1]:${PORT}`,
-  `127.0.0.1:5180`,
-  `localhost:5180`,
-]);
-
-function isAllowedHost(request: IncomingMessage): boolean {
-  const host = request.headers.host;
-  return typeof host === "string" && ALLOWED_HOSTS.has(host);
+function configuredSiteOrigin(): URL | undefined {
+  const raw = process.env.SITE_ORIGIN?.trim();
+  if (!raw) return undefined;
+  try {
+    return new URL(raw);
+  } catch {
+    return undefined;
+  }
 }
 
-function sendJson(response: ServerResponse, status: number, body: unknown): void {
+/**
+ * The page can trigger email sends and reads your CV, so locally it is bound to
+ * loopback only. The Host check additionally blocks DNS-rebinding, where a
+ * hostile page resolves its own domain to 127.0.0.1 and talks to this server
+ * from the browser's context. When SITE_ORIGIN is set (hosted mode), its host
+ * and origin are also permitted.
+ */
+function allowedHosts(): Set<string> {
+  const hosts = new Set([
+    `127.0.0.1:${PORT}`,
+    `localhost:${PORT}`,
+    `[::1]:${PORT}`,
+    `127.0.0.1:5180`,
+    `localhost:5180`,
+  ]);
+  const site = configuredSiteOrigin();
+  if (site) hosts.add(site.host);
+  return hosts;
+}
+
+function allowedOrigins(): Set<string> {
+  const origins = new Set([
+    `http://127.0.0.1:${PORT}`,
+    `http://localhost:${PORT}`,
+    `http://[::1]:${PORT}`,
+    `http://127.0.0.1:5180`,
+    `http://localhost:5180`,
+  ]);
+  const site = configuredSiteOrigin();
+  if (site) origins.add(site.origin);
+  return origins;
+}
+
+export function isAllowedHost(request: IncomingMessage): boolean {
+  const host = request.headers.host;
+  return typeof host === "string" && allowedHosts().has(host);
+}
+
+export function isAllowedOrigin(request: IncomingMessage): boolean {
+  if (request.headers["sec-fetch-site"] === "cross-site") return false;
+  const origin = request.headers.origin;
+  if (origin === undefined) return true;
+  if (typeof origin !== "string" || origin === "null") return false;
+  return allowedOrigins().has(origin);
+}
+
+function sendJson(
+  response: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   const text = JSON.stringify(body);
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
+    ...extraHeaders,
   });
   response.end(text);
+}
+
+function publicProfileSummary(userId: string): Array<{ id: string; name: string; type: string }> {
+  return listProfiles(userId).map((p) => ({ id: p.id, name: p.name, type: p.type }));
+}
+
+async function handleAuth(
+  path: string,
+  method: string,
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<boolean> {
+  if (!path.startsWith("/api/auth/")) return false;
+
+  if (path === "/api/auth/signup" && method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readJsonBody(request);
+    } catch (error) {
+      sendJson(response, 400, { error: (error as Error).message });
+      return true;
+    }
+    const ip = request.socket?.remoteAddress ?? "unknown";
+    const email = typeof body.email === "string" ? body.email : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const inviteCode = typeof body.inviteCode === "string" ? body.inviteCode : undefined;
+    const limit = checkAuthRateLimit(ip, email);
+    if (!limit.allowed) {
+      sendJson(
+        response,
+        429,
+        { error: "Too many attempts. Please try again later." },
+        { "retry-after": String(limit.retryAfterSeconds) },
+      );
+      return true;
+    }
+    try {
+      const user = await signup(email, password, { inviteCode });
+      const loggedIn = await login(email, password);
+      sendJson(
+        response,
+        201,
+        {
+          hosted: true,
+          user: { id: user.id, email: user.email },
+          profiles: publicProfileSummary(user.id),
+          signup: effectiveSignupPolicy(),
+        },
+        { "set-cookie": sessionCookie(loggedIn.token) },
+      );
+    } catch (error) {
+      if (error instanceof AuthError) {
+        sendJson(response, error.status, { error: error.message });
+      } else {
+        sendJson(response, 400, { error: (error as Error).message });
+      }
+    }
+    return true;
+  }
+
+  if (path === "/api/auth/login" && method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readJsonBody(request);
+    } catch (error) {
+      sendJson(response, 400, { error: (error as Error).message });
+      return true;
+    }
+    const ip = request.socket?.remoteAddress ?? "unknown";
+    const email = typeof body.email === "string" ? body.email : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const limit = checkAuthRateLimit(ip, email);
+    if (!limit.allowed) {
+      sendJson(
+        response,
+        429,
+        { error: "Too many attempts. Please try again later." },
+        { "retry-after": String(limit.retryAfterSeconds) },
+      );
+      return true;
+    }
+    try {
+      const result = await login(email, password);
+      sendJson(
+        response,
+        200,
+        {
+          hosted: true,
+          user: { id: result.user.id, email: result.user.email },
+          profiles: publicProfileSummary(result.user.id),
+          signup: effectiveSignupPolicy(),
+        },
+        { "set-cookie": sessionCookie(result.token) },
+      );
+    } catch (error) {
+      if (error instanceof AuthError) {
+        sendJson(response, error.status, { error: error.message });
+      } else {
+        sendJson(response, 401, { error: "Invalid email or password" });
+      }
+    }
+    return true;
+  }
+
+  if (path === "/api/auth/logout" && method === "POST") {
+    const token = parseSessionCookie(request.headers.cookie);
+    logout(token);
+    sendJson(response, 200, { ok: true }, { "set-cookie": clearSessionCookie() });
+    return true;
+  }
+
+  if (path === "/api/auth/me" && method === "GET") {
+    const signupMode = effectiveSignupPolicy();
+    const user = sessionUser(request.headers.cookie);
+    if (!user) {
+      sendJson(response, 401, { hosted: true, signup: signupMode, error: "not signed in" });
+      return true;
+    }
+    sendJson(response, 200, {
+      hosted: true,
+      user: { id: user.id, email: user.email },
+      profiles: publicProfileSummary(user.id),
+      signup: signupMode,
+    });
+    return true;
+  }
+
+  sendJson(response, 404, { error: `no route for ${method} ${path}` });
+  return true;
+}
+
+async function handleMailboxes(
+  path: string,
+  method: string,
+  request: IncomingMessage,
+  response: ServerResponse,
+  profileId: string,
+): Promise<boolean> {
+  if (path !== "/api/mailboxes" && !path.startsWith("/api/mailboxes/")) return false;
+  if (STATE_CHANGING_METHODS.has(method) && !isAllowedOrigin(request)) {
+    sendJson(response, 403, { error: "cross-site request refused" });
+    return true;
+  }
+  try {
+    if (path === "/api/mailboxes" && method === "GET") {
+      sendJson(response, 200, {
+        mailboxes: mailboxes.list(profileId),
+        encryption: mailboxes.mailboxEncryptionStatus(),
+        providers: mailboxes.mailboxPresets(),
+      });
+      return true;
+    }
+
+    if (path === "/api/mailboxes" && method === "POST") {
+      const body = await readJsonBody(request);
+      const created = await mailboxes.create(profileId, {
+        label: body.label,
+        from: body.from,
+        smtp: body.smtp,
+        imap: body.imap,
+      });
+      sendJson(response, 201, { mailbox: created });
+      return true;
+    }
+
+    if (path === "/api/mailboxes/env-status" && method === "GET") {
+      sendJson(response, 200, await mailboxes.envStatus(profileId));
+      return true;
+    }
+
+    if (path === "/api/mailboxes/import-env" && method === "POST") {
+      const body = await readJsonBody(request);
+      const envIds = Array.isArray(body.envIds)
+        ? body.envIds.filter((v): v is string => typeof v === "string")
+        : undefined;
+      const assignments =
+        typeof body.assignments === "object" && body.assignments !== null && !Array.isArray(body.assignments)
+          ? (Object.fromEntries(
+              Object.entries(body.assignments as Record<string, unknown>).filter(
+                (entry): entry is [string, string] => typeof entry[1] === "string",
+              ),
+            ) as Record<string, string>)
+          : undefined;
+      const result = await mailboxes.importFromEnv(profileId, { envIds, assignments });
+      sendJson(response, 200, result);
+      return true;
+    }
+
+    const match = /^\/api\/mailboxes\/([^/]+)(\/test)?$/.exec(path);
+    if (!match) {
+      sendJson(response, 404, { error: `no route for ${method} ${path}` });
+      return true;
+    }
+    const id = decodeURIComponent(match[1]!);
+    const action = match[2];
+
+    if (action === "/test" && method === "POST") {
+      const result = await mailboxes.test(profileId, id);
+      sendJson(response, 200, result);
+      return true;
+    }
+
+    if (!action && method === "DELETE") {
+      if (!mailboxes.remove(profileId, id)) {
+        sendJson(response, 404, { error: "Mailbox not found" });
+        return true;
+      }
+      sendJson(response, 200, { deleted: true, id });
+      return true;
+    }
+
+    sendJson(response, 405, { error: `method ${method} not allowed for ${path}` });
+    return true;
+  } catch (error) {
+    if (error instanceof mailboxes.MailboxError) {
+      sendJson(response, error.status, { error: error.message });
+      return true;
+    }
+    sendJson(response, 400, { error: (error as Error).message });
+    return true;
+  }
 }
 
 async function readJsonBody(request: IncomingMessage): Promise<Record<string, unknown>> {
@@ -303,9 +596,24 @@ function withLinks(job: JobRecord): JobRecord & { kind: JobKind; sourceUrl?: str
   return { ...job, kind: effectiveJobKind(job), sourceUrl: sourceUrlOf(job) };
 }
 
+/** This job's mail whose outcome is unknown, while it still matters: same address, and nothing recorded since. */
+function unsettledFor(job: JobRecord, unsettled: ReturnType<typeof unsettledSends>) {
+  const send = unsettled.get(job.id);
+  if (!send || send.address !== job.contactEmail?.trim().toLowerCase()) return undefined;
+  return (send.purpose === "followup" ? job.followUpSentAt : job.sentAt) ? undefined : send;
+}
+
+/** The CV that letters are compared with. */
+async function currentCv(profileId: string) {
+  return { version: cvVersion(await cvRecord(profileId)), resumeId: (await loadProfile(profileId)).resumeId };
+}
+
 async function jobDetail(job: JobRecord, profileId = DEFAULT_PROFILE_ID) {
   const draft = await readDraft(job.id, profileId);
   const companyProfile = isCompanyProfile(profileId);
+  const cvChanged = Boolean(
+    draft && !companyProfile && !job.sentAt && cvChangedSince(draft, await currentCv(profileId)),
+  );
 
   let preview: string | undefined;
   let previewHash: string | undefined;
@@ -322,7 +630,7 @@ async function jobDetail(job: JobRecord, profileId = DEFAULT_PROFILE_ID) {
 
   if (companyProfile) {
     const { company, facts } = await readCompanyData(profileId);
-    const mailbox = mail.companyMailboxStatus(company.mailboxId);
+    const mailbox = mail.companyMailboxStatus(company.mailboxId, process.env, profileId);
     mailboxId = company.mailboxId || undefined;
     mailboxFrom = mailbox.from;
     if (mailbox.ok && mailbox.id) {
@@ -346,12 +654,12 @@ async function jobDetail(job: JobRecord, profileId = DEFAULT_PROFILE_ID) {
         blockedReason = formatCompanyClaimErrors(issues);
       } else {
         try {
-          const message = await mail.prepareCompany(job, draft, company, facts);
+          const message = await mail.prepareCompany(job, draft, company, facts, process.env, profileId);
           preview = mail.renderPreview(message);
           previewHash = mail.messageHash(message, profileId, job.id);
           blockedReason = job.sentAt
             ? undefined
-            : ((await applicationBlock(job, await store.load(profileId))) ??
+            : ((await applicationBlock(job, await store.load(profileId), profileId)) ??
               (await dailyLimitReason(message.account)));
           sendable = !blockedReason && !job.sentAt;
         } catch (error) {
@@ -364,15 +672,15 @@ async function jobDetail(job: JobRecord, profileId = DEFAULT_PROFILE_ID) {
     }
   } else if (draft) {
     try {
-      preview = mail.renderPreview(await mail.prepare(job, draft));
-      blockedReason = job.sentAt ? undefined : await applicationBlock(job, await store.load(profileId));
+      preview = mail.renderPreview(await mail.prepare(job, draft, undefined, profileId));
+      blockedReason = job.sentAt ? undefined : await applicationBlock(job, await store.load(profileId), profileId);
       sendable = !blockedReason && !job.sentAt;
     } catch (error) {
       blockedReason = (error as Error).message;
     }
 
     try {
-      const prepared = await whatsapp.prepare(job, draft);
+      const prepared = await whatsapp.prepare(job, draft, profileId);
       whatsappLink = prepared.link;
       whatsappMessage = prepared.message;
     } catch (error) {
@@ -380,8 +688,11 @@ async function jobDetail(job: JobRecord, profileId = DEFAULT_PROFILE_ID) {
     }
   }
 
+  const maybeSent = unsettledFor(job, unsettledSends(profileId));
   return {
     job: withLinks(job),
+    ...(maybeSent ? { maybeSent } : {}),
+    ...(cvChanged ? { cvChanged } : {}),
     draft: draft ?? null,
     preview,
     ...(previewHash ? { previewHash } : {}),
@@ -474,13 +785,61 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     return;
   }
 
-  // Every API route resolves and validates ?profile=<id> (default "me"); unknown or invalid ids error.
+  // Every API route resolves and validates ?profile=<id>.
+  // In hosted mode (HOSTED=1), every /api/* route except /api/auth/* requires a valid session
+  // (unauthenticated GET /api/health returns a minimal { ok: true } for uptime checks),
+  // and every resolved profile must belong to the session user.
   let profileId = DEFAULT_PROFILE_ID;
   let isCompany = false;
+  /** Owner to put on a job this request adds by hand: only that profile sees it. Local mode shares with your own profiles. */
+  let privateOwner: string | undefined;
   if (path.startsWith("/api/")) {
-    profileId = resolveProfileId(url.searchParams.get("profile"));
-    if (await handleProfiles(url, method, request, response, { sendJson, readJsonBody })) return;
+    if (isHosted()) {
+      if (STATE_CHANGING_METHODS.has(method) && !isAllowedOrigin(request)) {
+        sendJson(response, 403, { error: "cross-site request refused" });
+        return;
+      }
+      if (await handleAuth(path, method, request, response)) return;
+
+      const user = sessionUser(request.headers.cookie);
+      if (!user) {
+        if (path === "/api/health" && method === "GET") {
+          sendJson(response, 200, { ok: true });
+          return;
+        }
+        sendJson(response, 401, { error: "not signed in" });
+        return;
+      }
+      if (await handleProfiles(url, method, request, response, { sendJson, readJsonBody, ownerUserId: user.id })) {
+        return;
+      }
+
+      const requestedProfile = url.searchParams.get("profile")?.trim();
+      if (!requestedProfile) {
+        const first = firstProfileForOwner(user.id);
+        if (!first) {
+          sendJson(response, 404, { error: "unknown profile" });
+          return;
+        }
+        profileId = first.id;
+      } else {
+        if (!userOwnsProfile(user.id, requestedProfile)) {
+          sendJson(response, 404, { error: "unknown profile" });
+          return;
+        }
+        profileId = requestedProfile;
+      }
+    } else {
+      if (path === "/api/auth/me" && method === "GET") {
+        sendJson(response, 200, { hosted: false });
+        return;
+      }
+      profileId = resolveProfileId(url.searchParams.get("profile"));
+      if (await handleProfiles(url, method, request, response, { sendJson, readJsonBody })) return;
+    }
+
     isCompany = isCompanyProfile(profileId);
+    privateOwner = isCompany || isHosted() ? profileId : undefined;
     if (isCompany) {
       const refusal = companyRouteRefusal(method, path);
       if (refusal) {
@@ -488,13 +847,16 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         return;
       }
     }
+    if (await handleMailboxes(path, method, request, response, profileId)) return;
   }
 
   if (path === "/api/health" && method === "GET") {
     if (isCompany) {
       const { company } = await readCompanyData(profileId);
-      const mailbox = mail.companyMailboxStatus(company.mailboxId);
+      const mailbox = mail.companyMailboxStatus(company.mailboxId, process.env, profileId);
       const mailboxId = mailbox.ok && mailbox.id ? mailbox.id : undefined;
+      const profileMailboxes = mailboxes.list(profileId);
+      const matchedDb = mailboxId ? profileMailboxes.find((m) => m.accountId === mailboxId) : undefined;
       sendJson(response, 200, {
         profileId,
         profileType: "company",
@@ -509,51 +871,69 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         smtp: mailbox.ok && mailbox.from ? `${mailbox.from} (mailbox ${mailbox.id})` : null,
         smtpAccounts:
           mailbox.ok && mailbox.id && mailbox.from
-            ? [{ id: mailbox.id, from: mailbox.from, host: mailbox.host ?? "" }]
+            ? [
+                {
+                  id: mailbox.id,
+                  from: mailbox.from,
+                  host: mailbox.host ?? "",
+                  ...(matchedDb
+                    ? { label: matchedDb.label, source: "db" as const, verifiedAt: matchedDb.verifiedAt }
+                    : { source: "env" as const }),
+                },
+              ]
             : [],
-        sendingArmed: Boolean(mailboxId && mail.sendingAllowed(process.env, mailboxId)),
+        sendingArmed: Boolean(mailboxId && mail.sendingAllowed(process.env, mailboxId, profileId)),
         whatsappApi: false,
         defaultDelaySeconds: mail.sendDelaySeconds(),
         ollama: await ollama.status(),
         emailOnly: emailOnly(),
         draftFields: defaultFields(),
-        secondsPerDraft: await secondsPerDraft(defaultFields()),
-        secondsPerDraftMeasured: (await measuredSecondsPerDraft()) !== undefined,
-        inbox: mailbox.ok && inbox.companyInboxAvailable(company.mailboxId),
+        secondsPerDraft: await secondsPerDraft(defaultFields(), profileId),
+        secondsPerDraftMeasured: (await measuredSecondsPerDraft(profileId)) !== undefined,
+        inbox: mailbox.ok && inbox.companyInboxAvailable(company.mailboxId, process.env, profileId),
         inboxLastScan: inbox.lastScan(profileId) ?? null,
         followUpAfterDays: followup.waitDays(),
         addressCooldownDays: batch.addressCooldownDays(),
       });
       return;
     }
-    const profile = await loadProfile();
-    let smtp: string | undefined;
-    try {
-      const config = mail.readSmtpConfig();
-      smtp = `${config.user} via ${config.host}:${config.port}`;
-    } catch (error) {
-      smtp = undefined;
-    }
+    const profile = await loadProfile(profileId);
+    const accounts = mailboxes.resolveMailboxes(profileId, process.env);
+    const first = accounts[0];
+    const smtp = first ? `${first.from} via ${first.host}` : undefined;
+    const sendingArmed = accounts.some(
+      (a) => !a.problem && mail.sendingAllowed(process.env, a.id, profileId),
+    );
     sendJson(response, 200, {
       model: MODEL,
       claudeCredential: hasResolvableCredential(),
       profileGaps: profileGaps(profile),
       smtp: smtp ?? null,
-      smtpAccounts: mail.smtpAccounts(),
-      sendingArmed: mail.sendingAllowed(),
+      smtpAccounts: accounts,
+      sendingArmed,
       whatsappApi: whatsapp.apiSendingAvailable(),
       defaultDelaySeconds: mail.sendDelaySeconds(),
       ollama: await ollama.status(),
       emailOnly: emailOnly(),
       draftFields: defaultFields(),
-      secondsPerDraft: await secondsPerDraft(defaultFields()),
+      secondsPerDraft: await secondsPerDraft(defaultFields(), profileId),
       // Whether that number came from a stopwatch or from token arithmetic. The UI says which, because
       // an estimate that has never been checked against this machine deserves to be read as a guess.
-      secondsPerDraftMeasured: (await measuredSecondsPerDraft()) !== undefined,
-      inbox: inbox.available(),
-      inboxLastScan: inbox.lastScan(),
+      secondsPerDraftMeasured: (await measuredSecondsPerDraft(profileId)) !== undefined,
+      inbox: inbox.available(process.env, profileId),
+      inboxLastScan: inbox.lastScan(profileId),
       followUpAfterDays: followup.waitDays(),
       addressCooldownDays: batch.addressCooldownDays(),
+    });
+    return;
+  }
+
+  if (path === "/api/ai/usage" && method === "GET") {
+    const usage = ai.getAiUsage(profileId);
+    sendJson(response, 200, {
+      provider: usage.provider,
+      used: usage.used,
+      limit: usage.limit,
     });
     return;
   }
@@ -568,15 +948,15 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
      * solely against company.json and facts.md (shared/company-match.ts), omitting
      * `fit` altogether when there is nothing to score against.
      */
-    const fits: Awaited<ReturnType<typeof rankAll>> = isCompany ? new Map() : await rankAll(jobs);
-    const applied = appliedBefore(jobs, (await sentlog.all()).map((e) => e.address));
-    const drafted = await Promise.all(jobs.map(async (job) => Boolean(await readDraft(job.id, profileId))));
+    const fits: Awaited<ReturnType<typeof rankAll>> = isCompany ? new Map() : await rankAll(jobs, undefined, profileId);
+    const applied = appliedBefore(jobs, (await sentlog.all(profileId)).map((e) => e.address));
+    const drafts = await Promise.all(jobs.map((job) => readDraft(job.id, profileId)));
+    const cvNow = isCompany ? undefined : await currentCv(profileId);
     const blocked = isCompany
       ? await Promise.all(
           jobs.map(async (job, index) => {
-            if (!drafted[index] || !companyData) return undefined;
-            const draft = await readDraft(job.id, profileId);
-            if (!draft) return undefined;
+            const draft = drafts[index];
+            if (!draft || !companyData) return undefined;
             const placeholder = findPlaceholder(draft.subject, draft.emailBody);
             if (placeholder) {
               return `Pitch contains an unfilled placeholder ${JSON.stringify(placeholder)}.`;
@@ -591,14 +971,15 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
           }),
         )
       : await Promise.all(
-          jobs.map(async (job) => {
-            if (job.status !== "DRAFTED" || !job.contactEmail) return undefined;
-            const draft = await readDraft(job.id, profileId);
-            if (!draft) return undefined;
-            return mail.prepare(job, draft).then(() => undefined, (error: Error) => error.message);
+          jobs.map(async (job, index) => {
+            const draft = drafts[index];
+            if (!draft || job.status !== "DRAFTED" || !job.contactEmail) return undefined;
+            return mail.prepare(job, draft, undefined, profileId).then(() => undefined, (error: Error) => error.message);
           }),
         );
+    const unsettled = unsettledSends(profileId);
     const rows = jobs.map((job, index) => {
+      const maybeSent = unsettledFor(job, unsettled);
       const fit = companyData
         ? matchCompanyLead(job, companyData.company, companyData.facts)
         : fits.get(job.id);
@@ -615,8 +996,12 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         ...withLinks(job),
         ...(fit ? { fit } : {}),
         ...(relevance ? { relevance } : {}),
-        hasDraft: drafted[index],
-        blockedReason: blocked[index],
+        hasDraft: Boolean(drafts[index]),
+        ...(cvNow && !job.sentAt && drafts[index] && cvChangedSince(drafts[index], cvNow) ? { cvChanged: true } : {}),
+        blockedReason:
+          maybeSent?.purpose === "application"
+            ? `This may already have gone to ${maybeSent.address}. Open it and say whether it did.`
+            : blocked[index],
         appliedBefore: applied.get(job.id),
         deadAddress: job.contactEmail && !job.sentAt ? knownDead(job.contactEmail) : undefined,
         stale: job.status === "NEW" && Date.now() - Date.parse(job.addedAt) > 60 * 86_400_000,
@@ -637,7 +1022,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     const jobs = await store.load(profileId);
     const scores = isCompany
       ? new Map<string, number>()
-      : new Map([...(await rankAll(jobs))].map(([id, fit]) => [id, fit.score]));
+      : new Map([...(await rankAll(jobs, undefined, profileId))].map(([id, fit]) => [id, fit.score]));
     sendJson(response, 200, insights(jobs, scores));
     return;
   }
@@ -658,15 +1043,15 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       emailSent: jobs.filter((job) => job.sentAt).length,
       whatsappSent: jobs.filter((job) => job.whatsappSentAt).length,
       withErrors: jobs.filter((job) => job.lastError).length,
-      likelyMismatch: isCompany ? 0 : [...(await assessAll(jobs)).values()].filter((f) => f.likelyMismatch).length,
+      likelyMismatch: isCompany ? 0 : [...(await assessAll(jobs, undefined, profileId)).values()].filter((f) => f.likelyMismatch).length,
       batches: (await batch.listBatches(profileId)).length,
     });
     return;
   }
 
-  // Shared suppression list (applies to `me` and every company profile).
+  // Shared suppression list (applies globally; in hosted mode GET returns only this profile's entries).
   if (path === "/api/suppression" && method === "GET") {
-    sendJson(response, 200, { entries: suppression.list() });
+    sendJson(response, 200, { entries: suppression.list(isHosted() ? profileId : undefined) });
     return;
   }
 
@@ -790,12 +1175,15 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     }
 
     const existing = new Set((await store.load(profileId)).map((job) => job.id));
-    let id = jobId(company, role || "role");
-    for (let n = 2; existing.has(id); n++) id = `${jobId(company, role || "role")}-${n}`;
+    // An owned job carries its owner in the id: another person may have added the same company and role.
+    const baseId = `${privateOwner ? `${privateOwner}-` : ""}${jobId(company, role || "role")}`.slice(0, 110);
+    let id = baseId;
+    for (let n = 2; existing.has(id); n++) id = `${baseId}-${n}`;
 
     const record: JobRecord = {
       id,
       kind: isJobKind(body.kind) && body.kind !== "lead" ? body.kind : "job",
+      ...(privateOwner ? { ownerProfileId: privateOwner } : {}),
       company,
       role: role || "Unspecified Role",
       contactEmail: str(body.contactEmail),
@@ -819,6 +1207,10 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     return;
   }
   if (path === "/api/templates" && method === "PUT") {
+    if (isHosted()) {
+      sendJson(response, 403, { error: "Shared templates cannot be edited in hosted mode." });
+      return;
+    }
     const body = await readJsonBody(request);
     const key = typeof body.key === "string" ? body.key : "";
     if (!isTemplateKey(key)) {
@@ -842,14 +1234,14 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       sendJson(response, 400, { error: "content must be a string" });
       return;
     }
-    const sample = await sampleJob(typeof body.jobId === "string" ? body.jobId : undefined);
+    const sample = await sampleJob(typeof body.jobId === "string" ? body.jobId : undefined, profileId);
     if (!sample) {
       sendJson(response, 400, { error: "no jobs loaded to preview against — add data first" });
       return;
     }
     try {
-      const rendered = await renderTemplate(body.content, sample);
-      const values = await templateValues(sample);
+      const rendered = await renderTemplate(body.content, sample, profileId);
+      const values = await templateValues(sample, undefined, profileId);
       sendJson(response, 200, {
         rendered,
         words: rendered.trim() ? rendered.trim().split(/\s+/).length : 0,
@@ -880,22 +1272,29 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       });
       return;
     }
-    const status = await ollama.status();
-    if (!status.reachable || !status.modelPresent) {
-      sendJson(response, 503, {
-        error: `Ollama is not ready — ${status.reachable ? `run: ollama pull ${status.model}` : `start it with: ollama serve`}`,
-      });
-      return;
+    const useHosted = ai.hasConfiguredHostedProvider();
+    if (!useHosted) {
+      const status = await ollama.status();
+      if (!status.reachable || !status.modelPresent) {
+        sendJson(response, 503, {
+          error: `Ollama is not ready — ${status.reachable ? `run: ollama pull ${status.model}` : `start it with: ollama serve`}`,
+        });
+        return;
+      }
     }
-    const sample = await sampleJob(typeof body.jobId === "string" ? body.jobId : undefined);
+    const sample = await sampleJob(typeof body.jobId === "string" ? body.jobId : undefined, profileId);
     if (!sample) {
       sendJson(response, 400, { error: "no jobs loaded to check the template against" });
       return;
     }
     try {
       const current = (await readTemplates()).find((entry) => entry.key === key)?.content ?? "";
-      sendJson(response, 200, await generateTemplate(key, sample, current));
+      sendJson(response, 200, await generateTemplate(key, sample, current, profileId));
     } catch (error) {
+      if (error instanceof AiQuotaError) {
+        sendJson(response, 429, { error: error.message });
+        return;
+      }
       sendJson(response, 502, { error: (error as Error).message });
     }
     return;
@@ -965,6 +1364,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       const result = await alerts.scanAlerts({
         sinceDays: typeof body.sinceDays === "number" ? body.sinceDays : undefined,
         limit: typeof body.limit === "number" ? body.limit : undefined,
+        profileId,
       });
       sendJson(response, 200, result);
     } catch (error) {
@@ -974,18 +1374,18 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
 
   if (path === "/api/sources/alerts" && method === "GET") {
-    sendJson(response, 200, await alerts.alertStatus());
+    sendJson(response, 200, await alerts.alertStatus(profileId));
     return;
   }
 
   if (path === "/api/sources/alerts" && method === "DELETE") {
-    sendJson(response, 200, { removed: await alerts.clearAlerts(), ...(await alerts.alertStatus()) });
+    sendJson(response, 200, { removed: await alerts.clearAlerts(profileId), ...(await alerts.alertStatus(profileId)) });
     return;
   }
 
   // LinkedIn through your own session: status, search, invites, messages. See src/linkedin/.
   if (await handleLinkedIn(path, method, request, response, { sendJson, readJsonBody })) return;
-  if (await handleOutreach(url, method, request, response, { sendJson, readJsonBody })) return;
+  if (await handleOutreach(url, method, request, response, { sendJson, readJsonBody, profileId })) return;
 
   /**
    * The CV, uploaded from the UI.
@@ -1003,7 +1403,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
    * that keeps the index and the files agreeing.
    */
   if (path === "/api/cv" && method === "GET") {
-    sendJson(response, 200, await cvStatus());
+    sendJson(response, 200, await cvStatus(profileId));
     return;
   }
 
@@ -1015,7 +1415,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
    * future letter on whatever was uploaded last.
    */
   if (path === "/api/resumes" && method === "GET") {
-    sendJson(response, 200, { ...(await listResumes()), status: await cvStatus() });
+    sendJson(response, 200, { ...(await listResumes(profileId)), status: await cvStatus(profileId) });
     return;
   }
 
@@ -1034,14 +1434,14 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         }
         chunks.push(Buffer.from(chunk as Buffer));
       }
-      const { entry, parsed, library } = await addResume(filename, Buffer.concat(chunks), label);
+      const { entry, parsed, library } = await addResume(filename, Buffer.concat(chunks), label, profileId);
       /**
        * The resume is read for its contact details too, not just its text.
        *
        * Only blanks are filled — see fillSenderGaps. `filled` says what it took, so the screen can
        * report it instead of leaving the user to spot that four fields changed on another tab.
        */
-      const { filled } = await fillSenderGaps(parsed.contact);
+      const { filled } = await fillSenderGaps(parsed.contact, profileId);
       sendJson(response, 200, {
         entry,
         notes: parsed.notes,
@@ -1049,7 +1449,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         contact: parsed.contact,
         filled,
         ...library,
-        status: await cvStatus(),
+        status: await cvStatus(profileId),
       });
     } catch (error) {
       sendJson(response, error instanceof CvError ? 400 : 500, { error: (error as Error).message });
@@ -1057,28 +1457,37 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     return;
   }
 
-  const resumeMatch = /^\/api\/resumes\/([^/]+)(\/activate|\/text)?$/.exec(path);
+  const resumeMatch = /^\/api\/resumes\/([^/]+)(\/activate|\/text|\/details)?$/.exec(path);
   if (resumeMatch) {
     const id = decodeURIComponent(resumeMatch[1]!);
     const action = resumeMatch[2];
     try {
       if (action === "/activate" && method === "POST") {
-        sendJson(response, 200, { ...(await setActive(id)), status: await cvStatus() });
+        sendJson(response, 200, { ...(await setActive(id, profileId)), status: await cvStatus(profileId) });
         return;
       }
       // Any resume's text, so two can be compared before one is chosen.
       if (action === "/text" && method === "GET") {
-        sendJson(response, 200, await resumeText(id));
+        sendJson(response, 200, await resumeText(id, profileId));
+        return;
+      }
+      // What was read from this resume, with the person's corrections. Matching and the claim check use it.
+      if (action === "/details" && method === "GET") {
+        sendJson(response, 200, await cvDetails(id, profileId));
+        return;
+      }
+      if (action === "/details" && method === "PUT") {
+        sendJson(response, 200, await saveCvEdits(id, await readJsonBody(request), profileId));
         return;
       }
       if (!action && method === "PATCH") {
         const body = await readJsonBody(request);
         const label = typeof body.label === "string" ? body.label : "";
-        sendJson(response, 200, { ...(await renameResume(id, label)), status: await cvStatus() });
+        sendJson(response, 200, { ...(await renameResume(id, label, profileId)), status: await cvStatus(profileId) });
         return;
       }
       if (!action && method === "DELETE") {
-        sendJson(response, 200, { ...(await removeResume(id)), status: await cvStatus() });
+        sendJson(response, 200, { ...(await removeResume(id, profileId)), status: await cvStatus(profileId) });
         return;
       }
     } catch (error) {
@@ -1101,7 +1510,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
    * with no way to discover why from inside the app.
    */
   if (path === "/api/sender" && method === "GET") {
-    sendJson(response, 200, (await loadProfile()).sender);
+    sendJson(response, 200, (await loadProfile(profileId)).sender);
     return;
   }
 
@@ -1132,13 +1541,13 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       });
       return;
     }
-    await writeSender(sender);
+    await writeSender(sender, profileId);
     sendJson(response, 200, sender);
     return;
   }
 
   if (path === "/api/answers" && method === "GET") {
-    sendJson(response, 200, await answers.readAnswers());
+    sendJson(response, 200, await answers.readAnswers(profileId));
     return;
   }
 
@@ -1156,7 +1565,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       if (!answers.ANSWER_FIELDS.some((f) => f.key === key)) continue;
       if (typeof value === "string") clean[key] = value;
     }
-    const saved = await answers.writeAnswers(clean);
+    const saved = await answers.writeAnswers(clean, profileId);
     // The profile is cached on the newest mtime in profile/, so the next draft picks
     // this up without a restart.
     sendJson(response, 200, saved);
@@ -1185,7 +1594,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       return;
     }
     try {
-      const outcome = await imported.importListings(body.portal, body.rows);
+      const outcome = await imported.importListings(body.portal, body.rows, profileId);
       sendJson(response, 200, outcome);
     } catch (error) {
       sendJson(response, 400, { error: (error as Error).message });
@@ -1194,7 +1603,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
 
   if (path === "/api/sources/import" && method === "GET") {
-    sendJson(response, 200, await imported.importStatus());
+    sendJson(response, 200, await imported.importStatus(profileId));
     return;
   }
 
@@ -1202,8 +1611,9 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     const portal = str(url.searchParams.get("portal"));
     const removed = await imported.clearImported(
       imported.isPortal(portal) ? portal : undefined,
+      profileId,
     );
-    sendJson(response, 200, { removed, ...(await imported.importStatus()) });
+    sendJson(response, 200, { removed, ...(await imported.importStatus(profileId)) });
     return;
   }
 
@@ -1213,7 +1623,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       ? body.keys.filter((v): v is string => typeof v === "string")
       : [];
     try {
-      const cv = isCompany ? undefined : (await loadProfile()).cv || undefined;
+      const cv = isCompany ? undefined : (await loadProfile(profileId)).cv || undefined;
       const result = await registry.fetchSources(keys, {
         cv,
         emailOnly: body.emailOnly === true,
@@ -1223,6 +1633,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         limit: typeof body.limit === "number" ? body.limit : 300,
         // Must be sent deliberately; a source that reads mail is skipped without it.
         consent: body.consent === true,
+        profileId,
       });
 
       // Clearly off-field roles are never saved; report how many were skipped.
@@ -1254,10 +1665,13 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         });
         return;
       }
+      // A public listing joins the shared pool. One from this person's mailbox or browser stays theirs when hosted.
+      const ownerOf = (sourceKey: string) =>
+        isCompany || store.isPersonalSource(sourceKey) ? privateOwner : undefined;
       const records: JobRecord[] = companySavable.map(({ listing: l, notes, kind }) => ({
-        id: isCompany ? `${profileId}-${l.id}`.slice(0, 110) : l.id,
+        id: ownerOf(l.sourceKey) ? `${profileId}-${l.id}`.slice(0, 110) : l.id,
         kind,
-        ...(isCompany ? { ownerProfileId: profileId } : {}),
+        ...(ownerOf(l.sourceKey) ? { ownerProfileId: profileId } : {}),
         company: l.company,
         role: l.role,
         contactEmail: l.contactEmail,
@@ -1265,7 +1679,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         applyUrl: l.applyUrl,
         sourceUrl: l.sourceUrl,
         notes,
-        raw: (l.excerpt || l.role).slice(0, 4000),
+        raw: (l.excerpt || l.role).slice(0, SAVED_TEXT_LIMIT),
         source: l.sourceKey,
         status: "NEW",
         addedAt: new Date().toISOString(),
@@ -1285,6 +1699,10 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
 
   if (path === "/api/autofetch/trigger" && method === "POST") {
+    if (isHosted()) {
+      sendJson(response, 403, { error: "Auto-fetch runs centrally on the hosted schedule." });
+      return;
+    }
     try {
       const result = await runAutoFetch();
       sendJson(response, 200, { success: true, ...result, state: getAutoFetchState() });
@@ -1295,6 +1713,10 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
 
   if (path === "/api/autofetch/config" && method === "POST") {
+    if (isHosted()) {
+      sendJson(response, 403, { error: "Auto-fetch settings are managed by the server in hosted mode." });
+      return;
+    }
     const body = await readJsonBody(request);
     const updated = updateAutoFetchConfig(body);
     sendJson(response, 200, updated);
@@ -1303,36 +1725,36 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
 
   // Where you can work: the match score checks every job against this.
   if (path === "/api/preferences" && method === "GET") {
-    sendJson(response, 200, await loadPreferences());
+    sendJson(response, 200, await loadPreferences(profileId));
     return;
   }
 
   if (path === "/api/preferences" && method === "PUT") {
     const body = await readJsonBody(request);
-    const saved = await savePreferences(body);
-    if (saved.fetchAt) updateAutoFetchConfig({ fetchAt: saved.fetchAt });
+    const saved = await savePreferences(body, profileId);
+    if (!isHosted() && saved.fetchAt) updateAutoFetchConfig({ fetchAt: saved.fetchAt });
     sendJson(response, 200, saved);
     return;
   }
 
   if (path === "/api/autopilot" && method === "GET") {
-    sendJson(response, 200, await autopilot.getAutopilotState());
+    sendJson(response, 200, await autopilot.getAutopilotState(profileId));
     return;
   }
 
   if (path === "/api/autopilot/trigger" && method === "POST") {
     try {
-      const result = await autopilot.runAutopilotCycle();
+      const result = await autopilot.runAutopilotCycle(profileId);
       sendJson(response, 200, { success: true, ...result });
     } catch (error) {
-      sendJson(response, 400, { error: (error as Error).message, state: await autopilot.getAutopilotState() });
+      sendJson(response, 400, { error: (error as Error).message, state: await autopilot.getAutopilotState(profileId) });
     }
     return;
   }
 
   if (path === "/api/autopilot/config" && method === "POST") {
     const body = await readJsonBody(request);
-    const updated = await autopilot.updateAutopilotConfig(body);
+    const updated = await autopilot.updateAutopilotConfig(body, profileId);
     sendJson(response, 200, updated);
     return;
   }
@@ -1341,31 +1763,34 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     const body = await readJsonBody(request);
     const prompt = typeof body.prompt === "string" ? body.prompt : "Hello";
     try {
-      const s = await ollama.status();
-      if (!s.reachable) {
-        sendJson(response, 200, {
-          success: false,
-          error: `Ollama is offline or unreachable at ${s.host}. Start it with 'ollama serve'.`,
-          status: s,
-        });
-        return;
+      const activeProvider = ai.resolveProvider();
+      if (activeProvider === "ollama" && !ai.hasConfiguredHostedProvider()) {
+        const s = await ollama.status();
+        if (!s.reachable) {
+          sendJson(response, 200, {
+            success: false,
+            error: `Ollama is offline or unreachable at ${s.host}. Start it with 'ollama serve'.`,
+            status: s,
+          });
+          return;
+        }
       }
-      const res = await fetch(`${s.host}/api/chat`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          model: s.model,
-          stream: false,
-          messages: [{ role: "user", content: prompt }],
-        }),
+      const res = await ai.generateTextWithMeta({
+        prompt,
+        profileId,
+        timeoutMs: 60_000,
       });
-      const data = (await res.json()) as { message?: { content?: string } };
       sendJson(response, 200, {
         success: true,
-        content: data.message?.content || "No response received",
-        model: s.model,
+        content: res.text || "No response received",
+        model: res.model,
+        provider: res.provider,
       });
     } catch (error) {
+      if (error instanceof AiQuotaError) {
+        sendJson(response, 429, { success: false, error: error.message });
+        return;
+      }
       sendJson(response, 502, { success: false, error: (error as Error).message });
     }
     return;
@@ -1478,6 +1903,10 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       );
       sendJson(response, 200, result);
     } catch (error) {
+      if (error instanceof AiQuotaError) {
+        sendJson(response, 429, { error: error.message });
+        return;
+      }
       const status = error instanceof ReplyDraftError ? error.status : 502;
       sendJson(response, status, { error: (error as Error).message });
     }
@@ -1492,6 +1921,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         subject: str(body.subject) ?? "",
         body: str(body.body) ?? "",
         confirm: body.confirm === true,
+        profileId,
       });
       sendJson(response, 200, result);
     } catch (error) {
@@ -1506,7 +1936,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     const body = await readJsonBody(request);
     const jobId = typeof body.jobId === "string" ? body.jobId : "";
     const question = typeof body.question === "string" ? body.question : "";
-    const job = await store.get(jobId);
+    const job = await store.get(jobId, profileId);
     if (!job) {
       sendJson(response, 404, { error: `no job with id "${jobId}"` });
       return;
@@ -1517,8 +1947,12 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       return;
     }
     try {
-      sendJson(response, 200, await draftReply(job, question));
+      sendJson(response, 200, await draftReply(job, question, profileId));
     } catch (error) {
+      if (error instanceof AiQuotaError) {
+        sendJson(response, 429, { error: error.message });
+        return;
+      }
       sendJson(response, 502, { error: (error as Error).message });
     }
     return;
@@ -1526,13 +1960,20 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
 
   // Applications that have gone quiet.
   if (path === "/api/followups" && method === "GET") {
-    const due = await followup.candidates();
+    const due = isCompany
+      ? await companyFollowUpsDue(profileId)
+      : await followup.candidates(Date.now(), profileId);
+    const first = isCompany ? due[0]?.job : undefined;
     sendJson(response, 200, {
       waitDays: followup.waitDays(),
       due: due.map(({ job, daysWaiting }) => ({
-        id: job.id, role: job.role, address: job.contactEmail, daysWaiting,
+        id: job.id,
+        role: isCompany ? [job.company, job.role].filter(Boolean).join(" · ") : job.role,
+        address: job.contactEmail,
+        daysWaiting,
       })),
-      next: (await followup.nextDue()) ?? null,
+      ...(first ? { preview: companyFollowUpText(first, (await readCompanyData(profileId)).company.name) } : {}),
+      next: (await followup.nextDue(Date.now(), profileId)) ?? null,
     });
     return;
   }
@@ -1542,7 +1983,9 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     try {
       const started = await batch.startFollowUpBatch({
         dryRun: body.dryRun !== false,
+        confirm: body.confirm === true,
         account: str(body.account),
+        profileId,
         delaySeconds:
           typeof body.delaySeconds === "number" && body.delaySeconds >= 0 ? body.delaySeconds : undefined,
       });
@@ -1612,6 +2055,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       const started = await batch.startSendBatch({
         targets: cleaned,
         dryRun: body.dryRun !== false,
+        profileId,
         account: str(body.account),
         delaySeconds:
           typeof body.delaySeconds === "number" && body.delaySeconds >= 0
@@ -1658,7 +2102,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   if (path === "/api/send/preflight" && method === "POST") {
     const body = await readJsonBody(request);
     const ids = Array.isArray(body.jobIds) ? body.jobIds.filter((v): v is string => typeof v === "string") : [];
-    const jobs = (await store.load()).filter((job) => ids.includes(job.id) && job.contactEmail);
+    const jobs = (await store.load(profileId)).filter((job) => ids.includes(job.id) && job.contactEmail);
     const groups = new Map<string, string[]>();
     for (const job of jobs) {
       const key = job.contactEmail!.trim().toLowerCase();
@@ -1670,7 +2114,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     // Two more ways a selection wastes a run: rows with nothing to send, and rows
     // already applied to. Both are cheap to detect here and expensive to discover
     // halfway through a real send.
-    const drafted = await Promise.all(jobs.map(async (job) => Boolean(await readDraft(job.id))));
+    const drafted = await Promise.all(jobs.map(async (job) => Boolean(await readDraft(job.id, profileId))));
     const noDraft = jobs.filter((_, index) => !drafted[index]).map((job) => job.role);
     const alreadySent = jobs
       .filter((job) => job.status === "SENT" || job.status === "REPLIED")
@@ -1748,7 +2192,13 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
           kind: "lead" as const,
           ownerProfileId: profileId,
         }))
-      : records;
+      : privateOwner
+        ? records.map((record) => ({
+            ...record,
+            id: `${profileId}-${record.id}`.slice(0, 110),
+            ownerProfileId: profileId,
+          }))
+        : records;
 
     if (body.dryRun !== false) {
       sendJson(response, 200, { dryRun: true, layout, warnings, records: tagged });
@@ -1775,10 +2225,9 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     return;
   }
 
-  const jobMatch = /^\/api\/jobs\/([^/]+)(\/[a-z-]+)?$/.exec(path);
-  if (jobMatch) {
-    const id = decodeURIComponent(jobMatch[1]!);
-    const action = jobMatch[2];
+  const jobPath = parseJobPath(path);
+  if (jobPath) {
+    const { id, action } = jobPath;
     const job = await store.get(id, profileId);
     if (!job) {
       sendJson(response, 404, { error: `no job with id "${id}"` });
@@ -1904,6 +2353,8 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         coverLetter: typeof body.coverLetter === "string" ? body.coverLetter : existing.coverLetter,
         // The model still wrote it; a person changed it afterwards, and both are worth knowing.
         editedAt: new Date().toISOString(),
+        // Whoever saves it has just read it against the CV as it is now.
+        ...(isCompany ? {} : { cvVersion: cvVersion(await cvRecord(profileId)) }),
       }, profileId);
       sendJson(response, 200, await jobDetail((await store.get(job.id, profileId))!, profileId));
       return;
@@ -1924,6 +2375,10 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
           profileId,
         });
       } catch (error) {
+        if (error instanceof AiQuotaError) {
+          sendJson(response, 429, { error: error.message });
+          return;
+        }
         if (error instanceof PitchError) {
           sendJson(response, error.status, {
             error: error.message,
@@ -1934,7 +2389,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         }
         throw error;
       }
-      if (!isCompany && !result.cached) await recordDraftSeconds((Date.now() - draftStartedAt) / 1000);
+      if (!isCompany && !result.cached) await recordDraftSeconds((Date.now() - draftStartedAt) / 1000, profileId);
       if (job.status === "NEW") await store.update(job.id, { status: "DRAFTED" }, profileId);
       const fresh = (await store.get(job.id, profileId))!;
       sendJson(response, 200, {
@@ -1962,6 +2417,21 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       }
       // Fields that were cleared are undefined here, which removes them on save.
       sendJson(response, 200, { job: withLinks(await store.update(job.id, next, profileId)) });
+      return;
+    }
+
+    // After a crash or a lost connection: the person looked in their Sent folder and says whether the mail went.
+    if (action === "/settle-send" && method === "POST") {
+      const body = await readJsonBody(request);
+      if (typeof body.sent !== "boolean") {
+        sendJson(response, 400, { error: "say whether the mail was sent" });
+        return;
+      }
+      if (settleSends(profileId, job.id, body.sent) === 0) {
+        sendJson(response, 409, { error: "there is no unconfirmed mail for this job" });
+        return;
+      }
+      sendJson(response, 200, await jobDetail((await store.get(job.id, profileId)) ?? job, profileId));
       return;
     }
 
@@ -2080,19 +2550,20 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         return;
       }
 
-      const draft = await readDraft(job.id);
+      const draft = await readDraft(job.id, profileId);
       if (!draft) {
         sendJson(response, 400, { error: "no draft yet — generate one first" });
         return;
       }
 
-      const account = str(body.account) ?? "1";
+      const account =
+        str(body.account) ?? (mailboxes.defaultMailboxFor(profileId)?.id ?? "");
       let message: mail.PreparedMessage;
       try {
-        message = await mail.prepare(job, draft, account);
+        message = await mail.prepare(job, draft, account, profileId);
       } catch (error) {
         const reason = (error as Error).message;
-        await store.update(job.id, { lastError: reason });
+        await store.update(job.id, { lastError: reason }, profileId);
         sendJson(response, 400, { error: reason });
         return;
       }
@@ -2103,14 +2574,14 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       }
 
       // A disarmed gate is a precondition failure here, not an upstream error.
-      if (!mail.sendingAllowed(process.env, account)) {
+      if (!mail.sendingAllowed(process.env, message.account, profileId)) {
         sendJson(response, 403, {
-          error: "sending from that account is off — check ALLOW_SEND and its SMTP settings in .env",
+          error: "sending from that account is off — add a mailbox in Profile → Mailboxes and ensure ALLOW_SEND=1",
         });
         return;
       }
 
-      const block = (await applicationBlock(job, await store.load())) ?? (await dailyLimitReason(account));
+      const block = (await applicationBlock(job, await store.load(profileId), profileId)) ?? (await dailyLimitReason(message.account));
       if (block) {
         sendJson(response, 409, { error: block });
         return;
@@ -2118,7 +2589,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
 
       const reservation = reserveSend({
         mailboxId: message.account,
-        profileId: DEFAULT_PROFILE_ID,
+        profileId,
         address: message.to,
         jobId: job.id,
       });
@@ -2128,36 +2599,35 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       }
 
       try {
-        const messageId = await mail.send(message);
-        const sentAt = new Date().toISOString();
-        commitReservation(reservation.reservation.id, sentAt);
-        const updated = await store.update(job.id, {
-          status: "SENT",
-          sentAt,
-          appliedVia: "mail",
-          sentFrom: account,
-          lastError: undefined,
-        });
+        const { messageId } = await deliver(reservation.reservation, () => mail.send(message, process.env, profileId));
+        const updated = (await store.get(job.id, profileId)) ?? job;
         sendJson(response, 200, { dryRun: false, messageId, job: withLinks(updated) });
       } catch (error) {
         const reason = (error as Error).message;
-        releaseReservation(reservation.reservation.id, reason);
-        await store.update(job.id, { lastError: reason });
+        await store.update(job.id, { lastError: reason }, profileId);
         sendJson(response, 502, { error: reason });
       }
       return;
     }
 
     if (action === "/test-send" && method === "POST") {
-      const draft = await readDraft(job.id);
+      const draft = await readDraft(job.id, profileId);
       if (!draft) {
         sendJson(response, 400, { error: "no draft yet — generate one first" });
         return;
       }
-      const profile = await loadProfile();
-      const ownEmail = profile.sender.email || process.env.SMTP_USER;
+      const profile = await loadProfile(profileId);
+      const reqBody = await readJsonBody(request);
+      const account =
+        str(reqBody.account) ?? (mailboxes.defaultMailboxFor(profileId)?.id ?? "");
+      const accountFrom = account
+        ? mailboxes.findMailbox(profileId, account)?.from
+        : undefined;
+      const ownEmail = profile.sender.email || accountFrom;
       if (!ownEmail) {
-        sendJson(response, 400, { error: "No email address found in profile or SMTP settings" });
+        sendJson(response, 400, {
+          error: "No email address found in profile or mailbox settings — add a mailbox in Profile → Mailboxes.",
+        });
         return;
       }
       const suppressed = suppression.blockReason(ownEmail);
@@ -2166,11 +2636,10 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
         return;
       }
       try {
-        const account = str((await readJsonBody(request)).account) ?? "1";
-        const message = await mail.prepare(job, draft, account);
+        const message = await mail.prepare(job, draft, account, profileId);
         message.to = ownEmail;
         message.subject = `[TEST APPLICATION] ${message.subject}`;
-        const messageId = await mail.send(message);
+        const messageId = await mail.send(message, process.env, profileId);
         sendJson(response, 200, { success: true, messageId, sentTo: ownEmail });
       } catch (error) {
         sendJson(response, 502, { error: (error as Error).message });
@@ -2180,27 +2649,31 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
 
     if (action === "/form-answers" && (method === "GET" || method === "POST")) {
       try {
-        const answers = await generateFormAnswers(job);
+        const answers = await generateFormAnswers(job, profileId);
         sendJson(response, 200, answers);
       } catch (error) {
+        if (error instanceof AiQuotaError) {
+          sendJson(response, 429, { error: error.message });
+          return;
+        }
         sendJson(response, 500, { error: (error as Error).message });
       }
       return;
     }
 
     if (action === "/followup/send" && method === "POST") {
-      if (!job.contactEmail) {
-        sendJson(response, 400, { error: "This opening has no direct recruiter email address" });
+      const notDue = followup.notDueReason(job, await store.load(profileId));
+      if (notDue) {
+        sendJson(response, 409, { error: notDue });
         return;
       }
-      if (job.appliedVia === "link") {
-        sendJson(response, 400, { error: "This was submitted as a link application with no email recipient" });
-        return;
-      }
-      const account = str((await readJsonBody(request)).account) ?? job.sentFrom ?? "1";
+      const account =
+        str((await readJsonBody(request)).account) ??
+        job.sentFrom ??
+        (mailboxes.defaultMailboxFor(profileId)?.id ?? "");
       const held =
-        (await inbox.ensureFresh().then(() => undefined, (e: Error) => `could not check for replies first: ${e.message}`)) ??
-        followUpBlock((await store.get(job.id))!, await store.load()) ??
+        (await inbox.ensureFresh(undefined, profileId).then(() => undefined, (e: Error) => `could not check for replies first: ${e.message}`)) ??
+        followup.notDueReason((await store.get(job.id, profileId))!, await store.load(profileId)) ??
         (await dailyLimitReason(account));
       if (held) {
         sendJson(response, 409, { error: held });
@@ -2208,7 +2681,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       }
       const daysWaiting = job.sentAt ? Math.floor((Date.now() - Date.parse(job.sentAt)) / 86_400_000) : 0;
       try {
-        const nudge = await followup.compose(job, daysWaiting);
+        const nudge = await followup.compose(job, daysWaiting, profileId);
         const nudgeDraft = {
           subject: nudge.subject,
           emailBody: nudge.body,
@@ -2216,37 +2689,33 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
           generatedBy: "template" as const,
           generatedAt: new Date().toISOString(),
         };
-        const message = await mail.prepare(job, nudgeDraft, account);
+        const message = await mail.prepare(job, nudgeDraft, account, profileId);
 
-        if (!mail.sendingAllowed(process.env, account)) {
+        if (!mail.sendingAllowed(process.env, account, profileId)) {
           sendJson(response, 403, { error: "Sending is disarmed (ALLOW_SEND is not 1)" });
           return;
         }
 
         const reservation = reserveSend({
           mailboxId: message.account,
-          profileId: DEFAULT_PROFILE_ID,
+          profileId,
           address: message.to,
           jobId: job.id,
-          skipCooldown: true,
+          purpose: "followup",
         });
         if (!reservation.ok) {
           sendJson(response, 409, { error: reservation.reason });
           return;
         }
 
-        try {
-          await mail.send(message);
-        } catch (error) {
-          releaseReservation(reservation.reservation.id, (error as Error).message);
-          throw error;
-        }
-        commitReservation(reservation.reservation.id);
-        const updated = await store.update(job.id, {
-          followUpSentAt: new Date().toISOString(),
-        });
-        sendJson(response, 200, { success: true, job: await jobDetail(updated), subject: nudge.subject });
+        await deliver(reservation.reservation, () => mail.send(message, process.env, profileId));
+        const updated = (await store.get(job.id, profileId)) ?? job;
+        sendJson(response, 200, { success: true, job: await jobDetail(updated, profileId), subject: nudge.subject });
       } catch (error) {
+        if (error instanceof AiQuotaError) {
+          sendJson(response, 429, { error: error.message });
+          return;
+        }
         sendJson(response, 502, { error: (error as Error).message });
       }
       return;
@@ -2256,14 +2725,23 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       // The cover letter is never emailed and costs more than half the
       // generation time, so it is generated only when asked for, merged onto
       // the existing draft rather than replacing it.
-      const result = await draftJob(job, { force: true, fields: ["cover"], merge: true });
-      sendJson(response, 200, { ...(await jobDetail((await store.get(job.id))!)), attempts: result.attempts });
+      let result;
+      try {
+        result = await draftJob(job, { force: true, fields: ["cover"], merge: true, profileId });
+      } catch (error) {
+        if (error instanceof AiQuotaError) {
+          sendJson(response, 429, { error: error.message });
+          return;
+        }
+        throw error;
+      }
+      sendJson(response, 200, { ...(await jobDetail((await store.get(job.id, profileId))!, profileId)), attempts: result.attempts });
       return;
     }
 
     if (action === "/whatsapp" && method === "POST") {
       const body = await readJsonBody(request);
-      const draft = await readDraft(job.id);
+      const draft = await readDraft(job.id, profileId);
       if (!draft) {
         sendJson(response, 400, { error: "no draft yet — generate one first" });
         return;
@@ -2271,7 +2749,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
 
       let prepared: whatsapp.PreparedWhatsApp;
       try {
-        prepared = await whatsapp.prepare(job, draft);
+        prepared = await whatsapp.prepare(job, draft, profileId);
       } catch (error) {
         sendJson(response, 400, { error: (error as Error).message });
         return;
@@ -2282,7 +2760,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       if (body.mode === "opened") {
         const updated = await store.update(job.id, {
           whatsappSentAt: new Date().toISOString(),
-        });
+        }, profileId);
         sendJson(response, 200, { mode: "opened", job: withLinks(updated) });
         return;
       }
@@ -2293,7 +2771,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
           sendJson(response, 409, { error: suppressed });
           return;
         }
-        if (!mail.sendingAllowed()) {
+        if (process.env.ALLOW_SEND !== "1" || (!isHosted() && !mail.sendingAllowed(process.env, mailboxes.defaultMailboxFor(profileId)?.id ?? "", profileId))) {
           sendJson(response, 403, {
             error: "ALLOW_SEND is not set to 1 in .env — refusing to send",
           });
@@ -2304,11 +2782,11 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
           const updated = await store.update(job.id, {
             whatsappSentAt: new Date().toISOString(),
             lastError: undefined,
-          });
+          }, profileId);
           sendJson(response, 200, { mode: "api", sid, job: withLinks(updated) });
         } catch (error) {
           const reason = (error as Error).message;
-          await store.update(job.id, { lastError: reason });
+          await store.update(job.id, { lastError: reason }, profileId);
           sendJson(response, 502, { error: reason });
         }
         return;
@@ -2326,12 +2804,17 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   sendJson(response, 404, { error: `no route for ${method} ${path}` });
 }
 
-const server = createServer((request, response) => {
+export function handleRequest(request: IncomingMessage, response: ServerResponse): void {
   if (!isAllowedHost(request)) {
     sendJson(response, 403, { error: "this server only accepts requests addressed to localhost" });
     return;
   }
   handle(request, response).catch((error: unknown) => {
+    if (error instanceof AiQuotaError) {
+      if (!response.headersSent) sendJson(response, 429, { error: error.message });
+      else response.end();
+      return;
+    }
     if (error instanceof ProfileError || error instanceof LeadError || error instanceof PitchError) {
       if (!response.headersSent) sendJson(response, error.status, { error: error.message });
       else response.end();
@@ -2346,7 +2829,9 @@ const server = createServer((request, response) => {
     if (!response.headersSent) sendJson(response, 500, { error: message });
     else response.end();
   });
-});
+}
+
+const server = createServer(handleRequest);
 
 // A port clash is an ordinary situation (an earlier run still going), not a
 // reason to dump an unhandled-'error' stack trace at the user.
@@ -2363,25 +2848,37 @@ server.on("error", (error: NodeJS.ErrnoException) => {
   process.exit(1);
 });
 
-server.listen(PORT, HOST, () => {
+const entryScript = process.argv[1];
+const isMain = entryScript !== undefined && resolve(entryScript) === fileURLToPath(import.meta.url);
+
+if (isMain) server.listen(PORT, HOST, () => {
   console.log(`jopapplier UI  →  http://${HOST}:${PORT}`);
-  console.log(
-    mail.sendingAllowed()
-      ? "sending is ARMED (ALLOW_SEND=1) — the Send button will really send"
-      : "sending is disarmed (ALLOW_SEND is not 1) — Send will refuse; Preview always works",
-  );
-  /**
-   * Credential problems are reported at startup, not at the first send.
-   *
-   * A placeholder password fails with the same opaque 535 as a wrong one, and finding that out
-   * partway through a batch is the worst possible moment. Deliberately not a refusal to boot:
-   * drafting letters and working the link queue need no mail at all, so a tracker that will
-   * not start because SMTP is unset would be worse than one that simply cannot send.
-   */
-  const credentials = mail.credentialProblem();
-  if (credentials) {
-    console.log(`\n  ! ${credentials}`);
-    console.log("    Drafting and applying by link still work — only sending is disabled.");
+  if (isHosted()) {
+    console.log("HOSTED=1 — accounts, session cookies, and per-profile DB mailboxes enabled.");
+  } else {
+    const resolved = mailboxes.resolveMailboxes(DEFAULT_PROFILE_ID);
+    const armed = resolved.some(
+      (b) => !b.problem && mail.sendingAllowed(process.env, b.id, DEFAULT_PROFILE_ID),
+    );
+    console.log(
+      armed
+        ? "sending is ARMED (ALLOW_SEND=1) — the Send button will really send"
+        : "sending is disarmed (ALLOW_SEND is not 1 or no mailbox configured) — Send will refuse; Preview always works",
+    );
+    /**
+     * Mailbox problems are reported at startup, not at the first send.
+     * Deliberately not a refusal to boot: drafting and applying by link still work.
+     */
+    if (resolved.length === 0) {
+      console.log("\n  ! No mailbox configured — add one in Profile → Mailboxes.");
+      console.log("    Drafting and applying by link still work — only sending is disabled.");
+    } else {
+      for (const box of resolved) {
+        if (box.problem) {
+          console.log(`\n  ! Mailbox ${box.id}: ${box.problem}`);
+        }
+      }
+    }
   }
   startAutoFetchScheduler();
   // Delete jobs older than 120d and unapplied jobs older than 60d (JOB_PURGE=0 turns this off).

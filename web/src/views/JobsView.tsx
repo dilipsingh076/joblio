@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { filterCompanyJobs, matchesCompanyServices, rankCompanyJobs } from "@shared/relevance";
-import { api, MAX_DRAFT_BATCH_SIZE, normalizeFitScore, STRONG_MATCH, type Job, type Health, type AutoFetchStatus } from "../api";
+import { api, MAX_DRAFT_BATCH_SIZE, matchText, normalizeFitScore, STRONG_MATCH, type Job, type Health, type AutoFetchStatus } from "../api";
 import { useToast } from "../components/Toast";
 import { AddLeadModal, ImportLeadsCsvModal } from "../components/CompanyLeadsModals";
 import {
@@ -537,7 +537,7 @@ export function JobsView({
 
         <p className="truncate text-xs text-slate-600">
           {score !== null && (
-            <span className={score >= STRONG_MATCH ? "font-bold text-emerald-700" : "font-bold text-indigo-700"}>{score}%</span>
+            <span className={score >= STRONG_MATCH ? "font-bold text-emerald-700" : "font-bold text-indigo-700"}>{job.fit ? matchText(job.fit) : `${score}%`}</span>
           )}
           {metaParts.map((part, idx) => (score !== null || idx > 0 ? ` · ${part}` : part))}
           {isCompany && job.contactName ? `${score !== null || metaParts.length > 0 ? " · " : ""}${job.contactName}` : ""}

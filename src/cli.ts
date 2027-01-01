@@ -20,14 +20,15 @@ import { assessAll } from "./fit.js";
 import { parseJobList } from "./ingest.js";
 import * as mail from "./mail.js";
 import type { PreparedMessage } from "./mail.js";
+import * as mailboxes from "./mailboxes.js";
+import { DEFAULT_PROFILE_ID } from "./db.js";
 import { ENV_FILE, jobOutDir } from "./paths.js";
 import { loadProfile, profileGaps } from "./profile.js";
 import * as registry from "./sources/registry.js";
 import {
   applicationBlock,
-  commitReservation,
   dailyLimitReason,
-  releaseReservation,
+  deliver,
   reserveSend,
 } from "./sendguard.js";
 import * as store from "./store.js";
@@ -478,13 +479,17 @@ async function cmdSend(values: {
     return;
   }
 
+  const account = mailboxes.defaultMailboxFor(DEFAULT_PROFILE_ID)?.id ?? "";
   if (!dryRun) {
-    if (!mail.sendingAllowed()) {
-      fail("ALLOW_SEND is not set to 1 in .env — refusing to send. Use --dry-run to preview.");
+    if (!account) {
+      fail("No mailbox configured — add a mailbox in Profile → Mailboxes.");
     }
-    mail.readSmtpConfig(); // fail fast on missing SMTP config
+    if (!mail.sendingAllowed(process.env, account, DEFAULT_PROFILE_ID)) {
+      fail("Sending is disarmed (set ALLOW_SEND=1 and verify a mailbox in Profile → Mailboxes) — refusing to send. Use --dry-run to preview.");
+    }
+    mailboxes.smtpConfigFor(DEFAULT_PROFILE_ID, account); // fail fast on missing mailbox config
     process.stdout.write("Verifying SMTP credentials … ");
-    await mail.verifyConnection();
+    await mail.verifyConnection(account, process.env, DEFAULT_PROFILE_ID);
     console.log("ok\n");
   }
 
@@ -503,7 +508,7 @@ async function cmdSend(values: {
       continue;
     }
 
-    const block = (await applicationBlock(job, await store.load())) ?? (await dailyLimitReason("1"));
+    const block = (await applicationBlock(job, await store.load())) ?? (account ? await dailyLimitReason(account) : undefined);
     if (block && !dryRun) {
       console.warn(`${job.id}: ${block}`);
       if (block.startsWith("today's limit")) break;
@@ -512,7 +517,7 @@ async function cmdSend(values: {
 
     let message: PreparedMessage;
     try {
-      message = await mail.prepare(job, draft);
+      message = await mail.prepare(job, draft, account || undefined, DEFAULT_PROFILE_ID);
     } catch (error) {
       console.warn(`${job.id}: ${(error as Error).message}`);
       await store.update(job.id, { lastError: (error as Error).message });
@@ -546,22 +551,12 @@ async function cmdSend(values: {
     }
 
     try {
-      const messageId = await mail.send(message);
-      const sentAt = new Date().toISOString();
-      commitReservation(reservation.reservation.id, sentAt);
-      await store.update(job.id, {
-        status: "SENT",
-        sentAt,
-        appliedVia: "mail",
-        sentFrom: message.account,
-        lastError: undefined,
-      });
+      const { messageId } = await deliver(reservation.reservation, () => mail.send(message));
       sent++;
       console.log(`${job.id}: sent (${messageId})\n`);
     } catch (error) {
       // Record and continue — one bad address must not abort the batch.
       const reason = (error as Error).message;
-      releaseReservation(reservation.reservation.id, reason);
       await store.update(job.id, { lastError: reason });
       console.error(`${job.id}: send failed — ${reason}\n`);
       continue;
@@ -723,19 +718,25 @@ async function cmdDoctor() {
     console.log(`    ready — model ${ol.model}`);
   }
 
-  console.log("\nSMTP");
-  try {
-    const config = mail.readSmtpConfig();
-    console.log(`  ${config.user} via ${config.host}:${config.port} (secure: ${config.secure})`);
-    const passProblem = mail.appPasswordProblem(config.host, config.pass);
-    if (passProblem) console.log(`  ${passProblem}`);
+  console.log("\nMailboxes");
+  const configured = mailboxes.resolveMailboxes(DEFAULT_PROFILE_ID);
+  if (configured.length === 0) {
+    console.log("  No mailbox configured — add a mailbox in Profile → Mailboxes.");
+  } else {
+    for (const box of configured) {
+      const origin = box.source === "db" ? "db" : "env";
+      const legacy = box.legacyIds?.length ? ` [aliases: ${box.legacyIds.join(", ")}]` : "";
+      console.log(`  [${origin}] ${box.id}: ${box.from} via ${box.host}${legacy}`);
+      if (box.problem) console.log(`    problem: ${box.problem}`);
+    }
+    const armed = configured.some(
+      (b) => !b.problem && mail.sendingAllowed(process.env, b.id, DEFAULT_PROFILE_ID),
+    );
     console.log(
-      mail.sendingAllowed()
+      armed
         ? "  ALLOW_SEND=1 — sending is armed"
         : "  ALLOW_SEND is not 1 — `send` will refuse (this is the safe default)",
     );
-  } catch (error) {
-    console.log(`  ${(error as Error).message}`);
   }
 
   console.log("\nWhatsApp");

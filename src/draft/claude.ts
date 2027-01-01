@@ -1,15 +1,19 @@
 import { readdirSync } from "node:fs";
+import { AiQuotaError, assertAiQuota, incrementAiUsage } from "../ai.js";
 import { answersForJob } from "../claims.js";
+import { DEFAULT_PROFILE_ID } from "../db.js";
 import { join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 // The SDK's zod helper is built against zod v4; import the matching subpath so
 // the schema types line up (zod >=3.25 ships v4 under `zod/v4`).
 import * as z from "zod/v4";
+import { cvRecord } from "../cvdata.js";
 import { loadProfile, type Profile } from "../profile.js";
 import type { Draft, JobRecord } from "../types.js";
 import {
   answeredFacts,
+  findCvClaim,
   findExperienceMismatch,
   findUnsupportedClaim,
   unknownTopicsRule,
@@ -212,7 +216,10 @@ async function callOnce(
   answers: string,
   cv: string,
   senderName: string,
+  years: number | undefined,
+  profileId: string,
 ): Promise<Draft> {
+  assertAiQuota(profileId);
   const response = await getClient().messages.parse({
     model: MODEL,
     // Thinking is on by default on Opus 5 and max_tokens caps thinking plus
@@ -231,6 +238,7 @@ async function callOnce(
     },
     messages: [{ role: "user", content: buildUserPrompt(job, cv) }],
   });
+  incrementAiUsage(profileId);
 
   if (response.stop_reason === "refusal") {
     throw new ClaudeDraftError(
@@ -273,6 +281,9 @@ async function callOnce(
     );
   }
 
+  const invented = findCvClaim(`${parsed.emailBody}\n\n${parsed.coverLetter}`, { text: cv, years, answers }, job);
+  if (invented) throw new ClaudeDraftError(`Claimed ${invented}`, { retryable: true });
+
   const usage = response.usage;
   const polished = polishEmailBody(parsed.emailBody, {
     greetingName: job.contactName?.trim() || "Hiring Team",
@@ -296,11 +307,16 @@ async function callOnce(
   };
 }
 
-export async function draftWithClaude(job: JobRecord): Promise<Draft> {
+export async function draftWithClaude(
+  job: JobRecord,
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<Draft> {
   if (disabledReason) throw new ClaudeDraftError(disabledReason);
 
-  const loaded = await loadProfile();
-  const profile = { ...loaded, answers: answersForJob(loaded.answers, `${job.location ?? ""} ${job.role} ${job.raw ?? ""}`) };
+  const loaded = await loadProfile(profileId);
+  const record = await cvRecord(profileId);
+  const answers = answersForJob(loaded.answers, `${job.location ?? ""} ${job.role} ${job.raw ?? ""}`);
+  const profile = { ...loaded, answers, cv: record.text };
   const system = buildSystemPrompt(profile);
 
   const maxAttempts = 3;
@@ -308,8 +324,9 @@ export async function draftWithClaude(job: JobRecord): Promise<Draft> {
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await callOnce(system, job, profile.answers, profile.cv, profile.sender.name);
+      return await callOnce(system, job, profile.answers, profile.cv, profile.sender.name, record.years, profileId);
     } catch (error) {
+      if (error instanceof AiQuotaError) throw error;
       lastError = error;
 
       // Unusable for the whole run — record it so later jobs skip the attempt.

@@ -1,10 +1,12 @@
+import { AiQuotaError } from "./ai.js";
+import { DEFAULT_PROFILE_ID } from "./db.js";
 import { experienceFigure } from "./cvfacts.js";
 import { chatJson, DEFAULT_MODEL, OllamaError } from "./draft/ollama.js";
 import { polishText } from "./draft/polish.js";
 import { findPlaceholder } from "./placeholders.js";
 import { findWritingFault } from "./draft/writing.js";
 import { loadProfile } from "./profile.js";
-import { followUpBlock } from "./sendguard.js";
+import { followUpBlock, unsettledSends } from "./sendguard.js";
 import * as store from "./store.js";
 import type { JobRecord } from "./types.js";
 
@@ -30,6 +32,29 @@ export function waitDays(env = process.env): number {
   return Number.isFinite(raw) && raw >= 1 ? raw : 7;
 }
 
+/**
+ * Why this application must not get a follow-up now, or undefined when it is due one.
+ * The one rule for the due list, the bulk run and the button on a single job.
+ */
+export function notDueReason(job: JobRecord, jobs: JobRecord[], now = Date.now()): string | undefined {
+  if (!job.sentAt) return "nothing has been sent for this job yet";
+  if (!job.contactEmail) return "this job has no email address";
+  // A link application has no recipient, so there is nobody to nudge.
+  if (job.appliedVia === "link") return "this was applied for on a website, so there is no one to email";
+  if (job.optedOutAt) return "this contact asked not to be emailed";
+  if (job.repliedAt || job.status === "REPLIED") return `${job.contactEmail} has already replied`;
+  if (job.status === "REJECTED") return "this application was rejected";
+  const blocked = followUpBlock(job, jobs);
+  if (blocked) return blocked;
+  const due = Date.parse(job.sentAt) + waitDays() * 86_400_000;
+  if (!(now >= due)) {
+    return Number.isFinite(due)
+      ? `too soon for a follow-up — due on ${new Date(due).toISOString().slice(0, 10)}`
+      : "the date it was sent is not known";
+  }
+  return undefined;
+}
+
 export interface FollowUpCandidate {
   job: JobRecord;
   /** Whole days since the application went out. */
@@ -37,22 +62,16 @@ export interface FollowUpCandidate {
 }
 
 /** Applications that are due a nudge, oldest first. */
-export async function candidates(now = Date.now()): Promise<FollowUpCandidate[]> {
-  const jobs = await store.load();
-  const wait = waitDays();
+export async function candidates(
+  now = Date.now(),
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<FollowUpCandidate[]> {
+  const jobs = await store.load(profileId);
   const seen = new Set<string>();
+  const unsettled = unsettledSends(profileId);
   return jobs
-    .filter((job) => {
-      if (!job.sentAt || !job.contactEmail) return false;
-      // A link application has no recipient, so there is nobody to nudge.
-      if (job.appliedVia === "link") return false;
-      if (job.followUpSentAt) return false; // one is enough
-      if (job.repliedAt || job.status === "REPLIED") return false;
-      if (job.bouncedAt) return false;
-      if (job.status === "REJECTED") return false;
-      if (followUpBlock(job, jobs)) return false;
-      return (now - Date.parse(job.sentAt)) / 86_400_000 >= wait;
-    })
+    // One that may already have gone out waits for you to say so, on the job itself.
+    .filter((job) => notDueReason(job, jobs, now) === undefined && unsettled.get(job.id)?.purpose !== "followup")
     .map((job) => ({
       job,
       daysWaiting: Math.floor((now - Date.parse(job.sentAt!)) / 86_400_000),
@@ -68,11 +87,14 @@ export async function candidates(now = Date.now()): Promise<FollowUpCandidate[]>
 }
 
 /** How long a nudge waits when it is not due yet, for the UI to explain itself. */
-export async function nextDue(now = Date.now()): Promise<{ role: string; inDays: number } | undefined> {
-  const jobs = await store.load();
+export async function nextDue(
+  now = Date.now(),
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<{ role: string; inDays: number } | undefined> {
+  const jobs = await store.load(profileId);
   const wait = waitDays();
   const soonest = jobs
-    .filter((j) => j.sentAt && j.contactEmail && !j.followUpSentAt && !j.repliedAt && !j.bouncedAt)
+    .filter((j) => j.sentAt && j.contactEmail && !j.followUpSentAt && !j.repliedAt && !j.bouncedAt && !j.optedOutAt)
     .map((j) => ({ job: j, due: Date.parse(j.sentAt!) + wait * 86_400_000 }))
     .filter((x) => x.due > now)
     .sort((a, b) => a.due - b.due)[0];
@@ -114,8 +136,12 @@ export function useModel(env = process.env): boolean {
   return (env.FOLLOW_UP_MODEL ?? "0").trim() === "1";
 }
 
-export async function compose(job: JobRecord, daysWaiting: number): Promise<FollowUp> {
-  const profile = await loadProfile();
+export async function compose(
+  job: JobRecord,
+  daysWaiting: number,
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<FollowUp> {
+  const profile = await loadProfile(profileId);
   const figure = experienceFigure(profile.cv);
   const sender = profile.sender;
 
@@ -167,7 +193,7 @@ export async function compose(job: JobRecord, daysWaiting: number): Promise<Foll
   let last: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const result = await chatJson(system, user, SCHEMA);
+      const result = await chatJson(system, user, SCHEMA, { profileId });
       const body = polishText(String(result.body ?? "").trim());
       const words = body.trim().split(/\s+/).length;
       // The floor matches the ask. A 40-word floor against a 60-word instruction
@@ -190,6 +216,7 @@ export async function compose(job: JobRecord, daysWaiting: number): Promise<Foll
       if (fault) throw new OllamaError(`the follow-up was rejected because ${fault}`, { retryable: true });
       return { subject: `Following up: ${job.role} — ${sender.name}`, body: withSignOff(body, sender.name) };
     } catch (error) {
+      if (error instanceof AiQuotaError) throw error;
       last = error;
       const retryable = error instanceof OllamaError && error.retryable;
       if (!retryable || attempt === 3) break;

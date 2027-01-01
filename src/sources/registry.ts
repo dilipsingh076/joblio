@@ -1,3 +1,4 @@
+import { isHosted } from "../auth.js";
 import { classifyRelevance, type RelevanceResult } from "../../shared/relevance.js";
 import { adzunaSource } from "./adzuna.js";
 import { alertsSource } from "./alerts.js";
@@ -198,7 +199,15 @@ export async function fetchSources(
   const asked =
     keys.length > 0
       ? pool.filter((s) => keys.includes(s.key))
-      : pool.filter((s) => s.key !== "linkedin" || process.env.LINKEDIN_AUTOFETCH?.trim() === "1");
+      : pool.filter((s) => {
+          if (s.key === "linkedin") {
+            return !isHosted() && process.env.LINKEDIN_AUTOFETCH?.trim() === "1";
+          }
+          if (isHosted() && !options.profileId && (s.key === "imported" || s.key === "alerts")) {
+            return false;
+          }
+          return true;
+        });
   const notes: string[] = [];
   /**
    * LinkedIn is searched only when asked for by name (`--source linkedin`, or ticked in the UI).
@@ -216,6 +225,10 @@ export async function fetchSources(
    * ones. The note says what was left out and why, so the omission is visible rather than silent.
    */
   const chosen = asked.filter((source) => {
+    if (isHosted() && source.key === "linkedin") {
+      notes.push("LinkedIn is disabled in hosted mode.");
+      return false;
+    }
     if (!source.readsMailbox || options.consent === true) return true;
     notes.push(
       `${source.label} was skipped: it opens your mailbox, which needs explicit consent.`,

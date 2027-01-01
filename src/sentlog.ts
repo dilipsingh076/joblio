@@ -1,3 +1,4 @@
+import { isHosted } from "./auth.js";
 import { database } from "./db.js";
 
 /**
@@ -32,7 +33,22 @@ function key(address: string): string {
   return address.trim().toLowerCase();
 }
 
-async function read(): Promise<SentEntry[]> {
+async function read(profileId?: string): Promise<SentEntry[]> {
+  if (isHosted() && profileId) {
+    return database()
+      .prepare(
+        `SELECT address, MAX(COALESCE(sent_at, created_at)) AS last_sent_at, COUNT(*) AS count
+         FROM send_events
+         WHERE profile_id = ? AND status = 'sent'
+         GROUP BY address`,
+      )
+      .all(profileId)
+      .map((row) => ({
+        address: row.address as string,
+        lastSentAt: row.last_sent_at as string,
+        count: Number(row.count),
+      }));
+  }
   return database()
     .prepare("SELECT address, last_sent_at, count FROM sent_addresses")
     .all()
@@ -53,14 +69,25 @@ export async function record(address: string, at = new Date().toISOString()): Pr
 }
 
 /** When this address was last written to, if ever. */
-export async function lastSentTo(address: string): Promise<string | undefined> {
+export async function lastSentTo(address: string, profileId?: string): Promise<string | undefined> {
+  if (isHosted() && profileId) {
+    const row = database()
+      .prepare(
+        `SELECT MAX(COALESCE(sent_at, created_at)) AS last_sent_at
+         FROM send_events
+         WHERE profile_id = ? AND address = ? AND status IN ('reserved', 'sent')`,
+      )
+      .get(profileId, key(address));
+    const val = row?.last_sent_at;
+    return typeof val === "string" && val ? val : undefined;
+  }
   const row = database().prepare("SELECT last_sent_at FROM sent_addresses WHERE address = ?").get(key(address));
   return row?.last_sent_at as string | undefined;
 }
 
 /** The whole ledger, for the cooldown check and for showing what is on record. */
-export async function all(): Promise<SentEntry[]> {
-  return read();
+export async function all(profileId?: string): Promise<SentEntry[]> {
+  return read(profileId);
 }
 
 /**
@@ -105,13 +132,14 @@ export async function repair(): Promise<{
 }> {
   const { readdir, readFile } = await import("node:fs/promises");
   const { join } = await import("node:path");
-  const { DATA_DIR } = await import("./paths.js");
+  const { dataDir } = await import("./paths.js");
+  const dir = dataDir();
 
   const candidates: string[] = [];
   try {
-    for (const name of await readdir(DATA_DIR)) {
+    for (const name of await readdir(dir)) {
       // The live store, its rotated backups, and any dated export kept by hand.
-      if (/^jobs.*\.(json|bak|migrated)$/i.test(name)) candidates.push(join(DATA_DIR, name));
+      if (/^jobs.*\.(json|bak|migrated)$/i.test(name)) candidates.push(join(dir, name));
     }
   } catch {
     // No data directory: nothing to rebuild from.

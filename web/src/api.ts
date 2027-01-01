@@ -5,6 +5,26 @@
  * the tracker; this half of the program draws it.
  */
 
+import {
+  PROFILE_STORAGE_KEY,
+  createTabProfile,
+  createUnauthorizedNotifier,
+  parseAuthMeResult,
+  shouldTriggerUnauthorized,
+  type AuthSessionResponse,
+  type AuthStatus,
+} from "./authState";
+
+export type {
+  AuthMeResponse,
+  AuthProfileSummary,
+  AuthSessionResponse,
+  AuthStatus,
+  AuthUserSummary,
+  SignupMode,
+} from "./authState";
+export { PROFILE_STORAGE_KEY };
+
 export interface ThreadMessage {
   id: string;
   direction: "out" | "in";
@@ -118,24 +138,15 @@ export interface ProfileDetail {
   facts?: string;
 }
 
-const PROFILE_STORAGE_KEY = "joblio-profile";
+const tabProfile = createTabProfile(
+  () => sessionStorage,
+  () => localStorage,
+);
 
-export function getActiveProfile(): string {
-  try {
-    return localStorage.getItem(PROFILE_STORAGE_KEY)?.trim() || "me";
-  } catch {
-    return "me";
-  }
-}
-
-export function setActiveProfile(id: string): void {
-  const next = id.trim() || "me";
-  try {
-    localStorage.setItem(PROFILE_STORAGE_KEY, next);
-  } catch {
-    // Ignore storage failures (e.g. private browsing).
-  }
-}
+/** The profile of this tab. Other tabs can be on a different one. */
+export const getActiveProfile = (): string => tabProfile.get();
+export const setActiveProfile = (id: string): void => tabProfile.set(id);
+export const clearActiveProfile = (): void => tabProfile.clear();
 
 export function withProfile(path: string, profileId = getActiveProfile()): string {
   if (!profileId || profileId === "me") return path;
@@ -211,6 +222,8 @@ export interface Job {
   /** SMTP account id the application went from. */
   sentFrom?: string;
   hasDraft?: boolean;
+  /** The CV has changed since the letter was written. */
+  cvChanged?: boolean;
   /** Why the written letter cannot be sent as it stands. */
   blockedReason?: string;
   /** Unapplied and older than 60 days. */
@@ -237,6 +250,8 @@ export interface Job {
     reasons?: string[];
     /** Whether the location works for you: true yes, false no, null unclear. */
     location?: { ok: boolean | null; note: string };
+    /** The post names no skill, so `score` is a placeholder: say so instead of showing it. */
+    skillsUnknown?: boolean;
     /** The old word-overlap score, kept for comparison. */
     raw?: number;
   };
@@ -284,6 +299,10 @@ export interface DraftClaimIssue {
 
 export interface JobDetail {
   job: Job;
+  /** The CV has changed since the letter was written. */
+  cvChanged?: boolean;
+  /** A mail that may or may not have gone out: the app closed or the connection dropped while sending. */
+  maybeSent?: { address: string; at: string; purpose: "application" | "followup" };
   draft: Draft | null;
   /** The rendered message, headers and all. Only meaningful for the mail route. */
   preview?: string;
@@ -313,7 +332,126 @@ export interface SmtpAccount {
   id: string;
   from: string;
   host: string;
+  label?: string;
+  source?: "env" | "db";
+  verifiedAt?: string | null;
   problem?: string;
+}
+
+export interface MailboxSummary {
+  id: string;
+  accountId: string;
+  label: string;
+  from: string;
+  smtp: {
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+  };
+  imap: {
+    host: string;
+    port: number;
+    user: string;
+  } | null;
+  verifiedAt: string | null;
+  createdAt: string;
+}
+
+export interface MailboxPreset {
+  id: string;
+  label: string;
+  host: string;
+  port: number;
+  secure: boolean;
+  imapHost: string;
+  imapPort: number;
+  note?: string;
+}
+
+export interface LegacyMailboxReference {
+  source: "applications" | "send_events" | "company" | "batches";
+  profileId: string;
+  count: number;
+}
+
+export interface EnvMailboxStatusItem {
+  id: string;
+  from: string;
+  host: string;
+  user: string;
+  hasImap: boolean;
+  hasReplyTo: boolean;
+  targetProfileId: string;
+  problem?: string;
+  existsInDb: boolean;
+  verified: boolean;
+  dbMailboxId: string | null;
+  aliasExists: boolean;
+  unaliasedReferences: LegacyMailboxReference[];
+  safeToRemove: boolean;
+}
+
+export interface EnvMailboxStatusResponse {
+  envAccounts: EnvMailboxStatusItem[];
+  encryption: {
+    available: boolean;
+    problem: string | null;
+  };
+  safeToRemove: boolean;
+  imapOnlyEnv: boolean;
+}
+
+export interface ImportEnvResultItem {
+  envId: string;
+  legacyId: string;
+  profileId: string;
+  from: string;
+  host: string;
+  status: "imported" | "already_exists" | "failed";
+  mailbox?: MailboxSummary;
+  reason?: string;
+  warning?: string;
+}
+
+export interface ImportEnvResponse {
+  results: ImportEnvResultItem[];
+  imported: number;
+  alreadyExists: number;
+  failed: number;
+}
+
+export interface MailboxesResponse {
+  mailboxes: MailboxSummary[];
+  encryption: {
+    available: boolean;
+    problem: string | null;
+  };
+  providers: MailboxPreset[];
+}
+
+export interface CreateMailboxPayload {
+  label: string;
+  from: string;
+  smtp: {
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+    pass: string;
+  };
+  imap?: {
+    host: string;
+    port: number;
+    user?: string;
+    pass?: string;
+  };
+}
+
+export interface AiUsage {
+  provider: "ollama" | "groq" | "gemini" | "claude";
+  used: number;
+  limit: number | null;
 }
 
 export interface Health {
@@ -378,6 +516,29 @@ export interface ResumeEntry {
   chars: number;
   sections: string[];
   notes: string[];
+}
+
+/** Corrections to what was read from a resume. */
+export interface CvEdits {
+  years?: number;
+  skills: { added: string[]; removed: string[] };
+  jobs: { added: string[]; removed: string[] };
+  education: { added: string[]; removed: string[] };
+  certifications: { added: string[]; removed: string[] };
+}
+
+/** What was read from one resume, corrections applied. Matching and the claim check use this. */
+export interface CvDetails {
+  record: {
+    years?: number;
+    yearsFrom?: "you" | "cv" | "dates";
+    yearsEvidence?: string;
+    skills: Array<{ name: string; where: "work" | "project" | "listed" | "you"; evidence: string; years?: number; lastUsed?: string }>;
+    jobs: Array<{ role: string; company: string; start: string; end: string; line: string; years?: number }>;
+    education: string[];
+    certifications: string[];
+  };
+  edits: CvEdits;
 }
 
 export interface ResumeLibrary {
@@ -451,12 +612,16 @@ export interface ScanResult {
   bounces: InboxMatch[];
   /** Jobs whose status this scan changed. */
   updated: string[];
+  /** Mailboxes that could not be read, when at least one other could. */
+  failed?: string[];
 }
 
 export interface FollowUps {
   waitDays: number;
   due: Array<{ id: string; role: string; address?: string; daysWaiting: number }>;
   next: { role: string; inDays: number } | null;
+  /** Company profiles only: the exact first message. */
+  preview?: { subject: string; body: string };
 }
 
 export interface Source {
@@ -523,7 +688,8 @@ export interface Batch {
   profileId?: string;
   createdAt: string;
   finishedAt?: string;
-  status: "running" | "done" | "cancelled";
+  /** "interrupted": the app was closed part-way. */
+  status: "running" | "done" | "cancelled" | "interrupted";
   cancelRequested?: boolean;
   dryRun: boolean;
   delaySeconds: number;
@@ -620,13 +786,44 @@ export function routeOf(job: Job): Route {
   return "none";
 }
 
-export class ApiError extends Error {}
+export class ApiError extends Error {
+  readonly status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+let hostedMode = false;
+let unauthorizedHandler: (() => void) | null = null;
+const unauthorizedNotifier = createUnauthorizedNotifier(() => {
+  unauthorizedHandler?.();
+});
+
+export function configureAuthHandling(opts: {
+  hosted: boolean;
+  onUnauthorized?: (() => void) | null;
+}): void {
+  hostedMode = opts.hosted;
+  if (opts.onUnauthorized !== undefined) {
+    unauthorizedHandler = opts.onUnauthorized;
+  }
+  unauthorizedNotifier.reset();
+}
+
+function handleUnauthorizedIfNeeded(path: string, status: number): void {
+  if (shouldTriggerUnauthorized(path, status, hostedMode)) {
+    unauthorizedNotifier.notify();
+  }
+}
 
 async function request<T>(path: string, init?: RequestInit, profileId?: string): Promise<T> {
   let response: Response;
   try {
     response = await fetch(withProfile(path, profileId), {
       ...init,
+      credentials: "same-origin",
       headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
     });
   } catch {
@@ -638,8 +835,9 @@ async function request<T>(path: string, init?: RequestInit, profileId?: string):
   }
 
   if (!response.ok) {
+    handleUnauthorizedIfNeeded(path, response.status);
     const body = (await response.json().catch(() => ({}))) as { error?: string };
-    throw new ApiError(body.error ?? `That did not work (HTTP ${response.status}).`);
+    throw new ApiError(body.error ?? `That did not work (HTTP ${response.status}).`, response.status);
   }
   return (await response.json()) as T;
 }
@@ -648,6 +846,37 @@ const post = <T>(path: string, body: unknown, profileId?: string): Promise<T> =>
   request<T>(path, { method: "POST", body: JSON.stringify(body) }, profileId);
 
 export const api = {
+  // ── Auth ────────────────────────────────────────────────────────────────────
+  me: async (): Promise<AuthStatus> => {
+    let response: Response;
+    try {
+      response = await fetch("/api/auth/me", {
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+      });
+    } catch {
+      throw new ApiError("The solo server is not answering. Start it with: npm start");
+    }
+    const body = await response.json().catch(() => ({}));
+    if (response.ok || response.status === 401) {
+      return parseAuthMeResult(response.status, body);
+    }
+    const error = (body as { error?: string }).error;
+    throw new ApiError(error ?? `That did not work (HTTP ${response.status}).`, response.status);
+  },
+
+  login: (email: string, password: string) =>
+    post<AuthSessionResponse>("/api/auth/login", { email, password }),
+
+  signup: (email: string, password: string, inviteCode?: string) =>
+    post<AuthSessionResponse>("/api/auth/signup", {
+      email,
+      password,
+      ...(inviteCode ? { inviteCode } : {}),
+    }),
+
+  logout: () => post<{ ok: boolean }>("/api/auth/logout", {}),
+
   // ── Profiles ────────────────────────────────────────────────────────────────
   profiles: () => request<{ profiles: ProfileRecord[] }>("/api/profiles"),
   getProfile: (id: string) => request<ProfileDetail>(`/api/profiles/${encodeURIComponent(id)}`),
@@ -711,6 +940,10 @@ export const api = {
    */
   setStatus: (id: string, status: Status) =>
     post<{ job: Job }>(`/api/jobs/${encodeURIComponent(id)}/status`, { status }),
+
+  /** Says whether a mail that was cut off while sending did go out. */
+  settleSend: (id: string, sent: boolean) =>
+    post<JobDetail>(`/api/jobs/${encodeURIComponent(id)}/settle-send`, { sent }),
 
   /** Saves a letter you corrected by hand. The model still wrote it; `editedAt` records the change. */
   saveDraft: (id: string, draft: { subject?: string; emailBody: string }) =>
@@ -781,6 +1014,7 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   health: () => request<Health>("/api/health"),
+  aiUsage: () => request<AiUsage>("/api/ai/usage"),
   insights: () => request<Insights>("/api/insights"),
   setPipeline: (id: string, change: { replyKind?: ReplyKind; stage?: string; nextAction?: string; nextActionAt?: string }) =>
     post<{ job: Job }>(`/api/jobs/${encodeURIComponent(id)}/pipeline`, change),
@@ -809,12 +1043,14 @@ export const api = {
     if (label) query.set("label", label);
     const response = await fetch(withProfile("/api/resumes?" + query.toString()), {
       method: "POST",
+      credentials: "same-origin",
       headers: { "content-type": "application/octet-stream" },
       body: file,
     });
     if (!response.ok) {
+      handleUnauthorizedIfNeeded("/api/resumes", response.status);
       const body = (await response.json().catch(() => ({}))) as { error?: string };
-      throw new ApiError(body.error ?? "Could not read that file (HTTP " + response.status + ").");
+      throw new ApiError(body.error ?? "Could not read that file (HTTP " + response.status + ").", response.status);
     }
     return (await response.json()) as AddedResume;
   },
@@ -822,6 +1058,14 @@ export const api = {
   /** Any resume's text, so two can be compared before one is chosen. */
   resumeText: (id: string) =>
     request<{ entry: ResumeEntry; text: string }>("/api/resumes/" + encodeURIComponent(id) + "/text"),
+
+  cvDetails: (id: string) => request<CvDetails>("/api/resumes/" + encodeURIComponent(id) + "/details"),
+
+  saveCvEdits: (id: string, edits: CvEdits) =>
+    request<CvDetails>("/api/resumes/" + encodeURIComponent(id) + "/details", {
+      method: "PUT",
+      body: JSON.stringify(edits),
+    }),
 
   activateResume: (id: string) =>
     post<ResumeLibrary>("/api/resumes/" + encodeURIComponent(id) + "/activate", {}),
@@ -876,12 +1120,30 @@ export const api = {
   followUps: () => request<FollowUps>("/api/followups"),
 
   /** `dryRun` is explicit at the call site for the same reason sending is. */
-  sendFollowUps: (dryRun: boolean, account?: string) => post<Started>("/api/followups/send", { dryRun, account }),
+  sendFollowUps: (dryRun: boolean, account?: string) => 
+    post<Started>("/api/followups/send", { dryRun, account, confirm: !dryRun }),
 
   // ── Who the letters are from ────────────────────────────────────────────────
   sender: () => request<Sender>("/api/sender"),
   saveSender: (sender: Sender) =>
     request<Sender>("/api/sender", { method: "PUT", body: JSON.stringify(sender) }),
+
+  // ── Per-profile mailboxes ───────────────────────────────────────────────────
+  mailboxes: () => request<MailboxesResponse>("/api/mailboxes"),
+  createMailbox: (payload: CreateMailboxPayload) =>
+    post<{ mailbox: MailboxSummary }>("/api/mailboxes", payload),
+  testMailbox: (id: string) =>
+    post<{ ok: true; mailbox: MailboxSummary }>(
+      `/api/mailboxes/${encodeURIComponent(id)}/test`,
+      {},
+    ),
+  deleteMailbox: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/mailboxes/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  mailboxEnvStatus: () => request<EnvMailboxStatusResponse>("/api/mailboxes/env-status"),
+  importEnvMailboxes: (payload: { envIds?: string[]; assignments?: Record<string, string> } = {}) =>
+    post<ImportEnvResponse>("/api/mailboxes/import-env", payload),
 
 
   // ── Find ────────────────────────────────────────────────────────────────────
@@ -1058,6 +1320,11 @@ export const STRONG_MATCH = 70;
 /** The match percentage. The server already scores 0–99; this only clamps it. */
 export function normalizeFitScore(score?: number): number {
   return Math.max(0, Math.min(99, Math.round(score ?? 0)));
+}
+
+/** The score as text. A post that names no skill has no real score to show. */
+export function matchText(fit: { score: number; skillsUnknown?: boolean }): string {
+  return fit.skillsUnknown ? "No skills listed" : `${normalizeFitScore(fit.score)}%`;
 }
 
 /** Maximum jobs allowed in one bulk draft batch (enforced by server too). */

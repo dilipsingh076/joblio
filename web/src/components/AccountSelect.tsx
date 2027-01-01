@@ -7,10 +7,14 @@ const KEY = "joblio-smtp-account";
 /** The mailbox to send from, remembered between screens. */
 export function useAccount(accounts: SmtpAccount[] | undefined): [string, (id: string) => void] {
   const [id, setId] = useState(() => localStorage.getItem(KEY) ?? "1");
-  // A remembered account may since have been removed from .env.
+  const fallback = accounts?.[0]?.id ?? "1";
+  // A remembered account may since have been removed from .env or Mailboxes.
   const known = !accounts || accounts.some((a) => a.id === id);
-  useEffect(() => localStorage.setItem(KEY, id), [id]);
-  return [known ? id : "1", setId];
+  const active = known ? id : fallback;
+  useEffect(() => {
+    localStorage.setItem(KEY, active);
+  }, [active]);
+  return [active, setId];
 }
 
 export function AccountSelect({
@@ -34,7 +38,7 @@ export function AccountSelect({
       >
         {(accounts ?? []).map((a) => (
           <option key={a.id} value={a.id} disabled={!!a.problem}>
-            {a.from}
+            {a.label ? `${a.label} (${a.from})` : a.from}
             {a.problem ? " (check .env)" : ""}
           </option>
         ))}

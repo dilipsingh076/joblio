@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { dataDir } from "./paths.js";
+import { dataDir, registerProfileOwnerLookup } from "./paths.js";
 import type { JobRecord, Status } from "./types.js";
 
 /**
@@ -44,6 +44,21 @@ export const TRACKING_FIELDS = [
 
 const TRACKING_FIELD_SET = new Set<string>(TRACKING_FIELDS);
 
+/**
+ * Fields of a shared job that a person can correct. The correction is kept as `edits` in that profile's
+ * `applications` row, so one profile's notes or new title never show up for anyone else.
+ */
+export const EDITABLE_JOB_FIELDS = [
+  "kind",
+  "company",
+  "role",
+  "contactName",
+  "contactPhone",
+  "location",
+  "notes",
+  "applyUrl",
+] as const satisfies readonly (keyof JobRecord)[];
+
 const open = new Map<string, DatabaseSync>();
 
 const SCHEMA = `
@@ -79,7 +94,8 @@ const SEND_SAFETY_SCHEMA = `
     status TEXT NOT NULL CHECK (status IN ('reserved', 'sent', 'failed')),
     error TEXT,
     created_at TEXT NOT NULL,
-    sent_at TEXT
+    sent_at TEXT,
+    purpose TEXT
   );
   CREATE INDEX IF NOT EXISTS send_events_mailbox_day ON send_events(mailbox_id, day, status);
   CREATE INDEX IF NOT EXISTS send_events_address_status ON send_events(address, status);
@@ -89,6 +105,76 @@ const SEND_SAFETY_SCHEMA = `
     source TEXT NOT NULL,
     profile_id TEXT,
     added_at TEXT NOT NULL
+  );
+`;
+
+const AUTH_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    disabled INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    last_seen TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+`;
+
+const MAILBOXES_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS mailboxes (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    from_address TEXT NOT NULL,
+    smtp_host TEXT NOT NULL,
+    smtp_port INTEGER NOT NULL,
+    smtp_secure INTEGER NOT NULL,
+    smtp_user TEXT NOT NULL,
+    smtp_pass_enc TEXT NOT NULL,
+    imap_host TEXT,
+    imap_port INTEGER,
+    imap_user TEXT,
+    imap_pass_enc TEXT,
+    reply_to TEXT,
+    verified_at TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS mailboxes_profile ON mailboxes(profile_id);
+  CREATE TABLE IF NOT EXISTS mailbox_aliases (
+    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    legacy_id TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, legacy_id)
+  );
+  CREATE INDEX IF NOT EXISTS mailbox_aliases_mailbox ON mailbox_aliases(mailbox_id);
+`;
+
+const AI_USAGE_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS ai_usage (
+    profile_id TEXT NOT NULL,
+    month TEXT NOT NULL,
+    calls INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(profile_id, month)
+  );
+`;
+
+/** What was read from each resume, and the person's corrections to it. See cvdata.ts. */
+const CV_DATA_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS cv_data (
+    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    resume_id TEXT NOT NULL,
+    cv_hash TEXT NOT NULL,
+    data TEXT NOT NULL,
+    edits TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, resume_id)
   );
 `;
 
@@ -145,20 +231,32 @@ export function splitJobRecord(record: Record<string, unknown>): {
   return { job, tracking };
 }
 
-/** Rebuilds a JobRecord from its `jobs.data` JSON and optional `applications` row. */
+/**
+ * Rebuilds a JobRecord from its `jobs.data` JSON and optional `applications` row.
+ * `withEdits: false` leaves out the profile's own corrections and gives the job as everyone shares it.
+ */
 export function mergeJobRecord(
   jobData: string,
   appStatus: string | null,
   appData: string | null,
+  withEdits = true,
 ): JobRecord {
   const base = JSON.parse(jobData) as Record<string, unknown>;
-  const app = appData ? (JSON.parse(appData) as Record<string, unknown>) : {};
+  const { edits, ...app } = (appData ? JSON.parse(appData) : {}) as Record<string, unknown> & {
+    edits?: Record<string, unknown>;
+  };
   const status = (appStatus ?? app.status ?? base.status ?? "NEW") as Status;
   const merged: Record<string, unknown> = { ...base, ...app, id: base.id, status };
   if (typeof app.contactEmailOverride === "string") {
     const override = app.contactEmailOverride.trim();
     if (override) merged.contactEmail = override;
     else delete merged.contactEmail;
+  }
+  if (withEdits) {
+    for (const [field, value] of Object.entries(edits ?? {})) {
+      if (value === null) delete merged[field]; // Cleared by this profile.
+      else merged[field] = value;
+    }
   }
   return merged as unknown as JobRecord;
 }
@@ -186,6 +284,34 @@ export function putJobCore(db: DatabaseSync, jobData: Record<string, unknown>): 
      ON CONFLICT(id) DO UPDATE SET company=excluded.company, email=excluded.email,
        source=excluded.source, added_at=excluded.added_at, data=excluded.data`,
   ).run(id, "NEW", company, email, source, addedAt, null, JSON.stringify(jobData));
+}
+
+/**
+ * An existing job with what a new fetch knows about it. Known fields are never overwritten, except that a
+ * longer description from the same source replaces a shorter one: some feeds were first saved from their
+ * two-line summary, which names no skills to match on.
+ */
+export function mergeJobCore(
+  existing: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+): { merged: Record<string, unknown>; changed: boolean } {
+  const merged: Record<string, unknown> = { ...existing };
+  let changed = false;
+  for (const [key, value] of Object.entries(incoming)) {
+    if (key === "addedAt" || key === "ownerProfileId" || TRACKING_FIELD_SET.has(key)) continue;
+    if (value === undefined || value === "") continue;
+    const fuller =
+      key === "raw" &&
+      existing.source === incoming.source &&
+      typeof value === "string" &&
+      typeof existing.raw === "string" &&
+      value.length > existing.raw.length;
+    if (merged[key] === undefined || merged[key] === "" || fuller) {
+      merged[key] = value;
+      changed = true;
+    }
+  }
+  return { merged, changed };
 }
 
 /** Writes per-profile tracking fields for one job into `applications`. */
@@ -284,20 +410,105 @@ export function migrateProfiles(
   });
 }
 
+/** Ensures `users`, `sessions`, and nullable `profiles.owner_user_id` exist. Safe to re-run. */
+export function migrateAuth(db: DatabaseSync): void {
+  db.exec(AUTH_SCHEMA);
+  const cols = db.prepare("PRAGMA table_info(profiles)").all();
+  if (cols.length > 0 && !cols.some((col) => col.name === "owner_user_id")) {
+    db.exec("ALTER TABLE profiles ADD COLUMN owner_user_id TEXT");
+  }
+  if (cols.length > 0) {
+    db.exec("CREATE INDEX IF NOT EXISTS profiles_owner ON profiles(owner_user_id)");
+  }
+}
+
+/** Ensures `mailboxes` and `mailbox_aliases` exist (plus `reply_to`). Safe to re-run. */
+export function migrateMailboxes(db: DatabaseSync): void {
+  db.exec(MAILBOXES_SCHEMA);
+  const cols = db.prepare("PRAGMA table_info(mailboxes)").all();
+  if (cols.length > 0 && !cols.some((col) => col.name === "reply_to")) {
+    db.exec("ALTER TABLE mailboxes ADD COLUMN reply_to TEXT");
+  }
+}
+
+/** Ensures `send_events` exists and says what each mail was for. Safe to re-run. */
+export function migrateSendEvents(db: DatabaseSync): void {
+  db.exec(SEND_SAFETY_SCHEMA);
+  if (!db.prepare("PRAGMA table_info(send_events)").all().some((col) => col.name === "purpose")) {
+    db.exec("ALTER TABLE send_events ADD COLUMN purpose TEXT");
+  }
+}
+
+/** Ensures `ai_usage` exists. Safe to re-run. */
+export function migrateAiUsage(db: DatabaseSync): void {
+  db.exec(AI_USAGE_SCHEMA);
+}
+
+/**
+ * One time only: addresses that bounced before bounces were kept on the shared list.
+ *
+ * The bounced address is read from the job's own error text, because the job may have been given a
+ * working address since. Without that text, the current address counts only if it was really mailed.
+ */
+export function migrateBounces(db: DatabaseSync): void {
+  if (db.prepare("SELECT 1 FROM meta WHERE key = 'bounces_suppressed'").get()) return;
+  const rows = db
+    .prepare(
+      `SELECT a.profile_id, a.data AS app_data, j.data AS job_data
+       FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
+       WHERE json_extract(a.data, '$.bouncedAt') IS NOT NULL`,
+    )
+    .all();
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO suppressed_addresses (address, reason, source, profile_id, added_at)
+     VALUES (?, ?, 'bounce', ?, ?)`,
+  );
+  const mailed = db.prepare("SELECT 1 FROM sent_addresses WHERE address = ?");
+  for (const row of rows) {
+    const app = JSON.parse(row.app_data as string) as Partial<JobRecord>;
+    const job = JSON.parse((row.job_data as string | null) ?? "{}") as Partial<JobRecord>;
+    const named = /^(?:mail to|Sent to) ([^\s,]+@[^\s,]+)/.exec(app.lastError ?? "")?.[1]?.toLowerCase();
+    const current = (app.contactEmailOverride ?? job.contactEmail ?? "").trim().toLowerCase();
+    const address = named ?? (current && mailed.get(current) ? current : "");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) continue;
+    insert.run(
+      address,
+      `mail bounced on ${String(app.bouncedAt).slice(0, 10)}`,
+      row.profile_id as string,
+      new Date().toISOString(),
+    );
+  }
+  db.prepare("INSERT OR IGNORE INTO meta VALUES ('bounces_suppressed', ?)").run(new Date().toISOString());
+}
+
 export function database(): DatabaseSync {
   const dir = dataDir();
   let db = open.get(dir);
   if (!db) {
     mkdirSync(dir, { recursive: true });
     db = new DatabaseSync(join(dir, "joblio.db"));
-    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
     db.exec(SCHEMA);
     importJson(db, dir);
     migrateProfiles(db, dir);
-    // Ensures already-migrated Phase 1 databases gain removed_sources and Phase 5 safety tables without re-running migrateProfiles.
+    // Ensures already-migrated Phase 1 databases gain removed_sources, Phase 5 safety tables,
+    // hosted auth tables, encrypted per-profile mailboxes, and AI usage tracking without re-running migrateProfiles.
     db.exec(REMOVED_SOURCES_SCHEMA);
-    db.exec(SEND_SAFETY_SCHEMA);
+    migrateSendEvents(db);
+    migrateAuth(db);
+    migrateMailboxes(db);
+    migrateAiUsage(db);
+    db.exec(CV_DATA_SCHEMA);
+    migrateBounces(db);
     open.set(dir, db);
   }
   return db;
 }
+
+registerProfileOwnerLookup((profileId) => {
+  const row = database()
+    .prepare("SELECT owner_user_id FROM profiles WHERE id = ?")
+    .get(profileId);
+  if (!row) return undefined;
+  return (row.owner_user_id as string | null) ?? null;
+});

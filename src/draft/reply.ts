@@ -1,4 +1,7 @@
-import { answeredFacts, findUnsupportedClaim } from "../claims.js";
+import { AiQuotaError } from "../ai.js";
+import { answeredFacts, findProfileClaim } from "../claims.js";
+import { cvRecord } from "../cvdata.js";
+import { DEFAULT_PROFILE_ID } from "../db.js";
 import { experienceFigure } from "../cvfacts.js";
 import { loadProfile } from "../profile.js";
 import type { JobRecord } from "../types.js";
@@ -41,8 +44,12 @@ const TOPICS: Array<{ name: string; asked: RegExp; label: RegExp }> = [
   { name: "salary expectation", asked: /salary|package|compensation|expected ctc|remunerat/i, label: /salary|compensation|package|expectation|remunerat/i },
 ];
 
-export async function draftReply(job: JobRecord, question: string): Promise<DraftedReply> {
-  const profile = await loadProfile();
+export async function draftReply(
+  job: JobRecord,
+  question: string,
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<DraftedReply> {
+  const profile = await loadProfile(profileId);
   const facts = answeredFacts(profile.answers);
   const labelOf = (fact: string) => fact.split(":")[0] ?? "";
 
@@ -92,7 +99,7 @@ export async function draftReply(job: JobRecord, question: string): Promise<Draf
   let last: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const result = await chatJson(system, user, SCHEMA);
+      const result = await chatJson(system, user, SCHEMA, { profileId });
       const body = polishText(String(result.body ?? "").trim());
       const words = body.trim().split(/\s+/).length;
       // A wide floor on purpose. "Thursday at 15:00 suits me — I will send an
@@ -102,15 +109,12 @@ export async function draftReply(job: JobRecord, question: string): Promise<Draf
       if (words < 15 || words > 170) {
         throw new OllamaError(`the reply was ${words} words (want 40-90)`, { retryable: true });
       }
-      // The same guard as the letters: nothing stated that the file does not state.
-      const claim = findUnsupportedClaim(profile.answers, body);
-      if (claim) {
-        throw new OllamaError(`the reply claimed ${claim}, which answers.md does not state`, {
-          retryable: true,
-        });
-      }
+      // The same guard as the letters: nothing the CV or the standing answers do not state.
+      const claim = findProfileClaim(body, profile, await cvRecord(profileId), job);
+      if (claim) throw new OllamaError(`the reply claimed ${claim}`, { retryable: true });
       return { body: withSignOff(body, profile.sender.name), usedFacts, missing };
     } catch (error) {
+      if (error instanceof AiQuotaError) throw error;
       last = error;
       const retryable = error instanceof OllamaError && error.retryable;
       if (!retryable || attempt === 3) throw error;

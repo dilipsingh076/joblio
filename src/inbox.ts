@@ -1,13 +1,23 @@
 import { ImapFlow, type MessageStructureObject } from "imapflow";
+import { isHosted } from "./auth.js";
 import { DEFAULT_PROFILE_ID } from "./db.js";
+import { withReplyScanSlot } from "./limits.js";
 import * as store from "./store.js";
-import { companyMailboxStatus, readSmtpConfig, smtpAccounts } from "./mail.js";
+import { companyMailboxStatus } from "./mail.js";
+import {
+  envImapConfig,
+  explainImapError,
+  findMailbox,
+  imapConfigFor,
+  resolveMailboxes,
+} from "./mailboxes.js";
 import * as outreach from "./outreach/index.js";
 import { loadProfile } from "./profile.js";
 import { isCompanyProfile, listProfiles, readCompanyData } from "./profiles.js";
 import { applyKind } from "./pipeline.js";
 import {
   bouncedAddresses,
+  isPermanentBounce,
   classifyReply,
   isBounce,
   isOptOutReply,
@@ -106,22 +116,8 @@ function createImapClient(config: InboxConfig): ImapClientLike {
 }
 
 export function readConfig(env: NodeJS.ProcessEnv = process.env): InboxConfig | undefined {
-  // The same credential as sending. A Gmail app password works for IMAP too, so
-  // there is nothing new to set up.
-  const user = env.IMAP_USER?.trim() || env.SMTP_USER?.trim();
-  const pass = env.IMAP_PASS?.trim() || env.SMTP_PASS?.trim();
-  if (!user || !pass) return undefined;
-  const host = env.IMAP_HOST?.trim() || guessHost(env.SMTP_HOST?.trim() ?? "", user);
-  if (!host) return undefined;
-  return { host, port: Number(env.IMAP_PORT ?? 993), user, pass, accountId: "1", from: user };
-}
-
-/** Most providers use the same name with smtp swapped for imap. */
-function guessHost(smtpHost: string, user: string): string {
-  if (smtpHost.includes("gmail")) return "imap.gmail.com";
-  if (/@gmail\.com$/i.test(user)) return "imap.gmail.com";
-  if (smtpHost.startsWith("smtp.")) return `imap.${smtpHost.slice("smtp.".length)}`;
-  return "";
+  if (isHosted(env)) return undefined;
+  return envImapConfig("1", env);
 }
 
 export class InboxError extends Error {
@@ -131,6 +127,19 @@ export class InboxError extends Error {
     this.name = "InboxError";
     this.status = status;
   }
+}
+
+/** Opens a mailbox, or says in plain words which one could not be opened and why. */
+async function openMailbox(config: InboxConfig): Promise<ImapClientLike> {
+  const client = createImapClient(config);
+  try {
+    await client.connect();
+  } catch (error) {
+    // A refused login leaves the connection open, and each one counts against the mailbox's limit.
+    await client.logout().catch(() => {});
+    throw new InboxError(`Could not read ${config.user}. ${explainImapError(error, config.host, config.pass)}`, 502);
+  }
+  return client;
 }
 
 /** A message that matters to one of the applications. */
@@ -160,6 +169,8 @@ export interface ScanResult {
   updated: string[];
   /** Addresses added to the shared suppression list from opt-out replies. */
   suppressed?: string[];
+  /** Mailboxes that could not be read, when at least one other could. */
+  failed?: string[];
 }
 
 function addressOf(value: unknown): string {
@@ -168,15 +179,18 @@ function addressOf(value: unknown): string {
   return (Array.isArray(list) ? list[0]?.address : undefined)?.toLowerCase() ?? "";
 }
 
-/** Mailbox ids (2–5) claimed by company profiles, so `me` never scans a company mailbox. */
-async function claimedCompanyMailboxIds(): Promise<Set<string>> {
+/** Mailbox ids (raw and canonical) claimed by company profiles, so `me` never scans a company mailbox. */
+async function claimedCompanyMailboxIds(env: NodeJS.ProcessEnv = process.env): Promise<Set<string>> {
   const claimed = new Set<string>();
   for (const profile of listProfiles()) {
     if (profile.type !== "company") continue;
     try {
       const { company } = await readCompanyData(profile.id);
       const id = company.mailboxId?.trim();
-      if (id && /^[2-5]$/.test(id)) claimed.add(id);
+      if (!id) continue;
+      if (/^[2-5]$/.test(id)) claimed.add(id);
+      const resolved = findMailbox(profile.id, id, env);
+      if (resolved) claimed.add(resolved.id);
     } catch {
       // Skip unreadable company profiles when building `me`'s exclusion set.
     }
@@ -184,36 +198,23 @@ async function claimedCompanyMailboxIds(): Promise<Set<string>> {
   return claimed;
 }
 
-/** Builds IMAP config strictly for a dedicated company mailbox (2–5). Never falls back. */
+/** Builds IMAP config strictly for a dedicated company mailbox (`2`–`5` or `db:<id>`). Never falls back. */
 export function companyMailboxInboxConfig(
   mailboxId: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): { config?: InboxConfig; problem?: string } {
-  const status = companyMailboxStatus(mailboxId, env);
+  const status = companyMailboxStatus(mailboxId, env, profileId);
   if (!status.ok || !status.id || !status.from) {
     return { problem: status.problem ?? "Company mailbox is not configured." };
   }
-  const n = status.id;
-  const smtp = readSmtpConfig(env, n);
-  const user = env[`IMAP${n}_USER`]?.trim() || smtp.user;
-  const pass = env[`IMAP${n}_PASS`]?.trim() || smtp.pass;
-  const host = env[`IMAP${n}_HOST`]?.trim() || guessHost(smtp.host, user);
-  const port = Number(env[`IMAP${n}_PORT`] ?? 993);
-  if (!user || !pass || !host) {
+  const config = imapConfigFor(profileId, status.id, env);
+  if (!config) {
     return {
-      problem: `IMAP is not configured for company mailbox ${n} — set IMAP${n}_HOST (or use a supported SMTP${n}_HOST).`,
+      problem: "IMAP is not configured for this mailbox. Add IMAP settings in Profile → Mailboxes.",
     };
   }
-  return {
-    config: {
-      host,
-      port: Number.isInteger(port) && port > 0 ? port : 993,
-      user,
-      pass,
-      accountId: n,
-      from: status.from,
-    },
-  };
+  return { config: { ...config, from: config.from || status.from } };
 }
 
 /** Each mailbox belonging to `profileId`. Company profiles only ever read their own mailbox. */
@@ -223,7 +224,7 @@ async function mailboxesForProfile(
 ): Promise<{ boxes: InboxConfig[]; ownAddresses: Set<string>; senderName: string; isCompany: boolean }> {
   if (profileId !== DEFAULT_PROFILE_ID && isCompanyProfile(profileId)) {
     const { company } = await readCompanyData(profileId);
-    const { config, problem } = companyMailboxInboxConfig(company.mailboxId, env);
+    const { config, problem } = companyMailboxInboxConfig(company.mailboxId, env, profileId);
     if (!config) {
       throw new InboxError(problem ?? "Company mailbox is not configured for inbox scanning.");
     }
@@ -240,30 +241,33 @@ async function mailboxesForProfile(
     };
   }
 
-  const claimed = await claimedCompanyMailboxIds();
-  const main = readConfig(env);
-  const extra = smtpAccounts(env)
-    .filter((a) => a.id !== "1" && !a.problem && !claimed.has(a.id))
-    .flatMap((a) => {
-      const smtp = readSmtpConfig(env, a.id);
-      const user = env[`IMAP${a.id}_USER`]?.trim() || smtp.user;
-      const pass = env[`IMAP${a.id}_PASS`]?.trim() || smtp.pass;
-      const host = env[`IMAP${a.id}_HOST`]?.trim() || guessHost(smtp.host, user);
-      const port = Number(env[`IMAP${a.id}_PORT`] ?? 993);
-      return host
-        ? [{ host, port: Number.isInteger(port) && port > 0 ? port : 993, user, pass, accountId: a.id, from: a.from }]
-        : [];
-    });
-  const boxes = [...(main ? [main] : []), ...extra];
+  const resolved = resolveMailboxes(profileId, env);
+  const claimed = isHosted(env) ? new Set<string>() : await claimedCompanyMailboxIds(env);
+  const eligible = resolved.filter((m) => {
+    if (claimed.has(m.id)) return false;
+    if (m.legacyIds?.some((lid) => claimed.has(lid))) return false;
+    return m.source === "db" || !m.problem;
+  });
+
+  const boxes: InboxConfig[] = [];
+  for (const m of eligible) {
+    const cfg = imapConfigFor(profileId, m.id, env);
+    if (cfg) boxes.push(cfg);
+  }
+  if (!isHosted(env) && boxes.length === 0) {
+    const legacyImap = readConfig(env);
+    if (legacyImap && !claimed.has("1")) boxes.push(legacyImap);
+  }
+
   const ownAddresses = new Set(
     [
       ...boxes.flatMap((b) => [b.from, b.user]),
-      ...smtpAccounts(env).filter((a) => a.id === "1" || !claimed.has(a.id)).map((a) => a.from),
+      ...eligible.map((m) => m.from),
     ]
       .filter((v): v is string => Boolean(v?.trim()))
       .map((v) => v.trim().toLowerCase()),
   );
-  const senderName = (await loadProfile()).sender.name;
+  const senderName = (await loadProfile(profileId)).sender.name;
   return { boxes, ownAddresses, senderName, isCompany: false };
 }
 
@@ -287,7 +291,10 @@ export function scan(
   const task = runScan({ ...options, profileId })
     .then(
       (result) => {
-        if (options.apply !== false) lastByProfile.set(profileId, { at: new Date().toISOString() });
+        if (options.apply !== false) {
+          const error = result.failed?.join(" ");
+          lastByProfile.set(profileId, { at: new Date().toISOString(), ...(error ? { error } : {}) });
+        }
         return result;
       },
       (error: Error) => {
@@ -300,11 +307,15 @@ export function scan(
   return task;
 }
 
-/** Before chasing someone: look again, unless we just did. */
+/**
+ * Before chasing someone: look again, unless we just did. Every mailbox must have been read: the answer may be
+ * in the one that could not be.
+ */
 export async function ensureFresh(maxAgeMs = 5 * 60_000, profileId = DEFAULT_PROFILE_ID): Promise<void> {
   const last = lastByProfile.get(profileId);
   if (last && !last.error && Date.now() - Date.parse(last.at) < maxAgeMs) return;
-  await scan({ profileId });
+  const { failed } = await scan({ profileId });
+  if (failed?.length) throw new InboxError(failed.join(" "), 502);
 }
 
 /**
@@ -389,13 +400,13 @@ async function runScan(options: {
   const { boxes, ownAddresses: own, senderName, isCompany } = await mailboxesForProfile(profileId, env);
   if (boxes.length === 0) {
     throw new InboxError(
-      "no mailbox credentials — set SMTP_USER and SMTP_PASS in .env (the same app password works for IMAP)",
+      "no mailbox with IMAP configured — add a mailbox with IMAP settings in Profile → Mailboxes",
     );
   }
 
   const jobs = await store.load(profileId);
   const sent = jobs.filter((job) => job.sentAt && job.contactEmail);
-  const contacts = isCompany ? [] : await outreach.sentContacts();
+  const contacts = isCompany ? [] : await outreach.sentContacts(profileId);
   const dates = [...sent.map((j) => j.sentAt!), ...contacts.map((c) => c.sentAt!)].map(Date.parse);
   if (dates.length === 0) {
     return { scanned: 0, since: new Date().toISOString(), replies: [], bounces: [], updated: [], suppressed: [] };
@@ -411,20 +422,14 @@ async function runScan(options: {
   const bounces: InboxMatch[] = [];
   const contactReplies = new Set<string>();
   const contactBounces = new Set<string>();
+  /** Addresses that are dead for good, with the date of the notice. */
+  const deadAddresses = new Map<string, string>();
   const optOutAddresses = new Set<string>();
   const optOutJobDates = new Map<string, string>();
   let scanned = 0;
 
-  for (const config of boxes) {
-    const client = createImapClient(config);
-    try {
-      await client.connect();
-    } catch (error) {
-      throw new InboxError(
-        `could not read ${config.user} — for Gmail, check IMAP is on and the app password is right ` +
-          `(${(error as Error).message})`,
-      );
-    }
+  const readMailbox = async (config: InboxConfig) => {
+    const client = await openMailbox(config);
     try {
       for (const folder of await foldersToRead(client)) {
         const lock = await client.getMailboxLock(folder, { readOnly: true });
@@ -479,7 +484,10 @@ async function runScan(options: {
           for (const { uid, ...head } of notices) {
             const message = await client.fetchOne(String(uid), { source: true }, { uid: true });
             if (!message || !message.source) continue;
-            for (const address of bouncedAddresses(message.source.toString("utf8"), addresses)) {
+            const source = message.source.toString("utf8");
+            const permanent = isPermanentBounce(source);
+            for (const address of bouncedAddresses(source, addresses)) {
+              if (permanent) deadAddresses.set(address, head.date);
               if (!isCompany) contactBounces.add(address);
               for (const job of sent.filter((j) => j.contactEmail!.trim().toLowerCase() === address)) {
                 bounces.push({ jobId: job.id, role: job.role, address, kind: "bounce", ...head, uid, folder });
@@ -493,7 +501,22 @@ async function runScan(options: {
     } finally {
       await client.logout().catch(() => {});
     }
+  };
+
+  // One mailbox that cannot be read must not hide the answers in the others.
+  const failed: string[] = [];
+  for (const config of boxes) {
+    try {
+      await readMailbox(config);
+    } catch (error) {
+      failed.push(
+        error instanceof InboxError
+          ? error.message
+          : `Could not finish reading ${config.user}. ${explainImapError(error, config.host, config.pass)}`,
+      );
+    }
   }
+  if (failed.length === boxes.length) throw new InboxError(failed.join(" "), 502);
 
   // One row per job: a thread of five answers is still one reply. The newest
   // message a person wrote counts; an acknowledgement only if there is nothing else.
@@ -520,6 +543,7 @@ async function runScan(options: {
         // Ignore malformed sender address; valid lead address is still added.
       }
     }
+    for (const [address, date] of deadAddresses) suppression.addBounced(address, date, profileId);
     const optOutUpdated = new Set<string>();
     for (const reply of onePerJob(replies)) {
       const job = jobs.find((j) => j.id === reply.jobId);
@@ -595,7 +619,7 @@ async function runScan(options: {
       }, profileId);
       updated.push(job.id);
     }
-    if (!isCompany) await outreach.markAnswered([...contactReplies], [...contactBounces]);
+    if (!isCompany) await outreach.markAnswered([...contactReplies], [...contactBounces], profileId);
   }
 
   return {
@@ -605,6 +629,7 @@ async function runScan(options: {
     bounces: onePerJob(bounces),
     updated,
     suppressed,
+    ...(failed.length > 0 ? { failed } : {}),
   };
 }
 
@@ -631,8 +656,7 @@ async function fetchThreadByAddresses(
   const query = { since, or: [...theirs].flatMap((a) => [{ from: a }, { to: a }]) };
   const found = new Map<string, ThreadMessage>();
   for (const config of boxes) {
-    const client = createImapClient(config);
-    await client.connect();
+    const client = await openMailbox(config);
     try {
       const all = await client.list();
       const folders = await foldersToRead(client, all);
@@ -703,7 +727,7 @@ export async function fetchOutreachThread(
   const normalized = email.trim().toLowerCase();
   if (!normalized) throw new InboxError("An outreach contact email is required.", 400);
 
-  const sent = await outreach.sentMessageFor(normalized);
+  const sent = await outreach.sentMessageFor(normalized, profileId);
   if (!sent || !sent.contact.sentAt) {
     throw new InboxError("Sent outreach contact not found.", 404);
   }
@@ -780,8 +804,7 @@ export async function fetchMessageBody(
 
   if (!isCompany) {
     const targetFolder = folder ?? "INBOX";
-    const client = createImapClient(config);
-    await client.connect();
+    const client = await openMailbox(config);
     try {
       const lock = await client.getMailboxLock(targetFolder, { readOnly: true });
       try {
@@ -837,8 +860,7 @@ export async function fetchMessageBody(
   }
 
   const targetFolder = folder ?? defaultFolder ?? "INBOX";
-  const client = createImapClient(config);
-  await client.connect();
+  const client = await openMailbox(config);
   try {
     const allowedFolders = await foldersToRead(client);
     if (!allowedFolders.includes(targetFolder)) {
@@ -891,67 +913,106 @@ export async function fetchMessageBody(
 }
 
 /** Whether a scan is possible at all, for the health endpoint. */
-export function available(env: NodeJS.ProcessEnv = process.env): boolean {
-  return readConfig(env) !== undefined;
+export function available(
+  env: NodeJS.ProcessEnv = process.env,
+  profileId: string = DEFAULT_PROFILE_ID,
+): boolean {
+  if (resolveMailboxes(profileId, env).some((m) => imapConfigFor(profileId, m.id, env) !== undefined)) {
+    return true;
+  }
+  return !isHosted(env) && readConfig(env) !== undefined;
 }
 
 /** Whether a company's dedicated mailbox can be scanned over IMAP. */
 export function companyInboxAvailable(
   mailboxId: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
+  profileId: string = DEFAULT_PROFILE_ID,
 ): boolean {
-  return companyMailboxInboxConfig(mailboxId, env).config !== undefined;
+  return companyMailboxInboxConfig(mailboxId, env, profileId).config !== undefined;
 }
 
 /**
- * Scans the personal mailbox (if configured) and every company profile whose
- * dedicated mailbox has IMAP configured. Read-only; one failure never stops the others.
+ * Scans configured mailboxes for each profile. Read-only; one failure never stops the others.
+ * In hosted mode, only per-profile DB mailboxes with IMAP are ever scanned (never `.env`).
  */
 export async function scanConfiguredProfiles(
   options: { env?: NodeJS.ProcessEnv; onError?: (profileId: string, error: Error) => void } = {},
 ): Promise<{ checked: string[]; failed: Array<{ profileId: string; error: string }> }> {
   const env = options.env ?? process.env;
   const targets: string[] = [];
-
-  const claimed = await claimedCompanyMailboxIds();
-  const hasPersonalExtra = smtpAccounts(env).some((a) => {
-    if (a.id === "1" || a.problem || claimed.has(a.id)) return false;
-    const smtp = readSmtpConfig(env, a.id);
-    const user = env[`IMAP${a.id}_USER`]?.trim() || smtp.user;
-    const pass = env[`IMAP${a.id}_PASS`]?.trim() || smtp.pass;
-    const host = env[`IMAP${a.id}_HOST`]?.trim() || guessHost(smtp.host, user);
-    return Boolean(user && pass && host);
-  });
-  if (readConfig(env) || hasPersonalExtra) {
-    targets.push(DEFAULT_PROFILE_ID);
-  }
-
   const checked: string[] = [];
   const failed: Array<{ profileId: string; error: string }> = [];
 
-  for (const profile of listProfiles()) {
-    if (profile.type !== "company") continue;
-    try {
-      const { company } = await readCompanyData(profile.id);
-      if (companyInboxAvailable(company.mailboxId, env)) {
-        targets.push(profile.id);
+  if (isHosted(env)) {
+    for (const profile of listProfiles()) {
+      try {
+        if (profile.type === "company") {
+          const { company } = await readCompanyData(profile.id);
+          if (companyInboxAvailable(company.mailboxId, env, profile.id)) {
+            targets.push(profile.id);
+          }
+        } else if (available(env, profile.id)) {
+          targets.push(profile.id);
+        }
+      } catch (error) {
+        const err = error instanceof Error ? error : new Error(String(error));
+        failed.push({ profileId: profile.id, error: err.message });
+        options.onError?.(profile.id, err);
       }
-    } catch (error) {
-      const err = error instanceof Error ? error : new Error(String(error));
-      failed.push({ profileId: profile.id, error: err.message });
-      options.onError?.(profile.id, err);
+    }
+  } else {
+    const claimed = await claimedCompanyMailboxIds(env);
+    const hasPersonalImap = resolveMailboxes(DEFAULT_PROFILE_ID, env).some((m) => {
+      if (claimed.has(m.id)) return false;
+      if (m.legacyIds?.some((lid) => claimed.has(lid))) return false;
+      if (m.source === "env" && m.problem) return false;
+      return imapConfigFor(DEFAULT_PROFILE_ID, m.id, env) !== undefined;
+    });
+    if (readConfig(env) || hasPersonalImap) {
+      targets.push(DEFAULT_PROFILE_ID);
+    }
+
+    for (const profile of listProfiles()) {
+      if (profile.id === DEFAULT_PROFILE_ID) continue;
+      try {
+        if (profile.type === "company") {
+          const { company } = await readCompanyData(profile.id);
+          if (companyInboxAvailable(company.mailboxId, env, profile.id)) {
+            targets.push(profile.id);
+          }
+        } else if (
+          resolveMailboxes(profile.id, env).some(
+            (m) => m.source === "db" && imapConfigFor(profile.id, m.id, env) !== undefined,
+          )
+        ) {
+          targets.push(profile.id);
+        }
+      } catch (error) {
+        const err = error instanceof Error ? error : new Error(String(error));
+        failed.push({ profileId: profile.id, error: err.message });
+        options.onError?.(profile.id, err);
+      }
     }
   }
 
-  for (const profileId of targets) {
-    try {
-      await scan({ profileId, env });
-      checked.push(profileId);
-    } catch (error) {
-      const err = error instanceof Error ? error : new Error(String(error));
+  const scanOne = async (profileId: string) => {
+    const report = (err: Error) => {
       failed.push({ profileId, error: err.message });
       options.onError?.(profileId, err);
+    };
+    try {
+      const result = await scan({ profileId, env });
+      checked.push(profileId);
+      for (const message of result.failed ?? []) report(new InboxError(message, 502));
+    } catch (error) {
+      report(error instanceof Error ? error : new Error(String(error)));
     }
+  };
+  if (isHosted(env)) {
+    await Promise.all(targets.map((profileId) => withReplyScanSlot(() => scanOne(profileId))));
+  } else {
+    for (const profileId of targets) await scanOne(profileId);
   }
 
   return { checked, failed };

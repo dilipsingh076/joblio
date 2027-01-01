@@ -4,10 +4,9 @@ import * as mail from "./mail.js";
 import { readCompanyData, type CompanyConfig, type CompanyData } from "./profiles.js";
 import {
   applicationBlock,
-  commitReservation,
   dailyLimit,
   dailyLimitReason,
-  releaseReservation,
+  deliver,
   reserveSend,
   sentToday,
 } from "./sendguard.js";
@@ -97,7 +96,7 @@ export async function prepareCompanySend(
 
   let message: mail.PreparedMessage;
   try {
-    message = await mail.prepareCompany(job, draft, company, facts, env);
+    message = await mail.prepareCompany(job, draft, company, facts, env, profileId);
   } catch (error) {
     return { ok: false, status: 400, reason: (error as Error).message };
   }
@@ -135,9 +134,9 @@ export async function ensureCompanySendReady(
   } = {},
 ): Promise<void> {
   const env = options.env ?? process.env;
-  if (!mail.sendingAllowed(env, mailboxId)) {
+  if (!mail.sendingAllowed(env, mailboxId, profileId)) {
     throw new CompanySendError(
-      `sending from mailbox ${mailboxId} is off — check ALLOW_SEND=1 and SMTP${mailboxId}_* in .env`,
+      `sending from mailbox ${mailboxId} is off — check ALLOW_SEND=1 and mailbox settings`,
       { status: 403 },
     );
   }
@@ -174,7 +173,7 @@ export async function checkCompanySendBlock(
   if (suppressed) return { reason: suppressed, isDailyLimit: false };
 
   const allJobs = options.allJobs ?? (await store.load(profileId));
-  const appBlock = await applicationBlock(job, allJobs);
+  const appBlock = await applicationBlock(job, allJobs, profileId);
   if (appBlock) return { reason: appBlock, isDailyLimit: false };
 
   if (options.checkDailyLimit !== false) {
@@ -225,24 +224,12 @@ export async function reserveAndSendCompany(
   }
 
   try {
-    const messageId = await mail.sendCompany(message, company, facts, job, env);
-    const sentAt = new Date().toISOString();
-    commitReservation(reservation.reservation.id, sentAt);
-    const updated = await store.update(
-      job.id,
-      {
-        status: "SENT",
-        sentAt,
-        appliedVia: "mail",
-        sentFrom: message.account,
-        lastError: undefined,
-      },
-      profileId,
+    const { messageId, sentAt } = await deliver(reservation.reservation, () =>
+      mail.sendCompany(message, company, facts, job, env, profileId),
     );
-    return { messageId, sentAt, job: updated };
+    return { messageId, sentAt, job: (await store.get(job.id, profileId)) ?? job };
   } catch (error) {
     const reason = (error as Error).message;
-    releaseReservation(reservation.reservation.id, reason);
     await store.update(job.id, { lastError: reason }, profileId);
     throw new CompanySendError(reason, {
       status: 502,

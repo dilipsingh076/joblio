@@ -611,6 +611,7 @@ test("inbox scan reads only the company mailbox, isolates replies and bounces pe
   assert.equal(coResult.bounces.length, 1);
   assert.deepEqual(coResult.suppressed, ["optout@stopcorp.example"]);
   assert.equal(suppression.isSuppressed("optout@stopcorp.example"), true);
+  assert.equal(suppression.get("dead@deadcorp.example")?.source, "bounce");
 
   // co1's records updated; `me`'s record for the exact same shared job is UNTOUCHED.
   const coShared = (await store.get("shared-contract-1", "co1"))!;
@@ -652,7 +653,6 @@ test("companyRouteRefusal allows single-lead send, company batch send, and compa
     ["POST", "/api/outreach/send"],
     ["POST", "/api/outreach/test"],
     ["POST", "/api/outreach/preview"],
-    ["POST", "/api/followups/send"],
     ["POST", "/api/jobs/lead-1/followup/send"],
     ["POST", "/api/jobs/lead-1/test-send"],
     ["POST", "/api/jobs/lead-1/whatsapp"],

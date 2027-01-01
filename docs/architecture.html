@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Joblio – System Architecture</title>
+<meta name="claude:search" content="System architecture page of Joblio, an AI job-application engine. A layered block diagram shows the React web UI, the Node API server and CLI, ten numbered pipeline steps from fetch to follow-up, SQLite storage, background timers and outside services. A second diagram shows how facts read from a CV feed the fit score, letters, form answers and the claims guard. Text in Hinglish.">
+<style>
+  :root { color-scheme: light dark; --fg:#1d2330; --bg:#f7f8fa; --mut:#5d6677; --acc:#2f6fed; --hos:#c2410c; --card:#fff; --line:#d9dde5; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --fg:#e6e9ef; --bg:#12151b; --mut:#98a1b3; --acc:#6c9bff; --hos:#fb923c; --card:#1a1e26; --line:#2b313c; } }
+  :root[data-theme="dark"] { color-scheme: dark; --fg:#e6e9ef; --bg:#12151b; --mut:#98a1b3; --acc:#6c9bff; --hos:#fb923c; --card:#1a1e26; --line:#2b313c; }
+  :root[data-theme="light"] { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:1180px; margin:0 auto; padding:32px 20px 64px; }
+  h1 { font-size:26px; margin:0 0 4px; }
+  h2 { font-size:19px; margin:40px 0 12px; }
+  .sub { color:var(--mut); margin:0 0 24px; }
+  figure { margin:0; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; overflow-x:auto; }
+  figcaption { color:var(--mut); font-size:13px; padding:8px 6px 2px; }
+  svg { width:100%; min-width:980px; height:auto; display:block; color:var(--fg); }
+  svg text { fill:currentColor; font-family:inherit; }
+  .box { fill:color-mix(in srgb,currentColor 5%,transparent); stroke:currentColor; stroke-opacity:.45; stroke-width:1.2; }
+  .layer { fill:none; stroke:currentColor; stroke-opacity:.18; stroke-dasharray:5 5; }
+  .ext { fill:color-mix(in srgb,var(--acc) 10%,transparent); stroke:var(--acc); stroke-width:1.3; }
+  .hosted { fill:color-mix(in srgb,var(--hos) 10%,transparent); stroke:var(--hos); stroke-width:1.3; stroke-dasharray:6 4; }
+  .store { fill:color-mix(in srgb,currentColor 9%,transparent); stroke:currentColor; stroke-opacity:.55; stroke-width:1.2; }
+  .t { font-size:13px; font-weight:600; }
+  .s { font-size:11px; opacity:.72; }
+  .l { font-size:11px; opacity:.85; }
+  svg .hs { fill:var(--hos); opacity:1; }
+  .lh { font-size:11px; font-weight:700; letter-spacing:.08em; opacity:.55; }
+  .arr { stroke:currentColor; stroke-width:1.4; fill:none; opacity:.7; }
+  .arrx { stroke:var(--acc); stroke-width:1.4; fill:none; }
+  .dot { fill:var(--acc); }
+  .n { font-size:11px; font-weight:700; fill:#fff !important; }
+  ol { padding-left:22px; } li { margin:6px 0; }
+  code { background:color-mix(in srgb,currentColor 10%,transparent); padding:1px 5px; border-radius:4px; font-size:13px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+  .card h3 { margin:0 0 6px; font-size:15px; }
+  .card p { margin:0; color:var(--mut); font-size:14px; }
+  .pill { display:inline-block; font-size:12px; padding:1px 8px; border-radius:99px; border:1px solid var(--hos); color:var(--hos); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Joblio — System Architecture</h1>
+  <p class="sub">Local-first AI job-application engine: ek Node server, React UI aur SQLite. Hosted mode (multi-user) ek optional layer hai. Ye page 1 January 2027 ke code ke hisaab se hai.</p>
+
+  <figure>
+    <svg viewBox="0 0 1300 1060" role="img" aria-label="Layered architecture of Joblio: the web UI calls a Node API server and the command line imports the same engines directly. A job travels ten numbered steps from fetch to follow-up, is stored in SQLite and files, and the engines talk to job boards, AI models and the profile's own mail server.">
+      <defs>
+        <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="ax" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2f6fed"/></marker>
+      </defs>
+      <!-- clients -->
+      <text class="lh" x="40" y="22">1 · CLIENTS</text>
+      <rect class="box" x="40" y="32" width="273" height="92" rx="8"/>
+      <text class="t" x="56" y="54">Public board / portal</text>
+      <text class="s" x="56" y="74">public-server.ts · portal.ts · ui/*.html</text>
+      <text class="s" x="56" y="91">separate programs: never load your jobs,</text>
+      <text class="s" x="56" y="108">applications or inbox</text>
+      <rect class="box" x="333" y="32" width="566" height="92" rx="8"/>
+      <text class="t" x="349" y="54">Web UI  (React + Vite, web/src)</text>
+      <text class="s" x="349" y="74">Dashboard · Jobs · Drafts · Pipeline · Inbox · Outreach · LinkedIn · Profile</text>
+      <text class="s" x="349" y="91">A company profile hides Outreach and LinkedIn. Each browser tab keeps its own profile.</text>
+      <text class="s" x="349" y="108">localhost:4321</text>
+      <rect class="hosted" x="980" y="32" width="280" height="92" rx="8"/>
+      <text class="t" x="996" y="54">Login / signup screen</text>
+      <text class="s" x="996" y="74">AuthScreen.tsx · authState.ts</text>
+      <text class="s" x="996" y="91">only when HOSTED=1</text>
+      <path class="arr" d="M616 124V180" marker-end="url(#a)"/>
+      <text class="l" x="626" y="157">HTTP /api + live updates (SSE)</text>
+      <path class="arrx" d="M1120 124V180" marker-end="url(#ax)"/>
+      <text class="l" x="1130" y="157">session cookie</text>
+      <!-- entry points -->
+      <text class="lh" x="40" y="170">2 · ENTRY POINTS</text>
+      <rect class="box" x="40" y="182" width="273" height="110" rx="8"/>
+      <text class="t" x="56" y="204">CLI  (src/cli.ts)</text>
+      <text class="s" x="56" y="224">fetch · ingest · list · draft · send</text>
+      <text class="s" x="56" y="241">whatsapp · status · doctor</text>
+      <text class="s" x="56" y="258">no server or browser needed,</text>
+      <text class="s" x="56" y="275">so it can run from cron</text>
+      <rect class="box" x="333" y="182" width="566" height="110" rx="8"/>
+      <text class="t" x="349" y="204">API server  (src/server.ts, Node 22.13 or newer)</text>
+      <text class="s" x="349" y="224">• Every request names a profile; status, hidden jobs and mailboxes are kept per profile</text>
+      <text class="s" x="349" y="241">• Also outreach/routes.ts, linkedin/routes.ts and profiles-routes.ts</text>
+      <text class="s" x="349" y="258">• JSON files are written atomically (atomic.ts); parallel work is capped (limits.ts)</text>
+      <text class="s" x="349" y="275">• Shares one SQLite file with the CLI, so transactions hold across both</text>
+      <rect class="hosted" x="980" y="182" width="280" height="110" rx="8"/>
+      <text class="t" x="996" y="204">Auth layer  (auth.ts)</text>
+      <text class="s" x="996" y="224">scrypt passwords · hashed session tokens</text>
+      <text class="s" x="996" y="241">a user can open only their own profiles</text>
+      <text class="s" x="996" y="258">signup: invite / open / closed</text>
+      <text class="s" x="996" y="275">Local mode: skipped completely</text>
+      <path class="arrx" d="M980 237H901" marker-end="url(#ax)"/>
+      <text class="l" x="918" y="229">who is it</text>
+      <path class="arr" d="M176 292V328" marker-end="url(#a)"/>
+      <text class="l" x="186" y="315">imports the engines directly</text>
+      <path class="arr" d="M616 292V328" marker-end="url(#a)"/>
+      <text class="l" x="626" y="315">calls engines</text>
+      <!-- engines -->
+      <rect class="layer" x="24" y="330" width="891" height="412" rx="10"/>
+      <text class="lh" x="40" y="351">3 · PIPELINE ENGINES  (numbers = the order a job travels)</text>
+      <text class="lh" x="980" y="351">EXTERNAL WORLD</text>
+      <rect class="box" x="40" y="362" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="58" cy="380" r="9"/><text class="n" x="58" y="384" text-anchor="middle">1</text>
+      <text class="t" x="76" y="384">Fetch posts</text>
+      <text class="s" x="56" y="404">sources/: hn · ats · feeds · adzuna · alerts</text>
+      <text class="s" x="56" y="421">imported · linkedin · full text is saved</text>
+      <rect class="box" x="333" y="362" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="351" cy="380" r="9"/><text class="n" x="351" y="384" text-anchor="middle">2</text>
+      <text class="t" x="369" y="384">Rank &amp; dedupe</text>
+      <text class="s" x="349" y="404">sources/registry.ts · store.ts</text>
+      <text class="s" x="349" y="421">same job from 2 boards → one record</text>
+      <rect class="box" x="626" y="362" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="644" cy="380" r="9"/><text class="n" x="644" y="384" text-anchor="middle">3</text>
+      <text class="t" x="662" y="384">Fit check vs your CV</text>
+      <text class="s" x="642" y="404">fit.ts · shared/match.ts · cvdata.ts</text>
+      <text class="s" x="642" y="421">skills and years; none named → no score</text>
+      <rect class="box" x="40" y="458" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="58" cy="476" r="9"/><text class="n" x="58" y="480" text-anchor="middle">4</text>
+      <text class="t" x="76" y="480">Draft letter</text>
+      <text class="s" x="56" y="500">draft/factual.ts: built from CV facts, no AI</text>
+      <text class="s" x="56" y="517">AI writes only when asked · pitch.ts: company</text>
+      <rect class="box" x="333" y="458" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="351" cy="476" r="9"/><text class="n" x="351" y="480" text-anchor="middle">5</text>
+      <text class="t" x="369" y="480">Claims guard</text>
+      <text class="s" x="349" y="500">claims.ts · shared/cv-claims.ts</text>
+      <text class="s" x="349" y="517">skill, years, employer, degree not in CV → no</text>
+      <rect class="box" x="626" y="458" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="644" cy="476" r="9"/><text class="n" x="644" y="480" text-anchor="middle">6</text>
+      <text class="t" x="662" y="480">Form answers &amp; resumes</text>
+      <text class="s" x="642" y="500">draft/formanswers.ts · answers.ts · resumes.ts</text>
+      <text class="s" x="642" y="517">a fact you never gave stays empty</text>
+      <rect class="box" x="40" y="554" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="58" cy="572" r="9"/><text class="n" x="58" y="576" text-anchor="middle">7</text>
+      <text class="t" x="76" y="576">Queue &amp; autopilot</text>
+      <text class="s" x="56" y="596">batch.ts · autopilot.ts</text>
+      <text class="s" x="56" y="613">bulk drafts and sends, pause between mails</text>
+      <rect class="box" x="333" y="554" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="351" cy="572" r="9"/><text class="n" x="351" y="576" text-anchor="middle">8</text>
+      <text class="t" x="369" y="576">Send guard</text>
+      <text class="s" x="349" y="596">sendguard.ts · suppression.ts · mail.ts</text>
+      <text class="s" x="349" y="613">daily cap · 7-day gap · stop and bounce list</text>
+      <rect class="box" x="626" y="554" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="644" cy="572" r="9"/><text class="n" x="644" y="576" text-anchor="middle">9</text>
+      <text class="t" x="662" y="576">Send and read mail</text>
+      <text class="s" x="642" y="596">mail.ts · mailboxes.ts · inbox.ts · replies.ts</text>
+      <text class="s" x="642" y="613">interview / question / rejection / automatic</text>
+      <rect class="box" x="40" y="650" width="273" height="76" rx="8"/>
+      <circle class="dot" cx="58" cy="668" r="9"/><text class="n" x="58" y="672" text-anchor="middle" style="font-size:10px">10</text>
+      <text class="t" x="76" y="672">Reply &amp; follow-up</text>
+      <text class="s" x="56" y="692">personal-reply.ts · reply-draft.ts · followup.ts</text>
+      <text class="s" x="56" y="709">one nudge after 7 days without an answer</text>
+      <rect class="box" x="333" y="650" width="273" height="76" rx="8"/>
+      <text class="t" x="349" y="672">Side path: company profile</text>
+      <text class="s" x="349" y="692">company-send.ts · company-reply.ts · leads.ts</text>
+      <text class="s" x="349" y="709">pitches services, checked vs company facts</text>
+      <rect class="box" x="626" y="650" width="273" height="76" rx="8"/>
+      <text class="t" x="642" y="672">Side path: other channels</text>
+      <text class="s" x="642" y="692">outreach/ · linkedin/ · whatsapp.ts</text>
+      <text class="s" x="642" y="709">LinkedIn is off in hosted mode</text>
+      <path class="arr" d="M313 400H331" marker-end="url(#a)"/>
+      <path class="arr" d="M606 400H624" marker-end="url(#a)"/>
+      <path class="arr" d="M762 438V448H176V456" marker-end="url(#a)"/>
+      <path class="arr" d="M313 496H331" marker-end="url(#a)"/>
+      <path class="arr" d="M606 496H624" marker-end="url(#a)"/>
+      <path class="arr" d="M762 534V544H176V552" marker-end="url(#a)"/>
+      <path class="arr" d="M313 592H331" marker-end="url(#a)"/>
+      <path class="arr" d="M606 592H624" marker-end="url(#a)"/>
+      <path class="arr" d="M762 630V640H176V648" marker-end="url(#a)"/>
+      <!-- external -->
+      <rect class="ext" x="980" y="362" width="280" height="76" rx="8"/>
+      <text class="t" x="996" y="384">Job sources</text>
+      <text class="s" x="996" y="404">HN “Who is hiring” · Greenhouse · Lever · Ashby</text>
+      <text class="s" x="996" y="421">Workable · SmartRecruiters · feeds · Adzuna</text>
+      <path class="arrx" d="M980 400H917" marker-end="url(#ax)"/>
+      <text class="l" x="930" y="393">step 1</text>
+      <rect class="ext" x="980" y="458" width="280" height="76" rx="8"/>
+      <text class="t" x="996" y="480">AI models  (ai.ts picks one)</text>
+      <text class="s" x="996" y="500">Ollama qwen2.5:3b on this Mac (default)</text>
+      <text class="s" x="996" y="517">or Groq · Gemini · Claude, monthly quota</text>
+      <path class="arrx" d="M915 496H978" marker-end="url(#ax)"/>
+      <text class="l" x="928" y="489">steps</text>
+      <text class="l" x="922" y="511">4, 6, 10</text>
+      <rect class="ext" x="980" y="554" width="280" height="76" rx="8"/>
+      <text class="t" x="996" y="576">Mail servers</text>
+      <text class="s" x="996" y="596">the profile’s own SMTP (send) + IMAP (replies)</text>
+      <text class="s" x="996" y="613">login encrypted in SQLite, or .env locally</text>
+      <path class="arrx" d="M917 592H978" marker-end="url(#ax)" marker-start="url(#ax)"/>
+      <text class="l" x="930" y="585">step 9</text>
+      <rect class="ext" x="980" y="650" width="280" height="76" rx="8"/>
+      <text class="t" x="996" y="672">LinkedIn · WhatsApp</text>
+      <text class="s" x="996" y="692">your logged-in session / wa.me links</text>
+      <text class="s" x="996" y="709">LinkedIn drives one person’s account</text>
+      <path class="arrx" d="M915 688H978" marker-end="url(#ax)"/>
+      <!-- storage -->
+      <path class="arr" d="M240 742V778" marker-end="url(#a)"/>
+      <text class="l" x="250" y="765">read / write</text>
+      <text class="lh" x="40" y="768">4 · STORAGE</text>
+      <rect class="store" x="40" y="780" width="440" height="130" rx="8"/>
+      <text class="t" x="56" y="802">SQLite  data/joblio.db  (node:sqlite, WAL)</text>
+      <text class="s" x="56" y="822">Shared: jobs · deleted_jobs · sent_addresses · suppressed_addresses</text>
+      <text class="s" x="56" y="839">Per profile: applications (status, edits) · hidden_jobs</text>
+      <text class="s" x="56" y="856">cv_data (CV facts + your edits) · mailboxes, aliases (AES-GCM)</text>
+      <text class="s" x="56" y="873">send_events · ai_usage · removed_sources · profiles · meta</text>
+      <text class="s hs" x="56" y="890">+ hosted: users · sessions</text>
+      <rect class="store" x="500" y="780" width="200" height="130" rx="8"/>
+      <text class="t" x="516" y="802">JSON files  data/*.json</text>
+      <text class="s" x="516" y="822">autopilot · autofetch</text>
+      <text class="s" x="516" y="839">batches · draft-speed</text>
+      <text class="s" x="516" y="856">outreach · linkedin-*</text>
+      <text class="s" x="516" y="873">atomic write + .bak copy</text>
+      <rect class="store" x="720" y="780" width="179" height="130" rx="8"/>
+      <text class="t" x="736" y="802">Files</text>
+      <text class="s" x="736" y="822">profile/  CV, preferences</text>
+      <text class="s" x="736" y="839">out/  drafted letters</text>
+      <text class="s" x="736" y="856">templates/</text>
+      <text class="s hs" x="736" y="873">hosted: folder per user</text>
+      <!-- timers -->
+      <text class="lh" x="40" y="938">5 · BACKGROUND TIMERS</text>
+      <rect class="box" style="stroke-dasharray:6 4" x="40" y="948" width="859" height="96" rx="8"/>
+      <text class="t" x="56" y="970">Timers inside server.ts</text>
+      <text class="s" x="56" y="990">every 15 min: autopilot (auto-draft and auto-send are off until you turn them on) · every 30 min: read replies and bounces</text>
+      <text class="s" x="56" y="1007">every 6 h: find company sites and hiring emails (company-enrich.ts) · once a day: fetch new posts (09:00 unless changed)</text>
+      <text class="s" x="56" y="1024">every 24 h: check apply links, remove dead posts, fill short descriptions (linkcheck.ts) · delete old posts (purge.ts)</text>
+      <rect class="ext" x="980" y="948" width="280" height="96" rx="8"/>
+      <text class="t" x="996" y="970">Company and job-post pages</text>
+      <text class="s" x="996" y="990">careers page, contact page, hiring email</text>
+      <text class="s" x="996" y="1007">apply links: alive or dead</text>
+      <text class="s" x="996" y="1024">only read, never filled in</text>
+      <path class="arrx" d="M899 996H978" marker-end="url(#ax)"/>
+      <text class="l" x="922" y="988">visits</text>
+    </svg>
+    <figcaption>Web UI server ko call karta hai; CLI wahi engines seedhe chalata hai. Number 1–10 job ka raasta hai. Blue = bahar ki services, dashed orange = sirf hosted mode.</figcaption>
+  </figure>
+
+  <h2>Ye kaise kaam karta hai (step by step)</h2>
+  <ol>
+    <li><b>Fetch</b> — Hacker News thread, company boards (Greenhouse, Lever, Ashby, Workable, SmartRecruiters), remote feeds, Adzuna aur job alert emails se posts aate hain. Ab post ka poora description save hota hai.</li>
+    <li><b>Rank &amp; dedupe</b> — same job do boards se aaye to ek hi record banta hai. <code>jobs</code> table sab profiles ke liye shared hai. Status, notes aur job mein kiye gaye sudhaar har profile ke alag rehte hain.</li>
+    <li><b>Fit check</b> — CV ki skills aur saal, post ki maang se milaye jaate hain. Main skill CV mein na ho ya saal bahut kam hon to score 30 se upar nahi jaata. Post koi skill na bataye to “No skills listed” dikhta hai.</li>
+    <li><b>Draft</b> — personal letter by default CV ke facts se banta hai, bina AI ke. AI tab likhta hai jab <code>LETTER_STYLE=ai</code> ho ya kisi letter ke liye instructions do.</li>
+    <li><b>Claims guard</b> — aisi skill, saal, employer, degree, certificate ya figure jo CV mein nahi hai, letter mein ho to mail nahi jaata. Letter likhne ke baad CV badle to draft par “CV changed” dikhta hai.</li>
+    <li><b>Form answers</b> — application form ke jawab bante hain. Notice period, visa ya salary aapne nahi bataya to jawab khaali rehta hai.</li>
+    <li><b>Queue</b> — bulk draft aur bulk send server par chalte hain, har mail ke beech pause ke saath.</li>
+    <li><b>Send guard</b> — bhejne se theek pehle limit, gap aur stop list check hoti hai (neeche poori list).</li>
+    <li><b>Send aur Inbox</b> — mail profile ke apne mailbox se jaata hai. Replies aur bounces har 30 minute mein padhe jaate hain; jo address band nikle use dobara mail nahi jaata.</li>
+    <li><b>Reply aur follow-up</b> — reply aapke confirm karne par hi jaata hai. 7 din jawab na aaye to follow-up due dikhta hai.</li>
+  </ol>
+
+  <h2>CV ke facts kahan use hote hain</h2>
+  <figure>
+    <svg viewBox="0 0 1300 322" role="img" aria-label="The CV is read once into a cv_data row, the person corrects it, and the fit score, the letter, the form answers and the claims guard all use that same row.">
+      <rect class="box" x="40" y="108" width="220" height="100" rx="8"/>
+      <text class="t" x="56" y="130">CV upload</text>
+      <text class="s" x="56" y="150">PDF · DOCX · pasted text</text>
+      <text class="s" x="56" y="167">saved as text in profile/</text>
+      <text class="s" x="56" y="184">the same file is attached to mails</text>
+      <rect class="box" x="310" y="108" width="220" height="100" rx="8"/>
+      <text class="t" x="326" y="130">Reader</text>
+      <text class="s" x="326" y="150">shared/cv-data.ts</text>
+      <text class="s" x="326" y="167">reads only what is written,</text>
+      <text class="s" x="326" y="184">no AI, no guessing</text>
+      <rect class="store" x="580" y="100" width="300" height="116" rx="8"/>
+      <text class="t" x="596" y="122">cv_data row, one per resume</text>
+      <text class="s" x="596" y="142">facts: skills and where they were used,</text>
+      <text class="s" x="596" y="159">years, jobs, education, certificates</text>
+      <text class="s" x="596" y="176">your corrections: a separate column, so a</text>
+      <text class="s" x="596" y="193">new reading never loses them</text>
+      <rect class="box" x="580" y="254" width="300" height="54" rx="8"/>
+      <text class="t" x="596" y="276">Profile → Resume &amp; CV</text>
+      <text class="s" x="596" y="296">“What was read from this CV”: add, remove, fix</text>
+      <rect class="box" x="980" y="20" width="280" height="60" rx="8"/>
+      <text class="t" x="996" y="42">Fit score</text>
+      <text class="s" x="996" y="62">matched skills, years asked vs years you have</text>
+      <rect class="box" x="980" y="92" width="280" height="60" rx="8"/>
+      <text class="t" x="996" y="114">Letter</text>
+      <text class="s" x="996" y="134">picks the facts that suit this post</text>
+      <rect class="box" x="980" y="164" width="280" height="60" rx="8"/>
+      <text class="t" x="996" y="186">Form answers</text>
+      <text class="s" x="996" y="206">falls back to CV lines if the AI invents</text>
+      <rect class="box" x="980" y="236" width="280" height="60" rx="8"/>
+      <text class="t" x="996" y="258">Claims guard</text>
+      <text class="s" x="996" y="278">a claim outside these facts stops the send</text>
+      <path class="arr" d="M260 158H308" marker-end="url(#a)"/>
+      <path class="arr" d="M530 158H578" marker-end="url(#a)"/>
+      <path class="arr" d="M730 254V218" marker-end="url(#a)"/>
+      <text class="l" x="740" y="240">you correct</text>
+      <path class="arr" d="M880 158H930M930 50V266"/>
+      <path class="arr" d="M930 50H978" marker-end="url(#a)"/>
+      <path class="arr" d="M930 122H978" marker-end="url(#a)"/>
+      <path class="arr" d="M930 194H978" marker-end="url(#a)"/>
+      <path class="arr" d="M930 266H978" marker-end="url(#a)"/>
+    </svg>
+    <figcaption>CV ek baar padha jaata hai aur wahi facts chaaron jagah use hote hain. CV mein kuch galat padha gaya ho to Profile mein ek baar theek karna kaafi hai.</figcaption>
+  </figure>
+
+  <h2>Personal aur company profile</h2>
+  <div class="grid">
+    <div class="card"><h3>Personal profile</h3><p>Job ke liye apply karta hai. Fit score aur guard CV se chalte hain, aur CV mail ke saath attach hota hai. Outreach aur LinkedIn tabs bhi milte hain.</p></div>
+    <div class="card"><h3>Company profile</h3><p>Usi job post par company ki services pitch karta hai. Sender company hoti hai, koi CV attach nahi hota. Matching aur guard <code>company.json</code> aur <code>facts.md</code> se chalte hain. Leads CSV se bhi aa sakti hain.</p></div>
+  </div>
+
+  <h2>Mail jaane se pehle ke checks</h2>
+  <ol>
+    <li><code>ALLOW_SEND=1</code> hai aur profile ka apna mailbox set hai.</li>
+    <li>Address mail le sakta hai, aur stop ya bounce list mein nahi hai.</li>
+    <li>Letter mein koi khaali placeholder nahi bacha.</li>
+    <li>Har claim sach hai: personal letter CV aur answers se, company pitch company ke facts se.</li>
+    <li>Company pitch mein “reply stop” wali line hai.</li>
+    <li>Us address par koi send abhi chal nahi raha, aur pichhle 7 din mein mail nahi gaya (ye gap follow-up aur reply par nahi lagta).</li>
+    <li>Isi job ka mail us address par pehle nahi gaya. Bhejte waqt app band ho jaye ya connection toote to job poochta hai “Did this mail go out?”, aur jawab milne tak dobara nahi bhejta.</li>
+    <li>Mailbox ki daily limit baaki hai (default 40).</li>
+  </ol>
+
+  <h2>Local vs Hosted</h2>
+  <div class="grid">
+    <div class="card"><h3>Local mode (default)</h3><p>Aapka Mac, login nahi. Mailbox Profile → Mailboxes se SQLite mein encrypted save hota hai (<code>PORTAL_SECRET_KEY</code> chahiye); purana <code>.env</code> setup bhi chalta hai. AI default mein Ollama. Data <code>data/</code>, <code>profile/</code> aur <code>out/</code> mein.</p></div>
+    <div class="card"><h3>Hosted mode <span class="pill">HOSTED=1</span></h3><p>Signup aur login, har profile apne owner se bandhi, har user ka alag folder. Mailbox sirf encrypted DB se, AI par monthly quota (default 300), LinkedIn aur auto-send band, job fetch sabke liye ek baar.</p></div>
+  </div>
+
+  <h2>Hosting se pehle kya baaki hai</h2>
+  <div class="grid">
+    <div class="card"><h3>Deploy</h3><p>Hosted mode ka code bana hai, par kahin deploy nahi hua. Dockerfile, domain, HTTPS, roz ka database backup aur admin page baaki hain.</p></div>
+    <div class="card"><h3>Users ke liye zaroori</h3><p>Forgot password, delete my account, terms aur privacy page abhi nahi hain.</p></div>
+    <div class="card"><h3>Isolation ki kami</h3><p>Haath se joda ya mailbox se aaya job ab sirf usi user ko dikhta hai. Baaki ye hai ki do users ek hi company profile id nahi le sakte, kyunki id sab ke beech common hai.</p></div>
+  </div>
+</main>
+</body>
+</html>

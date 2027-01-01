@@ -242,7 +242,7 @@ export function CompanyProfileView({ profile, onSaved }: CompanyProfileViewProps
 
       <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <span>
-          Pitch letters are assembled strictly from company.json and facts.md. Single-lead sending uses only this company&apos;s dedicated mailbox (2–5) with preview first and ALLOW_SEND=1. Batch, outreach, autopilot, follow-ups, CV, and LinkedIn remain disabled.
+          Pitch letters are assembled strictly from company.json and facts.md. Single-lead sending uses only this company&apos;s dedicated mailbox (2–5) with preview first and ALLOW_SEND=1. Outreach, autopilot, CV, and LinkedIn remain disabled.
         </span>
         <button
           type="button"

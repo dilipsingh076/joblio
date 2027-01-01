@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { buildChatEntries } from "@shared/outreach-chats";
-import { api, type FollowUps, type Health, type Job, type OutreachContact } from "../api";
+import { api, streamBatch, type FollowUps, type Health, type Job, type OutreachContact, type Started } from "../api";
 import { AccountSelect, useAccount } from "../components/AccountSelect";
 import type { TabKey } from "../components/Header";
 import { ChatInbox } from "../components/ChatInbox";
@@ -11,7 +11,6 @@ interface InboxViewProps {
   jobs: Job[];
   health?: Health;
   isCompany?: boolean;
-  companyName?: string;
   onRefresh: () => void;
   onSelectJob?: (job: Job) => void;
   onNavigate?: (tab: TabKey) => void;
@@ -54,7 +53,7 @@ function formatDuration(totalSeconds: number): string {
   return `~${mins} min`;
 }
 
-export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, isCompany = false, companyName = "" }: InboxViewProps) {
+export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, isCompany = false }: InboxViewProps) {
   const [account, setAccount] = useAccount(health?.smtpAccounts);
   const { toast } = useToast();
 
@@ -66,6 +65,9 @@ export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, is
   const [outreachContacts, setOutreachContacts] = useState<OutreachContact[]>([]);
   const [loadingFollowUps, setLoadingFollowUps] = useState(true);
   const [sendingFollowUps, setSendingFollowUps] = useState(false);
+  /** The live follow-up run going on now, or the last one if the app closed during it. */
+  const [run, setRun] = useState<Started | null>(null);
+  const stopWatchingRef = useRef<(() => void) | null>(null);
   const [dryRunFollowUps, setDryRunFollowUps] = useState(true);
   const [confirmLiveSend, setConfirmLiveSend] = useState(false);
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | "unsupported">(() =>
@@ -102,33 +104,7 @@ export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, is
   const showMailboxBadge = (health?.smtpAccounts?.length ?? 0) > 1;
   const waitDays = followUps?.waitDays ?? health?.followUpAfterDays ?? 7;
 
-  // Company follow-ups are worked out from the jobs already loaded, and sent from the company mailbox.
-  const companyFollowUps = useMemo<FollowUps>(() => {
-    const open = jobs.filter(
-      (j) => j.sentAt && j.contactEmail && !j.replyAt && !j.bouncedAt && !j.optedOutAt && !j.followUpSentAt,
-    );
-    const age = (j: Job) => Math.floor((Date.now() - Date.parse(j.sentAt!)) / 86_400_000);
-    const waiting = open.filter((j) => age(j) < waitDays).sort((a, b) => age(b) - age(a))[0];
-    return {
-      waitDays,
-      due: open
-        .filter((j) => age(j) >= waitDays)
-        .map((j) => ({ id: j.id, role: `${j.company} · ${j.role}`, address: j.contactEmail, daysWaiting: age(j) })),
-      next: waiting ? { role: `${waiting.company} · ${waiting.role}`, inDays: waitDays - age(waiting) } : null,
-    };
-  }, [jobs, waitDays]);
-
-  const signature = `Best regards,\nTeam ${companyName}`;
-  const followUpMessage = (job: Job) => ({
-    subject: `Re: ${job.role || job.company}`,
-    body: `Hi ${job.company} team,\n\nI am following up on our note about ${job.role || "your work"}. If it is useful, we would be glad to share how we can help.\n\n${signature}`,
-  });
-
   const loadFollowUps = async () => {
-    if (isCompany) {
-      setLoadingFollowUps(false);
-      return;
-    }
     setLoadingFollowUps(true);
     try {
       const data = await api.followUps();
@@ -153,9 +129,50 @@ export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, is
     }
   };
 
+  /** Follows a run on the server. Leaving or reloading the page does not stop it. */
+  const watchRun = (started: Started) => {
+    stopWatchingRef.current?.();
+    setRun(started);
+    stopWatchingRef.current = streamBatch(started.batch.id, (snapshot) => {
+      if (snapshot.batch.status === "running") {
+        setRun(snapshot);
+        return;
+      }
+      setRun(null);
+      const { sent, skipped, failed } = snapshot.summary;
+      const parts = [`${sent} sent`];
+      if (skipped > 0) parts.push(`${skipped} skipped`);
+      if (failed > 0) parts.push(`${failed} failed`);
+      const title = snapshot.batch.status === "cancelled" ? "Follow-ups stopped" : "Follow-ups finished";
+      toast(`${title}: ${parts.join(", ")}.`, failed > 0 || snapshot.batch.status === "cancelled" ? "info" : "success");
+      onRefresh();
+      void loadFollowUps();
+    });
+  };
+
   useEffect(() => {
+    let left = false;
+    setRun(null);
     void loadFollowUps();
     void loadOutreach();
+    // Pick up a run that was started before this page was opened.
+    void api
+      .batches()
+      .then(({ batches }) => {
+        const last = batches.find((b) => !b.dryRun && b.items.some((item) => item.kind === "followup"));
+        if (left || stopWatchingRef.current || !last) return;
+        const found: Started = { batch: last, summary: last.summary };
+        if (last.status === "running") watchRun(found);
+        else if (last.status === "interrupted") setRun(found);
+      })
+      .catch(() => {
+        // The list still works without the progress line.
+      });
+    return () => {
+      left = true;
+      stopWatchingRef.current?.();
+      stopWatchingRef.current = null;
+    };
   }, [isCompany]);
 
 
@@ -198,21 +215,23 @@ export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, is
     try {
       const res = await api.scanInbox();
       toast(
-        `Scanned ${res.scanned} messages — found ${res.replies.length} replies and ${res.bounces.length} bounces.`,
-        "success",
+        `Scanned ${res.scanned} messages — found ${res.replies.length} replies and ${res.bounces.length} bounces.` +
+          (res.failed?.length ? ` Not complete: ${res.failed.join(" ")}` : ""),
+        res.failed?.length ? "error" : "success",
       );
       onRefresh();
       void loadFollowUps();
       void loadOutreach();
     } catch (err) {
       toast(err instanceof Error ? err.message : "Inbox scan failed.", "error");
+      onRefresh();
     } finally {
       setScanning(false);
     }
   };
 
   const handleSendFollowUps = async () => {
-    const dueCount = (isCompany ? companyFollowUps : followUps)?.due?.length ?? 0;
+    const dueCount = followUps?.due.length ?? 0;
     if (dueCount === 0) return;
 
     if (!dryRunFollowUps && !confirmLiveSend) {
@@ -220,35 +239,21 @@ export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, is
       return;
     }
 
+    if (isCompany && dryRunFollowUps) {
+      const preview = followUps?.preview;
+      if (preview) window.alert(`Preview (first of ${dueCount})\n\nSubject: ${preview.subject}\n\n${preview.body}`);
+      return;
+    }
+
     setSendingFollowUps(true);
     setConfirmLiveSend(false);
     try {
-      if (isCompany) {
-        const targets = (followUps ?? companyFollowUps).due.length ? companyFollowUps.due : [];
-        if (dryRunFollowUps) {
-          const first = jobsById.get(targets[0]?.id ?? "");
-          if (first) window.alert(`Preview (first of ${targets.length})\n\nSubject: ${followUpMessage(first).subject}\n\n${followUpMessage(first).body}`);
-          return;
-        }
-        let sent = 0;
-        for (const [index, item] of targets.entries()) {
-          const job = jobsById.get(item.id);
-          if (!job) continue;
-          if (index > 0) await new Promise((resolve) => setTimeout(resolve, delaySeconds * 1000));
-          await api.companyMessage({ jobId: job.id, kind: "followup", ...followUpMessage(job), confirm: true });
-          sent += 1;
-        }
-        toast(`Sent ${sent} follow-up email${sent === 1 ? "" : "s"}.`, "success");
-        onRefresh();
-        return;
+      const started = await api.sendFollowUps(dryRunFollowUps, isCompany ? undefined : account);
+      if (dryRunFollowUps) {
+        toast(`Started rehearsal for ${dueCount} follow-up${dueCount === 1 ? "" : "s"}.`, "success");
+      } else {
+        watchRun(started);
       }
-      await api.sendFollowUps(dryRunFollowUps, account);
-      toast(
-        dryRunFollowUps
-          ? `Started rehearsal for ${dueCount} follow-up${dueCount === 1 ? "" : "s"}.`
-          : `Queued ${dueCount} follow-up email${dueCount === 1 ? "" : "s"}.`,
-        "success",
-      );
       onRefresh();
       void loadFollowUps();
       void loadOutreach();
@@ -259,13 +264,23 @@ export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, is
     }
   };
 
+  const handleStopRun = async () => {
+    if (!run) return;
+    try {
+      await api.cancelBatch(run.batch.id);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Could not stop the run.", "error");
+    }
+  };
+
   const chatCount = useMemo(
     () => buildChatEntries(jobs, isCompany ? undefined : outreachContacts, isCompany).length,
     [jobs, outreachContacts, isCompany],
   );
 
-  const dueFollowUps = (isCompany ? companyFollowUps : followUps)?.due ?? [];
-  const nextFollowUp = (isCompany ? companyFollowUps : followUps)?.next;
+  const dueFollowUps = followUps?.due ?? [];
+  const nextFollowUp = followUps?.next;
+  const runActive = run?.batch.status === "running";
   const selectedAccountLabel = accountsById.get(account) ?? "selected mailbox";
   const delaySeconds = health?.defaultDelaySeconds ?? 20;
   const estimatedFollowUpSeconds =
@@ -333,10 +348,10 @@ export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, is
       </Card>
 
       {/* Error banner if last scan failed */}
-      {!isCompany && health?.inboxLastScan?.error && (
+      {(!isCompany || health?.inbox) && health?.inboxLastScan?.error && (
         <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="text-xs text-rose-800">
-            <span className="font-black">Last mailbox scan failed:</span> {health.inboxLastScan.error}
+            <span className="font-black">Last mailbox scan had a problem:</span> {health.inboxLastScan.error}
           </div>
           <button
             type="button"
@@ -433,7 +448,7 @@ export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, is
                   variant="primary-solid"
                   size="compact-black"
                   onClick={() => void handleSendFollowUps()}
-                  disabled={sendingFollowUps || (!dryRunFollowUps && health?.sendingArmed === false)}
+                  disabled={sendingFollowUps || runActive || (!dryRunFollowUps && health?.sendingArmed === false)}
                   className="shadow-sm shadow-indigo-500/20 transition-colors"
                 >
                   {sendingFollowUps
@@ -445,6 +460,26 @@ export function InboxView({ jobs, health, onRefresh, onSelectJob, onNavigate, is
               </div>
             )}
           </div>
+
+          {run && (runActive || dueFollowUps.length > 0) && (
+            <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-700 flex items-center justify-between gap-3">
+              <span>
+                {runActive
+                  ? `Sending follow-ups: ${run.summary.total - run.summary.pending} of ${run.summary.total} done. You can leave this page.`
+                  : `The last run stopped when the app closed: ${run.summary.sent} of ${run.summary.total} were sent. The rest are still listed below.`}
+              </span>
+              {runActive && (
+                <Button
+                  variant="outline-clean"
+                  size="xs-xl"
+                  onClick={() => void handleStopRun()}
+                  disabled={run.batch.cancelRequested}
+                >
+                  {run.batch.cancelRequested ? "Stopping…" : "Stop"}
+                </Button>
+              )}
+            </div>
+          )}
 
           {!dryRunFollowUps && health?.sendingArmed === false && dueFollowUps.length > 0 && (
             <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-900">

@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { withFileLock, writeJsonAtomic } from "../atomic.js";
+import { isHosted } from "../auth.js";
 import { dataDir } from "../paths.js";
 
 /**
@@ -55,6 +56,7 @@ export function limits() {
 }
 
 export function sendingAllowed(): boolean {
+  if (isHosted()) return false;
   return process.env.LINKEDIN_ALLOW_SEND?.trim() === "1";
 }
 
@@ -87,6 +89,9 @@ export async function usage(now = Date.now()) {
 
 /** Refuses with the reason when this action would break a rule. Reads only. */
 export async function check(kind: ActionKind, memberId?: string, now = Date.now()): Promise<void> {
+  if (isHosted()) {
+    throw new LinkedInLimitError("LinkedIn integration is disabled in hosted mode.");
+  }
   const log = await readLog();
   const max = limits();
 

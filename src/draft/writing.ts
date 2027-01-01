@@ -56,11 +56,13 @@ export interface WritingContext {
   /**
    * The employer, when the listing named one.
    *
-   * Passed through to `findFabricatedSkills` so "contribute to Figma's success" is not read as a claim
+   * Passed through to the claim check so "contribute to Figma's success" is not read as a claim
    * to know Figma — several products are also company names, and writing to one of them is the single
    * place a product name carries no claim at all.
    */
   company?: string;
+  /** Total years of experience, for a CV that does not state a figure. */
+  years?: number;
 }
 
 /** Admiring your own CV. */

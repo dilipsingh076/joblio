@@ -1,7 +1,10 @@
 import "../env.js";
+import { AiError, AiQuotaError, generateJsonWithMeta, type AiProvider } from "../ai.js";
 import { answersForJob } from "../claims.js";
+import { DEFAULT_PROFILE_ID } from "../db.js";
 import {
   answeredFacts,
+  findCvClaim,
   findExperienceMismatch,
   findUnsupportedClaim,
   hasAvailabilityFacts,
@@ -21,7 +24,7 @@ import {
   type WritingContext,
 } from "./writing.js";
 import { findPlaceholder } from "../placeholders.js";
-import { findFabricatedSkills } from "../../shared/claims.js";
+import { cvRecord } from "../cvdata.js";
 import { loadProfile, type Profile } from "../profile.js";
 import type { Draft, JobRecord } from "../types.js";
 
@@ -424,14 +427,16 @@ export interface ChatJsonOptions {
   timeoutMs?: number;
   /** Overrides OLLAMA_MODEL for this call. */
   model?: string;
+  /** Profile whose AI usage quota is checked/counted for hosted providers. */
+  profileId?: string;
 }
 
 /**
  * One schema-constrained call, for callers outside the per-field draft loop.
  *
- * Exported so template generation and post extraction reuse this module's
- * timeout handling, keep-alive and error mapping instead of growing a second
- * fetch of its own.
+ * Exported so template generation and post extraction reuse the provider-neutral
+ * AI layer (`src/ai.ts`) with timeout handling, fallback, quota tracking, and
+ * error mapping instead of growing a second fetch of their own.
  */
 export async function chatJson(
   system: string,
@@ -439,18 +444,23 @@ export async function chatJson(
   schema: unknown,
   options?: ChatJsonOptions,
 ): Promise<Record<string, unknown>> {
-  const payload = await chat(system, user, schema, options?.timeoutMs, options?.model);
-  const content = payload.message?.content?.trim();
-  if (!content) throw new OllamaError("Ollama returned an empty response", { retryable: true });
   try {
-    return JSON.parse(content) as Record<string, unknown>;
-  } catch {
-    const braced = content.slice(content.indexOf("{"), content.lastIndexOf("}") + 1);
-    try {
-      return JSON.parse(braced) as Record<string, unknown>;
-    } catch {
-      throw new OllamaError("could not read JSON out of the model's reply", { retryable: true });
+    const result = await generateJsonWithMeta({
+      system,
+      prompt: user,
+      schema,
+      timeoutMs: options?.timeoutMs ?? TIMEOUT_MS,
+      profileId: options?.profileId ?? DEFAULT_PROFILE_ID,
+      ollamaModel: options?.model,
+      temperature: 0.3,
+    });
+    return result.data;
+  } catch (error) {
+    if (error instanceof AiQuotaError || error instanceof OllamaError) throw error;
+    if (error instanceof AiError) {
+      throw new OllamaError(error.message, { retryable: error.retryable, cause: error });
     }
+    throw error;
   }
 }
 
@@ -512,20 +522,15 @@ function parseJson(
      *   "My background in Go, as evidenced by my experience with micro frontends"
      *   "I am comfortable with SQL and with the interface layer that sits on top of it"
      *
-     * `findFabricatedSkills` caught all five. Running it here turns a letter that would be refused at
+     * The CV check caught all five. Running it here turns a letter that would be refused at
      * send time into a retry, which is the difference between a clean draft and a blocked one — and
      * for `draft --all`, between 202 usable letters and 202 with nine landmines in them.
      *
-     * Both are kept. They fail differently: this one knows a list of technologies and finds them
-     * anywhere; the other spots a claim about a tool nobody has heard of.
+     * Both are kept. They fail differently: this one knows a list of technologies (and employers, degrees,
+     * certificates and figures) and finds them anywhere; the other spots a claim about a tool nobody has heard of.
      */
-    const fabricated = findFabricatedSkills(texts.join("\n\n"), cv, writing.company);
-    if (fabricated.length > 0) {
-      throw new OllamaError(
-        `the model claimed ${fabricated.map((item) => item.skill).join(", ")}, which the CV does not mention`,
-        { retryable: true },
-      );
-    }
+    const invented = findCvClaim(texts.join("\n\n"), { text: cv, years: writing.years, answers }, writing);
+    if (invented) throw new OllamaError(`the model claimed ${invented}`, { retryable: true });
 
     const fault = findWritingFault(writing, ...texts);
     if (fault) throw new OllamaError(`the draft was rejected because ${fault}`, { retryable: true });
@@ -545,7 +550,8 @@ async function generateField(
   writing: WritingContext,
   shape: LetterShape,
   instructions?: string,
-): Promise<{ values: Record<string, string>; changes: string[] }> {
+  profileId: string = DEFAULT_PROFILE_ID,
+): Promise<{ values: Record<string, string>; changes: string[]; provider: AiProvider; model: string }> {
   const request = REQUESTS[field];
   // The shortlist rides in the user turn, next to the job it was picked for.
   const user = [
@@ -575,8 +581,25 @@ async function generateField(
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const payload = await chat(system, nudge ? `${user}\n\n${nudge}` : user, request.schema);
-      const content = payload.message?.content?.trim();
+      let generated: Awaited<ReturnType<typeof generateJsonWithMeta>>;
+      try {
+        generated = await generateJsonWithMeta({
+          system,
+          prompt: nudge ? `${user}\n\n${nudge}` : user,
+          schema: request.schema,
+          timeoutMs: TIMEOUT_MS,
+          profileId,
+          ollamaModel: DEFAULT_MODEL,
+          temperature: 0.3,
+        });
+      } catch (error) {
+        if (error instanceof AiQuotaError) throw error;
+        if (error instanceof AiError) {
+          throw new OllamaError(error.message, { retryable: error.retryable, cause: error });
+        }
+        throw error;
+      }
+      const content = generated.rawText.trim();
       if (!content) throw new OllamaError("Ollama returned an empty response", { retryable: true });
       const parsed = parseJson(content, request.fields, answers, cv, writing);
 
@@ -611,9 +634,15 @@ async function generateField(
         });
       }
 
-      lastEvalCount += payload.eval_count ?? 0;
-      return { values: parsed, changes: polished.changes };
+      lastEvalCount += generated.evalCount ?? 0;
+      return {
+        values: parsed,
+        changes: polished.changes,
+        provider: generated.provider,
+        model: generated.model,
+      };
     } catch (error) {
+      if (error instanceof AiQuotaError) throw error;
       last = error;
       const retryable = error instanceof OllamaError && error.retryable;
       if (!retryable || attempt === maxAttempts) throw error;
@@ -630,6 +659,8 @@ export interface OllamaDraftOptions {
   base?: Draft;
   /** Extra guidance for this one letter, from the user. */
   instructions?: string;
+  /** Profile whose AI usage quota is checked/counted for hosted providers. */
+  profileId?: string;
 }
 
 export async function draftWithOllama(
@@ -637,9 +668,12 @@ export async function draftWithOllama(
   options: OllamaDraftOptions = {},
 ): Promise<Draft> {
   const fields = options.fields ?? ["email"];
-  const loaded = await loadProfile();
+  const profileId = options.profileId ?? DEFAULT_PROFILE_ID;
+  const loaded = await loadProfile(profileId);
   const answers = answersForJob(loaded.answers, `${job.location ?? ""} ${job.role} ${job.raw ?? ""}`);
-  const profile = { ...loaded, answers };
+  // The CV with the person's corrections, for the prompt and for every check on what comes back.
+  const record = await cvRecord(profileId);
+  const profile = { ...loaded, answers, cv: record.text };
   const system = buildSystemPrompt(profile, {
     role: job.role,
     cv: profile.cv,
@@ -651,6 +685,7 @@ export async function draftWithOllama(
     cv: profile.cv,
     hasListingDetails: describesTheJob(job.raw || job.notes),
     company: job.company?.trim() || undefined,
+    years: record.years,
   };
   lastEvalCount = 0;
 
@@ -663,13 +698,17 @@ export async function draftWithOllama(
 
   const out: Record<string, string> = {};
   const tidied: string[] = [];
+  let usedProvider: AiProvider = "ollama";
+  let usedModel = DEFAULT_MODEL;
   for (const field of fields) {
     const result = await generateField(
       field, system, job, profile.answers, shortlist, profile.cv, writing, shape,
-      options.instructions,
+      options.instructions, profileId,
     );
     Object.assign(out, result.values);
     tidied.push(...result.changes);
+    usedProvider = result.provider;
+    usedModel = result.model;
   }
   if (tidied.length > 0) {
     console.warn(`  tidied the draft: ${[...new Set(tidied)].join("; ")}`);
@@ -681,8 +720,8 @@ export async function draftWithOllama(
     emailBody: out.emailBody ?? base?.emailBody ?? "",
     coverLetter: out.coverLetter ?? base?.coverLetter ?? "",
     whatsappMessage: out.whatsappMessage ?? base?.whatsappMessage,
-    generatedBy: "ollama",
+    generatedBy: usedProvider,
     generatedAt: new Date().toISOString(),
-    model: DEFAULT_MODEL,
+    model: usedModel,
   };
 }

@@ -1,7 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { writeJsonAtomic } from "./atomic.js";
-import { PROFILE_DIR } from "./paths.js";
+import { DEFAULT_PROFILE_ID } from "./db.js";
+import { profileDirFor } from "./paths.js";
 import { loadProfile } from "./profile.js";
 import type { MatchPreferences } from "../shared/match.js";
 
@@ -10,11 +11,12 @@ import type { MatchPreferences } from "../shared/match.js";
  * whether they would relocate. Matching uses it to stop ranking "On site in NYC" and "Remote, US
  * only" at the top for someone in India.
  *
- * Stored in profile/preferences.json. Until the person sets it, the country is guessed from their
- * own details (location, then phone country code), and the guess is marked as one.
+ * Stored in profile/preferences.json (scoped per user/profile in hosted mode). Until the person
+ * sets it, the country is guessed from their own details (location, then phone country code), and
+ * the guess is marked as one.
  */
 
-const FILE = join(PROFILE_DIR, "preferences.json");
+const prefsFile = (profileId = DEFAULT_PROFILE_ID) => join(profileDirFor(profileId), "preferences.json");
 
 export interface Preferences extends MatchPreferences {
   /** False until the person has confirmed these, so the UI can ask. */
@@ -41,13 +43,13 @@ function guessCountry(...hints: Array<string | undefined>): string | undefined {
   return undefined;
 }
 
-export async function loadPreferences(): Promise<Preferences> {
-  const stored = await readFile(FILE, "utf8")
+export async function loadPreferences(profileId = DEFAULT_PROFILE_ID): Promise<Preferences> {
+  const stored = await readFile(prefsFile(profileId), "utf8")
     .then((raw) => JSON.parse(raw) as Preferences)
     .catch(() => undefined);
   if (stored?.country) return { remote: true, relocate: false, fetchAt: "09:00", ...stored };
 
-  const profile = await loadProfile().catch(() => undefined);
+  const profile = await loadProfile(profileId).catch(() => undefined);
   const country = guessCountry(profile?.sender.location, profile?.sender.phone);
   const city = profile?.sender.location?.split(/[,\s]+/)[0];
   return {
@@ -61,8 +63,11 @@ export async function loadPreferences(): Promise<Preferences> {
   };
 }
 
-export async function savePreferences(patch: Partial<Preferences>): Promise<Preferences> {
-  const current = await loadPreferences();
+export async function savePreferences(
+  patch: Partial<Preferences>,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<Preferences> {
+  const current = await loadPreferences(profileId);
   const next: Preferences = {
     ...current,
     ...(typeof patch.country === "string" ? { country: patch.country.trim() || undefined } : {}),
@@ -74,6 +79,6 @@ export async function savePreferences(patch: Partial<Preferences>): Promise<Pref
     ...(typeof patch.fetchAt === "string" && /^\d{2}:\d{2}$/.test(patch.fetchAt) ? { fetchAt: patch.fetchAt } : {}),
     confirmed: true,
   };
-  await writeJsonAtomic(FILE, next);
+  await writeJsonAtomic(prefsFile(profileId), next);
   return next;
 }

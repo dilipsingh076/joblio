@@ -1,4 +1,6 @@
+import { isHosted } from "./auth.js";
 import { lookupCompany, type CompanyLookup, type PageFetcher } from "./company-lookup.js";
+import { listProfiles } from "./profiles.js";
 import * as store from "./store.js";
 import type { JobRecord } from "./types.js";
 
@@ -56,9 +58,10 @@ export async function enrichCompanies(options: EnrichOptions = {}): Promise<Enri
   if (running) return result;
   running = true;
   try {
+    const targetProfiles = isHosted() ? listProfiles().map((p) => p.id) : PROFILES;
     const jobs = new Map<string, { job: JobRecord; profiles: string[] }>();
-    for (const profile of PROFILES) {
-      const loaded = await store.load(profile).catch(() => [] as JobRecord[]); // a profile that does not exist yet
+    for (const profile of targetProfiles) {
+      const loaded = await store.load(profile, { shared: true }).catch(() => [] as JobRecord[]); // a profile that does not exist yet
       for (const job of loaded) {
         const entry = jobs.get(job.id) ?? { job, profiles: [] };
         entry.profiles.push(profile);
@@ -75,7 +78,8 @@ export async function enrichCompanies(options: EnrichOptions = {}): Promise<Enri
 
     const byCompany = new Map<string, typeof todo>();
     for (const entry of todo) {
-      const key = entry.job.company.trim().toLowerCase();
+      // One person's private post must not feed a result saved on other people's jobs.
+      const key = `${entry.job.ownerProfileId ?? ""}|${entry.job.company.trim().toLowerCase()}`;
       byCompany.set(key, [...(byCompany.get(key) ?? []), entry]);
     }
     const groups = [...byCompany.values()].slice(0, limit);

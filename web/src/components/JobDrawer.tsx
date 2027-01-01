@@ -1,5 +1,5 @@
-import { useState, useEffect } from "react";
-import { api, type Job, type JobDetail, type Health, type CvStatus, type FormAnswers } from "../api";
+import { useState, useEffect, useRef } from "react";
+import { api, matchText, type Job, type JobDetail, type Health, type CvStatus, type FormAnswers } from "../api";
 import { useToast } from "./Toast";
 import { AccountSelect, useAccount } from "./AccountSelect";
 import { Badge, Button, Card, Field, IconButton, Input, Tabs, Textarea } from "../primitives";
@@ -59,6 +59,7 @@ export function JobDrawer({
   const [recipientEmailError, setRecipientEmailError] = useState<string | null>(null);
   const [savingRecipientEmail, setSavingRecipientEmail] = useState(false);
   const [markingApplied, setMarkingApplied] = useState(false);
+  const [settlingSend, setSettlingSend] = useState(false);
   const [sendingTest, setSendingTest] = useState(false);
   const [sendingFollowUp, setSendingFollowUp] = useState(false);
   const [loadingAnswers, setLoadingAnswers] = useState(false);
@@ -106,6 +107,9 @@ export function JobDrawer({
 
   // Load job details
   const jobId = job?.id;
+  // A slow answer for one job must not land on the job opened after it.
+  const openJobIdRef = useRef(jobId);
+  openJobIdRef.current = jobId;
   useEffect(() => {
     if (!jobId) {
       setDetail(null);
@@ -118,6 +122,24 @@ export function JobDrawer({
     setJustSentTo(null);
     setRecipientEmailInput("");
     setRecipientEmailError(null);
+    // Nothing written, answered or in progress for the last job may show on this one.
+    setSubject("");
+    setEmailBody("");
+    setInstructions("");
+    setFormAnswers(null);
+    setCopiedField(null);
+    setLoadingAnswers(false);
+    setDrafting(false);
+    setDraftingCover(false);
+    setSavingDraft(false);
+    setPreviewing(false);
+    setSending(false);
+    setSavingRecipientEmail(false);
+    setMarkingApplied(false);
+    setSettlingSend(false);
+    setSendingTest(false);
+    setSendingFollowUp(false);
+    setDeleting(false);
     async function load() {
       setLoading(true);
       try {
@@ -160,6 +182,9 @@ export function JobDrawer({
 
   if (!job) return null;
 
+  const stillOpen = () => openJobIdRef.current === job.id;
+  const dryRunOrMoved = (res: { dryRun?: boolean; messageId?: string }) =>
+    Boolean(res.dryRun) || !res.messageId || !stillOpen();
   const activeJob = detail?.job && detail.job.id === job.id ? detail.job : job;
   const activeDetail = detail && detail.job.id === job.id ? detail : null;
   const isDraftEdited = Boolean(
@@ -178,36 +203,41 @@ export function JobDrawer({
         force: true,
         instructions: isCompany ? undefined : instructions.trim() || undefined,
       });
+      toast(isCompany ? "Pitch letter written." : "Letter written.", "success");
+      onUpdated();
+      if (!stillOpen()) return;
       if (res.draft) {
         setSubject(res.draft.subject);
         setEmailBody(res.draft.emailBody);
       }
       setCompanyPreview(null);
-      toast(isCompany ? "Pitch letter written." : "Letter written.", "success");
       setDetail(res);
       if (isCompany) setActiveViewTab("email");
-      onUpdated();
     } catch (err) {
       const message = (err as Error).message || "Drafting failed";
-      if (isCompany) setDraftError(message);
+      if (stillOpen()) setDraftError(message);
       toast(message, "error");
     } finally {
-      setDrafting(false);
+      if (stillOpen()) setDrafting(false);
     }
   };
 
   const handleGenerateCover = async () => {
     setDraftingCover(true);
+    setDraftError(null);
     try {
       const res = await api.writeCover(job.id);
-      setDetail(res);
       toast("Cover letter written.", "success");
-      setActiveViewTab("cover");
       onUpdated();
+      if (!stillOpen()) return;
+      setDetail(res);
+      setActiveViewTab("cover");
     } catch (err) {
-      toast((err as Error).message || "Cover letter drafting failed", "error");
+      const message = (err as Error).message || "Cover letter drafting failed";
+      if (stillOpen()) setDraftError(message);
+      toast(message, "error");
     } finally {
-      setDraftingCover(false);
+      if (stillOpen()) setDraftingCover(false);
     }
   };
 
@@ -216,20 +246,21 @@ export function JobDrawer({
     setDraftError(null);
     try {
       const res = await api.saveDraft(job.id, { subject, emailBody });
+      toast(isCompany ? "Pitch edits saved!" : "Draft edits saved!", "success");
+      onUpdated();
+      if (!stillOpen()) return;
       setDetail(res);
       if (res.draft) {
         setSubject(res.draft.subject);
         setEmailBody(res.draft.emailBody);
       }
       setCompanyPreview(null);
-      toast(isCompany ? "Pitch edits saved!" : "Draft edits saved!", "success");
-      onUpdated();
     } catch (err) {
       const message = (err as Error).message || "Failed to save draft";
-      if (isCompany) setDraftError(message);
+      if (isCompany && stillOpen()) setDraftError(message);
       toast(message, "error");
     } finally {
-      setSavingDraft(false);
+      if (stillOpen()) setSavingDraft(false);
     }
   };
 
@@ -245,6 +276,7 @@ export function JobDrawer({
         await api.saveDraft(activeJob.id, { subject, emailBody });
       }
       const res = await api.sendEmail(activeJob.id, true);
+      if (!stillOpen()) return;
       if (res.preview && res.previewHash && res.from && res.to && res.account) {
         setCompanyPreview({
           preview: res.preview,
@@ -259,11 +291,13 @@ export function JobDrawer({
       }
     } catch (err) {
       const message = (err as Error).message || "Could not build preview";
-      setCompanyPreview(null);
-      setDraftError(message);
+      if (stillOpen()) {
+        setCompanyPreview(null);
+        setDraftError(message);
+      }
       toast(message, "error");
     } finally {
-      setPreviewing(false);
+      if (stillOpen()) setPreviewing(false);
     }
   };
 
@@ -282,6 +316,8 @@ export function JobDrawer({
       });
       if (!res.dryRun && res.messageId) {
         toast(`Pitch sent to ${companyPreview.to}!`, "success");
+      }
+      if (!dryRunOrMoved(res)) {
         setJustSentTo(companyPreview.to);
         setCurrentStatus("SENT");
         setDetail((prev) =>
@@ -296,13 +332,13 @@ export function JobDrawer({
         setCompanyPreview(null);
       }
       onUpdated();
-      if (!inReviewQueue) onClose();
+      if (!inReviewQueue && stillOpen()) onClose();
     } catch (err) {
       const message = (err as Error).message || "Failed to send pitch";
-      setDraftError(message);
+      if (stillOpen()) setDraftError(message);
       toast(message, "error");
     } finally {
-      setSending(false);
+      if (stillOpen()) setSending(false);
     }
   };
 
@@ -323,6 +359,10 @@ export function JobDrawer({
       const res = await api.sendEmail(activeJob.id, false, account);
       if (!res.dryRun && res.messageId) {
         toast(`Application sent to ${activeJob.contactEmail}!`, "success");
+      } else {
+        toast(res.dryRun ? "Dry run preview generated" : "Send completed", "info");
+      }
+      if (!dryRunOrMoved(res)) {
         setJustSentTo(activeJob.contactEmail);
         setCurrentStatus("SENT");
         setDetail((prev) =>
@@ -334,15 +374,13 @@ export function JobDrawer({
               }
             : prev,
         );
-      } else {
-        toast(res.dryRun ? "Dry run preview generated" : "Send completed", "info");
       }
       onUpdated();
-      if (!inReviewQueue) onClose();
+      if (!inReviewQueue && stillOpen()) onClose();
     } catch (err) {
       toast((err as Error).message || "Failed to send application", "error");
     } finally {
-      setSending(false);
+      if (stillOpen()) setSending(false);
     }
   };
 
@@ -361,6 +399,10 @@ export function JobDrawer({
     setDraftError(null);
     try {
       const updated = await api.saveJob(activeJob.id, { contactEmail: trimmed.toLowerCase() });
+      if (!stillOpen()) {
+        onUpdated();
+        return;
+      }
       setDetail(updated);
       setCurrentStatus(updated.job.status);
       setRecipientEmailInput("");
@@ -386,10 +428,10 @@ export function JobDrawer({
       onUpdated();
     } catch (err) {
       const message = (err as Error).message || "Could not save recipient email.";
-      setRecipientEmailError(message);
+      if (stillOpen()) setRecipientEmailError(message);
       toast(message, "error");
     } finally {
-      setSavingRecipientEmail(false);
+      if (stillOpen()) setSavingRecipientEmail(false);
     }
   };
 
@@ -398,19 +440,40 @@ export function JobDrawer({
     try {
       if (activeJob.applyUrl && activeDetail?.draft) {
         const res = await api.markApplied(activeJob.id);
-        setCurrentStatus(res.job.status);
-        setDetail((prev) => (prev ? { ...prev, job: res.job, sendable: false } : prev));
+        if (stillOpen()) {
+          setCurrentStatus(res.job.status);
+          setDetail((prev) => (prev ? { ...prev, job: res.job, sendable: false } : prev));
+        }
       } else {
         const res = await api.setStatus(activeJob.id, "SENT");
-        setCurrentStatus(res.job.status);
-        setDetail((prev) => (prev ? { ...prev, job: res.job, sendable: false } : prev));
+        if (stillOpen()) {
+          setCurrentStatus(res.job.status);
+          setDetail((prev) => (prev ? { ...prev, job: res.job, sendable: false } : prev));
+        }
       }
       toast("Marked as applied!", "success");
       onUpdated();
     } catch (err) {
       toast((err as Error).message || "Failed to mark as applied", "error");
     } finally {
-      setMarkingApplied(false);
+      if (stillOpen()) setMarkingApplied(false);
+    }
+  };
+
+  const handleSettleSend = async (sent: boolean) => {
+    setSettlingSend(true);
+    try {
+      const res = await api.settleSend(activeJob.id, sent);
+      if (stillOpen()) {
+        setCurrentStatus(res.job.status);
+        setDetail(res);
+      }
+      toast(sent ? "Saved as sent." : "Saved as not sent. You can send it again.", "success");
+      onUpdated();
+    } catch (err) {
+      toast((err as Error).message || "Could not save that", "error");
+    } finally {
+      if (stillOpen()) setSettlingSend(false);
     }
   };
 
@@ -425,7 +488,7 @@ export function JobDrawer({
     } catch (err) {
       toast((err as Error).message || "Test send failed", "error");
     } finally {
-      setSendingTest(false);
+      if (stillOpen()) setSendingTest(false);
     }
   };
 
@@ -446,12 +509,13 @@ export function JobDrawer({
     setLoadingAnswers(true);
     try {
       const res = await api.getFormAnswers(job.id);
+      if (!stillOpen()) return;
       setFormAnswers(res);
       toast("Generated ATS form answers tailored to this JD!", "success");
     } catch (err) {
       toast((err as Error).message || "Failed to generate form answers", "error");
     } finally {
-      setLoadingAnswers(false);
+      if (stillOpen()) setLoadingAnswers(false);
     }
   };
 
@@ -469,34 +533,34 @@ export function JobDrawer({
     try {
       await api.deleteJob(job.id);
       toast(`Deleted ${job.company}`, "success");
-      onClose();
+      if (stillOpen()) onClose();
       onUpdated();
     } catch (err) {
       toast((err as Error).message || "Could not delete", "error");
     } finally {
-      setDeleting(false);
+      if (stillOpen()) setDeleting(false);
     }
   };
 
   const handleSendFollowUp = async () => {
-    if (!job) return;
+    if (!confirm(`Really send a follow-up email to ${activeJob.contactEmail}?`)) return;
     setSendingFollowUp(true);
     try {
       const res = await api.sendJobFollowUp(job.id);
       toast(`Follow-up sent: "${res.subject}"`, "success");
-      setDetail(res.job);
+      if (stillOpen()) setDetail(res.job);
       onUpdated();
     } catch (err) {
       toast((err as Error).message || "Failed to send follow-up", "error");
     } finally {
-      setSendingFollowUp(false);
+      if (stillOpen()) setSendingFollowUp(false);
     }
   };
 
   const handleStatusChange = async (newStatus: Job["status"]) => {
     try {
       await api.setStatus(job.id, newStatus);
-      setCurrentStatus(newStatus);
+      if (stillOpen()) setCurrentStatus(newStatus);
       toast(`Status changed to ${newStatus}`, "success");
       onUpdated();
     } catch (err) {
@@ -509,7 +573,7 @@ export function JobDrawer({
     : 0;
   const isFollowUpDue =
     job.status === "SENT" &&
-    daysWaiting >= 5 &&
+    daysWaiting >= (health?.followUpAfterDays ?? 7) &&
     !job.followUpSentAt &&
     Boolean(job.contactEmail) &&
     job.appliedVia !== "link";
@@ -567,7 +631,7 @@ export function JobDrawer({
                 )}
                 {activeJob.fit && (
                   <Badge tone="purple" size="chip-black" bordered>
-                    {activeJob.fit.score}% match
+                    {matchText(activeJob.fit)}{activeJob.fit.skillsUnknown ? "" : " match"}
                   </Badge>
                 )}
               </div>
@@ -741,6 +805,12 @@ export function JobDrawer({
                       className="placeholder:text-slate-400 shadow-xs transition-all"
                     />
                   </div>
+
+                  {draftError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800 whitespace-pre-wrap">
+                      {draftError}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -757,7 +827,7 @@ export function JobDrawer({
                       </span>
                     </div>
                     <p className="text-xs text-amber-700 mt-1">
-                      Bump your outreach with a courteous, context-aware 2-line check-in in the exact same thread.
+                      Sends a short, polite follow-up as a new email.
                     </p>
                   </div>
                   <button
@@ -778,12 +848,40 @@ export function JobDrawer({
                 </div>
               )}
 
+              {activeDetail?.maybeSent && (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1 basis-64">
+                    <div className="font-bold">
+                      Did this {activeDetail.maybeSent.purpose === "followup" ? "follow-up" : "mail"} go out?
+                    </div>
+                    <p className="mt-0.5">
+                      Sending to {activeDetail.maybeSent.address} was cut off on{" "}
+                      {new Date(activeDetail.maybeSent.at).toLocaleString()}. Look in your Sent folder. It will not be sent
+                      again until you answer.
+                    </p>
+                  </div>
+                  <div className="flex gap-2">
+                    {([true, false] as const).map((sent) => (
+                      <button
+                        key={String(sent)}
+                        type="button"
+                        onClick={() => void handleSettleSend(sent)}
+                        disabled={settlingSend}
+                        className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-bold disabled:opacity-50 cursor-pointer"
+                      >
+                        {sent ? "Yes, it was sent" : "No, it was not"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Why this match, and the job description to check the letter against */}
               {(job.fit?.reasons?.length || job.raw) && (
                 <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
                   {job.fit?.reasons?.length ? (
                     <div>
-                      <span className="font-bold text-slate-900">Why {job.fit.score}%: </span>
+                      <span className="font-bold text-slate-900">{job.fit.skillsUnknown ? "Match" : `Why ${matchText(job.fit)}`}: </span>
                       <span className="text-slate-700">{job.fit.reasons.join(" · ")}</span>
                     </div>
                   ) : null}
@@ -878,7 +976,15 @@ export function JobDrawer({
                     </div>
                   )}
 
-                  {activeDetail?.blockedReason && (
+                  {activeDetail?.cvChanged && (
+                    <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                      <span className="font-bold">Your CV changed after this letter was written.</span> Regenerate it to use
+                      the new facts, or press Save Edits to keep this one.
+                    </div>
+                  )}
+
+                  {/* "Did this mail go out?" above already says why, and holds the answer buttons. */}
+                  {activeDetail?.blockedReason && activeDetail.maybeSent?.purpose !== "application" && (
                     <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800 whitespace-pre-wrap">
                       {isCompany ? activeDetail.blockedReason : `This letter cannot be sent yet: ${activeDetail.blockedReason}`}
                     </div>
@@ -1222,7 +1328,7 @@ export function JobDrawer({
                             {copiedField === "relevantExperience" ? "✓ Copied!" : "📋 Copy Answer"}
                           </Button>
                         </div>
-                        <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-100 font-sans">
+                        <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-100 font-sans whitespace-pre-wrap">
                           {formAnswers.relevantExperience}
                         </p>
                       </Card>
@@ -1242,7 +1348,7 @@ export function JobDrawer({
                             {copiedField === "coverNote" ? "✓ Copied!" : "📋 Copy Pitch"}
                           </Button>
                         </div>
-                        <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-100 font-sans">
+                        <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-100 font-sans whitespace-pre-wrap">
                           {formAnswers.coverNote}
                         </p>
                       </Card>
@@ -1253,61 +1359,32 @@ export function JobDrawer({
                           Quick Candidate Facts (1-Click Copy)
                         </h5>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                          <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
-                            <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-xs font-bold">Notice Period</span>
-                              <span className="font-semibold text-slate-800">{formAnswers.quickFacts.noticePeriod}</span>
+                          {(
+                            [
+                              ["notice", "Notice Period", formAnswers.quickFacts.noticePeriod],
+                              ["visa", "Visa / Work Auth", formAnswers.quickFacts.visaStatus],
+                              ["salary", "Salary Expectation", formAnswers.quickFacts.salaryExpectation],
+                              ["phone", "Phone", formAnswers.quickFacts.phone],
+                            ] as const
+                          ).map(([key, label, value]) => (
+                            <div key={key} className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
+                              <div className="truncate mr-2">
+                                <span className="text-slate-400 block text-xs font-bold">{label}</span>
+                                <span className={value ? "font-semibold text-slate-800" : "text-amber-800"}>
+                                  {value || "Not answered yet. Add it in Profile."}
+                                </span>
+                              </div>
+                              {value && (
+                                <button
+                                  type="button"
+                                  onClick={() => copyField(value, key)}
+                                  className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
+                                >
+                                  {copiedField === key ? "Copied!" : "Copy"}
+                                </button>
+                              )}
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => copyField(formAnswers.quickFacts.noticePeriod, "notice")}
-                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
-                            >
-                              {copiedField === "notice" ? "Copied!" : "Copy"}
-                            </button>
-                          </div>
-
-                          <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
-                            <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-xs font-bold">Visa / Work Auth</span>
-                              <span className="font-semibold text-slate-800">{formAnswers.quickFacts.visaStatus}</span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => copyField(formAnswers.quickFacts.visaStatus, "visa")}
-                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
-                            >
-                              {copiedField === "visa" ? "Copied!" : "Copy"}
-                            </button>
-                          </div>
-
-                          <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
-                            <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-xs font-bold">Salary Expectation</span>
-                              <span className="font-semibold text-slate-800">{formAnswers.quickFacts.salaryExpectation}</span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => copyField(formAnswers.quickFacts.salaryExpectation, "salary")}
-                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
-                            >
-                              {copiedField === "salary" ? "Copied!" : "Copy"}
-                            </button>
-                          </div>
-
-                          <div className="flex items-center justify-between p-2.5 rounded-xl bg-white border border-slate-200">
-                            <div className="truncate mr-2">
-                              <span className="text-slate-400 block text-xs font-bold">Phone</span>
-                              <span className="font-semibold text-slate-800">{formAnswers.quickFacts.phone || "On Profile"}</span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => copyField(formAnswers.quickFacts.phone, "phone")}
-                              className="text-xs text-indigo-600 font-bold hover:underline cursor-pointer"
-                            >
-                              {copiedField === "phone" ? "Copied!" : "Copy"}
-                            </button>
-                          </div>
+                          ))}
                         </div>
                       </div>
                     </div>

@@ -11,6 +11,8 @@ interface HeaderProps {
   stats?: Stats;
   cv?: CvStatus;
   candidateName?: string;
+  authEmail?: string;
+  onLogout?: () => void;
   profiles: ProfileRecord[];
   activeProfile: ProfileRecord | null;
   onSwitchProfile: (id: string) => void;
@@ -26,6 +28,8 @@ export function Header({
   stats,
   cv,
   candidateName,
+  authEmail,
+  onLogout,
   profiles,
   activeProfile,
   onSwitchProfile,
@@ -413,17 +417,52 @@ export function Header({
               </svg>
             </IconButton>
 
-            {/* Candidate Avatar Monogram */}
-            <button
-              type="button"
-              onClick={() => onSelectTab("profile")}
-              title={`Logged in as ${candidateName || "you"}. Click to view profile.`}
-              className="flex items-center group cursor-pointer"
-            >
-              <div className="size-9 rounded-xl bg-gradient-to-tr from-indigo-600 via-violet-600 to-purple-600 text-white font-black flex items-center justify-center text-xs shadow-md shadow-indigo-500/20 ring-2 ring-indigo-100 group-hover:ring-indigo-300 transition-all">
-                {candidateName ? candidateName.split(" ").map(n => n[0]).slice(0, 2).join("").toUpperCase() : "DS"}
+            {/* Account Area */}
+            {authEmail ? (
+              <div className="flex items-center gap-2 pl-2 border-l border-slate-200/80">
+                <button
+                  type="button"
+                  onClick={() => onSelectTab("profile")}
+                  title={`Signed in as ${authEmail}. Click to view profile.`}
+                  className="flex items-center gap-2 group cursor-pointer"
+                >
+                  <div className="size-9 rounded-xl bg-gradient-to-tr from-indigo-600 via-violet-600 to-purple-600 text-white font-black flex items-center justify-center text-xs shadow-md shadow-indigo-500/20 ring-2 ring-indigo-100 group-hover:ring-indigo-300 transition-all shrink-0">
+                    {(candidateName || authEmail)
+                      .split(/[\s@._-]+/)
+                      .filter(Boolean)
+                      .map((part) => part[0] ?? "")
+                      .slice(0, 2)
+                      .join("")
+                      .toUpperCase() || "U"}
+                  </div>
+                  <span className="hidden lg:inline text-xs font-semibold text-slate-700 max-w-[160px] truncate">
+                    {authEmail}
+                  </span>
+                </button>
+                {onLogout && (
+                  <Button
+                    variant="outline-clean"
+                    size="xs-md"
+                    onClick={onLogout}
+                    title={`Log out of ${authEmail}`}
+                    className="shrink-0"
+                  >
+                    Log out
+                  </Button>
+                )}
               </div>
-            </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onSelectTab("profile")}
+                title={`Logged in as ${candidateName || "you"}. Click to view profile.`}
+                className="flex items-center group cursor-pointer"
+              >
+                <div className="size-9 rounded-xl bg-gradient-to-tr from-indigo-600 via-violet-600 to-purple-600 text-white font-black flex items-center justify-center text-xs shadow-md shadow-indigo-500/20 ring-2 ring-indigo-100 group-hover:ring-indigo-300 transition-all">
+                  {candidateName ? candidateName.split(" ").map(n => n[0]).slice(0, 2).join("").toUpperCase() : "DS"}
+                </div>
+              </button>
+            )}
           </div>
         </div>
 

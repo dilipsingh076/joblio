@@ -1,3 +1,4 @@
+import { DEFAULT_PROFILE_ID } from "../db.js";
 import { loadProfile, type Profile } from "../profile.js";
 import { loadSnippets, loadTemplates } from "../snippets.js";
 import type { Draft, JobRecord } from "../types.js";
@@ -79,14 +80,19 @@ export async function templateValues(
    * response.
    */
   override?: Profile,
+  profileId = DEFAULT_PROFILE_ID,
 ): Promise<Record<string, string>> {
-  const profile = override ?? (await loadProfile());
+  const profile = override ?? (await loadProfile(profileId));
   return values(await inputFor(job, profile, override === undefined));
 }
 
 /** Renders one template body against a job, without touching the templates on disk. */
-export async function renderTemplate(body: string, job: JobRecord): Promise<string> {
-  const profile = await loadProfile();
+export async function renderTemplate(
+  body: string,
+  job: JobRecord,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<string> {
+  const profile = await loadProfile(profileId);
   return render(body, await inputFor(job, profile, true));
 }
 
@@ -101,8 +107,12 @@ export async function draftForProfile(profile: Profile, job: JobRecord): Promise
   return build(job, profile, false);
 }
 
-export async function draftFromTemplate(job: JobRecord, override?: Profile): Promise<Draft> {
-  const profile = override ?? (await loadProfile());
+export async function draftFromTemplate(
+  job: JobRecord,
+  override?: Profile,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<Draft> {
+  const profile = override ?? (await loadProfile(profileId));
   return build(job, profile, override === undefined);
 }
 

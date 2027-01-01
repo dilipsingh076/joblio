@@ -1,7 +1,10 @@
+import { DEFAULT_PROFILE_ID } from "./db.js";
+import { cvRecord } from "./cvdata.js";
 import { loadProfile } from "./profile.js";
 import { loadSnippets } from "./snippets.js";
 import type { JobRecord } from "./types.js";
 import { assessFit as assess, rankByFit, type Fit } from "../shared/fit.js";
+import { matchCvFrom } from "../shared/cv-data.js";
 import { matchJob, type LocationVerdict } from "../shared/match.js";
 import { loadPreferences } from "./preferences.js";
 
@@ -24,22 +27,27 @@ export { cvVocabulary, rankByFit, scoreAgainstCv } from "../shared/fit.js";
  * whichever CV it was handed, and the public board would otherwise judge a visitor's fit
  * against the owner's profile.
  */
-async function cvText(cvOverride: string | undefined): Promise<string> {
+async function cvText(cvOverride: string | undefined, profileId = DEFAULT_PROFILE_ID): Promise<string> {
   if (cvOverride !== undefined) return cvOverride;
-  const profile = await loadProfile();
-  return `${profile.cv} ${profile.answers}`;
+  const profile = await loadProfile(profileId);
+  return `${(await cvRecord(profileId)).text} ${profile.answers}`;
 }
 
-export async function assessFit(job: JobRecord, cvOverride?: string): Promise<Fit> {
-  return assess(job, await cvText(cvOverride), await loadSnippets());
+export async function assessFit(
+  job: JobRecord,
+  cvOverride?: string,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<Fit> {
+  return assess(job, await cvText(cvOverride, profileId), await loadSnippets());
 }
 
 /** Batch version — loads the profile and snippets once. */
 export async function assessAll(
   jobs: JobRecord[],
   cvOverride?: string,
+  profileId = DEFAULT_PROFILE_ID,
 ): Promise<Map<string, Fit>> {
-  const cv = await cvText(cvOverride);
+  const cv = await cvText(cvOverride, profileId);
   const snippets = await loadSnippets();
 
   const result = new Map<string, Fit>();
@@ -75,17 +83,25 @@ export type RankedFit = Fit & {
   reasons: string[];
   location: LocationVerdict;
   blockers: string[];
+  /** The post names no skill: show that, not the placeholder score. */
+  skillsUnknown: boolean;
 };
 
-export async function rankAll(jobs: JobRecord[], cvOverride?: string): Promise<Map<string, RankedFit>> {
-  const cv = await cvText(cvOverride);
+export async function rankAll(
+  jobs: JobRecord[],
+  cvOverride?: string,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<Map<string, RankedFit>> {
+  const cv = await cvText(cvOverride, profileId);
   const snippets = await loadSnippets();
-  const prefs = await loadPreferences();
+  const prefs = await loadPreferences(profileId);
   const ranked = rankByFit(jobs, cv, snippets);
+  // Skills and years come from the CV record, so a correction in Profile changes the score.
+  const matchCv = cvOverride === undefined ? matchCvFrom(await cvRecord(profileId)) : cvOverride;
 
   const result = new Map<string, RankedFit>();
   for (const entry of ranked) {
-    const match = matchJob(entry.item, cv, prefs);
+    const match = matchJob(entry.item, matchCv, prefs);
     result.set(entry.item.id, {
       ...entry.fit,
       // A role the old check already called out of field cannot score high on skills alone.
@@ -97,6 +113,7 @@ export async function rankAll(jobs: JobRecord[], cvOverride?: string): Promise<M
       reasons: match.reasons,
       location: match.location,
       blockers: match.blockers,
+      skillsUnknown: match.skillsUnknown && match.inField,
     });
   }
   return result;

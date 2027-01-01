@@ -37,6 +37,8 @@ export interface FetchOptions {
   limit?: number;
   /** Explicit permission to open the mailbox. Required by any source with `readsMailbox`. */
   consent?: boolean;
+  /** Profile scope for per-user sources (`alerts`, `imported`) in hosted mode. */
+  profileId?: string;
 }
 
 export interface SourceResult {
@@ -182,6 +184,12 @@ function stripTags(text: string): string {
     .replace(/<\s*\/?(?:p|br|li|div|h\d|tr|ul|ol|table|section)[^>]*>/gi, "\n")
     .replace(/<[^>]+>/g, " ");
 }
+
+/**
+ * How much of a description is kept with a job. Requirements come last in a post: at 4,000 characters 15 of
+ * 100 Jobicy posts still showed no skill, at 6,000 it was 12, and past that nothing changed.
+ */
+export const SAVED_TEXT_LIMIT = 6000;
 
 /**
  * Strips HTML a board returned, so an excerpt is readable text.

@@ -54,12 +54,29 @@ export function blockReason(address: string | undefined): string | undefined {
   return `${entry.address} is on the suppression list (${entry.reason}) — refusing to send`;
 }
 
-/** Lists all suppressed addresses, newest first. */
-export function list(): SuppressionEntry[] {
+/** Lists suppressed addresses, newest first. Optionally scoped to one profile (for hosted UI display). */
+export function list(profileId?: string): SuppressionEntry[] {
+  if (profileId !== undefined) {
+    return database()
+      .prepare(
+        "SELECT address, reason, source, profile_id, added_at FROM suppressed_addresses WHERE profile_id = ? ORDER BY added_at DESC, address ASC",
+      )
+      .all(profileId)
+      .map(toEntry);
+  }
   return database()
     .prepare("SELECT address, reason, source, profile_id, added_at FROM suppressed_addresses ORDER BY added_at DESC, address ASC")
     .all()
     .map(toEntry);
+}
+
+/** Blocks an address whose mail bounced for good, for every profile, even after its job is deleted. */
+export function addBounced(address: string, at: string, profileId?: string): void {
+  try {
+    add({ address, reason: `mail bounced on ${at.slice(0, 10)}`, source: "bounce", profileId });
+  } catch {
+    // Not a real address, so nothing can be sent to it anyway.
+  }
 }
 
 /**

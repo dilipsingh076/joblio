@@ -1,17 +1,20 @@
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isHosted } from "./auth.js";
 import { database } from "./db.js";
 import { checkAddress } from "./emailcheck.js";
 import { extractEmails } from "./email-extract.js";
 import { listProfiles } from "./profiles.js";
+import { SAVED_TEXT_LIMIT, toText } from "./sources/types.js";
 import * as store from "./store.js";
 import type { JobRecord } from "./types.js";
 
 /**
  * Checks jobs' apply links and removes dead or repeatedly blocked postings.
  *
- * - Alive (2xx/3xx after redirects): resets `linkFailures` to 0 and records `linkCheckedAt`.
+ * - Alive (2xx/3xx after redirects): resets `linkFailures` to 0 and records `linkCheckedAt`. A job saved with
+ *   only a feed's summary also gets the full description from the page just loaded.
  * - DEAD (404/410 or DNS ENOTFOUND, confirmed by a second probe after ~2.5 s): removed immediately
  *   across both profiles (remembered so it is not re-fetched).
  * - BLOCKED (401/403/429/451/5xx, 999, timeout or connection error after the same retry): adds one
@@ -21,6 +24,7 @@ import type { JobRecord } from "./types.js";
  * - Jobs with status SENT, REPLIED, or REJECTED in any profile are never checked or auto-removed.
  *
  * CLI usage: tsx src/linkcheck.ts <report.json> [--apply]
+ *            tsx src/linkcheck.ts --fill   (once: full descriptions for every job saved with only a summary)
  */
 
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
@@ -200,6 +204,81 @@ async function pickEmail(body: string, company: string): Promise<string | undefi
   return undefined;
 }
 
+/** Shorter than this, a saved post is a feed's summary: too little to match skills or years on. */
+const SUMMARY_LENGTH = 600;
+
+/** The description in a page's own JobPosting data, when the page is about exactly one job. */
+export function postingDescription(body: string): string | undefined {
+  const postings: string[] = [];
+  for (const [, json] of body.matchAll(/<script[^>]*application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
+    let data: unknown;
+    try {
+      data = JSON.parse(json!);
+    } catch {
+      continue;
+    }
+    const graph = (data as { "@graph"?: unknown } | null)?.["@graph"];
+    for (const node of Array.isArray(data) ? data : Array.isArray(graph) ? graph : [data]) {
+      const { "@type": type, description } = (node ?? {}) as { "@type"?: unknown; description?: unknown };
+      if (type === "JobPosting" && typeof description === "string") postings.push(description);
+    }
+  }
+  return postings.length === 1 ? toText(postings[0]!).slice(0, SAVED_TEXT_LIMIT) : undefined;
+}
+
+export interface FillResult {
+  short: number;
+  filled: number;
+  /** The page did not answer, or does not describe exactly one job. Left as it is. */
+  unread: number;
+}
+
+/**
+ * Reads the page of every open job saved with only a feed's summary, now rather than over several daily link
+ * checks. It only adds text: a page that is gone or refuses is left for the link check to judge.
+ */
+export async function fillShortDescriptions(
+  options: { fetchPage?: FetchPageFn; delayMs?: number; onProgress?: (done: number, total: number) => void } = {},
+): Promise<FillResult> {
+  const fetchPage = options.fetchPage ?? defaultFetchPage;
+  const delayMs = options.delayMs ?? HOST_DELAY_MS;
+  const applied = protectedJobIds();
+  const byHost = new Map<string, Map<string, Entry>>();
+  for (const { id: profile } of listProfiles()) {
+    for (const job of await store.load(profile, { shared: true })) {
+      if (applied.has(job.id) || (job.raw?.length ?? 0) >= SUMMARY_LENGTH) continue;
+      const url = job.applyUrl?.trim() ?? "";
+      if (!/^https?:\/\//i.test(url) || !URL.canParse(url) || isBotHostileHost(url)) continue;
+      const host = new URL(url).host.toLowerCase();
+      if (!byHost.has(host)) byHost.set(host, new Map());
+      byHost.get(host)!.set(job.id, { job, profile });
+    }
+  }
+  const total = [...byHost.values()].reduce((sum, entries) => sum + entries.size, 0);
+  const result: FillResult = { short: total, filled: 0, unread: 0 };
+  let done = 0;
+  await Promise.all(
+    [...byHost.values()].map(async (entries) => {
+      let refusals = 0;
+      for (const { job, profile } of entries.values()) {
+        // A site that keeps refusing is asking to be left alone.
+        const page = refusals < 3 ? await singleProbe(job.applyUrl!, fetchPage) : undefined;
+        refusals = page?.verdict === "blocked" ? refusals + 1 : page ? 0 : refusals;
+        const full = page?.body ? postingDescription(page.body) : undefined;
+        if (full && full.length > (job.raw?.length ?? 0)) {
+          await store.update(job.id, { raw: full }, profile);
+          result.filled++;
+        } else {
+          result.unread++;
+        }
+        options.onProgress?.(++done, total);
+        if (page && delayMs > 0) await sleep(delayMs);
+      }
+    }),
+  );
+  return result;
+}
+
 function protectedJobIds(): Set<string> {
   const db = database();
   const rows = db
@@ -225,13 +304,14 @@ export async function runLinkCheck(options: LinkCheckOptions = {}): Promise<Link
     (options.delayMs === undefined ? RETRY_DELAY_MS : Math.min(options.delayMs, RETRY_DELAY_MS));
   const reportPath = options.reportPath;
 
-  const existingProfileIds = new Set(listProfiles().map((p) => p.id));
-  const targetProfiles = PROFILES.filter((p) => existingProfileIds.has(p));
+  const allProfiles = listProfiles().map((p) => p.id);
+  const existingProfileIds = new Set(allProfiles);
+  const targetProfiles = isHosted() ? allProfiles : PROFILES.filter((p) => existingProfileIds.has(p));
   const protectedIds = protectedJobIds();
 
   const seen = new Map<string, Entry>();
   for (const profile of targetProfiles) {
-    for (const job of await store.load(profile)) {
+    for (const job of await store.load(profile, { shared: true })) {
       if (!seen.has(job.id)) seen.set(job.id, { job, profile });
       if (PROTECTED_STATUSES.has(job.status)) protectedIds.add(job.id);
     }
@@ -300,7 +380,13 @@ export async function runLinkCheck(options: LinkCheckOptions = {}): Promise<Link
 
           if (result.verdict === "alive") {
             if (apply) {
-              await store.update(job.id, { linkCheckedAt: nowIso, linkFailures: 0 }, entry.profile);
+              const saved = job.raw?.length ?? 0;
+              const full = saved < SUMMARY_LENGTH && result.body ? postingDescription(result.body) : undefined;
+              await store.update(
+                job.id,
+                { linkCheckedAt: nowIso, linkFailures: 0, ...(full && full.length > saved ? { raw: full } : {}) },
+                entry.profile,
+              );
             }
           } else if (removableDead) {
             toRemoveIds.push(job.id);
@@ -388,6 +474,14 @@ export async function runLinkCheck(options: LinkCheckOptions = {}): Promise<Link
 }
 
 async function main(): Promise<void> {
+  if (process.argv.includes("--fill")) {
+    const onProgress = (done: number, total: number) => {
+      if (done % 50 === 0 || done === total) console.log(`  ${done}/${total}`);
+    };
+    const { short, filled, unread } = await fillShortDescriptions({ onProgress });
+    console.log(`${short} short posts: ${filled} filled, ${unread} left as they were`);
+    return;
+  }
   const reportPath = process.argv[2];
   const apply = process.argv.includes("--apply");
   if (!reportPath) throw new Error("usage: tsx src/linkcheck.ts <report.json> [--apply]");

@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
+  clearActiveProfile,
+  configureAuthHandling,
   getActiveProfile,
   jobsFrom,
   setActiveProfile,
+  type AuthSessionResponse,
+  type AuthStatus,
   type CvStatus,
   type Health,
   type Job,
   type ProfileRecord,
   type Stats,
 } from "./api";
+import { AuthScreen } from "./components/AuthScreen";
+import { Button, Card } from "./primitives";
 import { PipelineView } from "./views/PipelineView";
 import { Header, type TabKey } from "./components/Header";
 import { ToastProvider, useToast } from "./components/Toast";
@@ -46,7 +52,12 @@ function hashToTab(): TabKey {
   return "dashboard";
 }
 
-function MainApp() {
+interface MainAppProps {
+  authEmail?: string;
+  onLogout?: () => void;
+}
+
+function MainApp({ authEmail, onLogout }: MainAppProps) {
   const { toast } = useToast();
   const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
   const [activeProfileId, setActiveProfileIdState] = useState<string>(() => getActiveProfile());
@@ -411,6 +422,8 @@ function MainApp() {
           stats={stats}
           cv={cv}
           candidateName={isCompany ? activeProfile?.name : candidateName}
+          authEmail={authEmail}
+          onLogout={onLogout}
           profiles={profiles}
           activeProfile={activeProfile}
           onSwitchProfile={(id) => handleSwitchProfile(id)}
@@ -482,7 +495,6 @@ function MainApp() {
                 <InboxView
                   key={activeProfile?.id ?? "me"}
                   isCompany={isCompany}
-                  companyName={activeProfile?.name}
                   jobs={jobs}
                   health={health}
                   onRefresh={() => void refresh(true)}
@@ -552,6 +564,124 @@ function MainApp() {
 }
 
 export function App() {
+  const [authStatus, setAuthStatus] = useState<AuthStatus>({ state: "checking" });
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [checkSeq, setCheckSeq] = useState(0);
+
+  const handleUnauthorized = useCallback(() => {
+    clearActiveProfile();
+    setAuthNotice("Your session has expired. Please log in again.");
+    setAuthStatus((prev) => ({
+      state: "unauthenticated",
+      signup:
+        prev.state === "authenticated" || prev.state === "unauthenticated"
+          ? prev.signup
+          : "closed",
+    }));
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    setAuthError(null);
+
+    api
+      .me()
+      .then((status) => {
+        if (cancelled) return;
+        if (status.state === "local") {
+          configureAuthHandling({ hosted: false, onUnauthorized: null });
+          setAuthNotice(null);
+          setAuthStatus({ state: "local" });
+          return;
+        }
+        configureAuthHandling({ hosted: true, onUnauthorized: handleUnauthorized });
+        setAuthStatus(status);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setAuthError(err instanceof Error ? err.message : "Could not reach the server.");
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [checkSeq, handleUnauthorized]);
+
+  const handleAuthSuccess = useCallback(
+    (session: AuthSessionResponse) => {
+      clearActiveProfile();
+      setAuthNotice(null);
+      configureAuthHandling({ hosted: true, onUnauthorized: handleUnauthorized });
+      setAuthStatus({
+        state: "authenticated",
+        user: session.user,
+        signup: session.signup,
+      });
+    },
+    [handleUnauthorized],
+  );
+
+  const handleLogout = useCallback(() => {
+    const prevSignup =
+      authStatus.state === "authenticated" || authStatus.state === "unauthenticated"
+        ? authStatus.signup
+        : "closed";
+    void api.logout().catch(() => {});
+    clearActiveProfile();
+    configureAuthHandling({ hosted: true, onUnauthorized: handleUnauthorized });
+    setAuthNotice(null);
+    setAuthStatus({ state: "unauthenticated", signup: prevSignup });
+  }, [authStatus, handleUnauthorized]);
+
+  if (authError) {
+    return (
+      <div className="min-h-screen bg-slate-50/80 text-slate-900 flex items-center justify-center px-4 py-12 font-sans">
+        <Card variant="elevated" radius="3xl" padding="panel" className="w-full max-w-md space-y-4 text-center">
+          <h1 className="font-black text-xl text-slate-900">Unable to connect</h1>
+          <p className="text-sm text-slate-600">{authError}</p>
+          <Button
+            variant="primary-strong"
+            size="compact-tall-black"
+            onClick={() => setCheckSeq((seq) => seq + 1)}
+          >
+            Retry
+          </Button>
+        </Card>
+      </div>
+    );
+  }
+
+  if (authStatus.state === "checking") {
+    return (
+      <div className="min-h-screen bg-slate-50/80 text-slate-900 flex items-center justify-center px-4 py-12 font-sans">
+        <div className="w-full max-w-md h-64 rounded-3xl bg-white border border-slate-200 shadow-sm animate-pulse" />
+      </div>
+    );
+  }
+
+  if (authStatus.state === "unauthenticated") {
+    return (
+      <AuthScreen
+        signupMode={authStatus.signup}
+        notice={authNotice}
+        onSuccess={handleAuthSuccess}
+      />
+    );
+  }
+
+  if (authStatus.state === "authenticated") {
+    return (
+      <ToastProvider>
+        <MainApp
+          key={authStatus.user.id}
+          authEmail={authStatus.user.email}
+          onLogout={handleLogout}
+        />
+      </ToastProvider>
+    );
+  }
+
   return (
     <ToastProvider>
       <MainApp />

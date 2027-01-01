@@ -2,7 +2,8 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { withFileLock, writeFileAtomic } from "./atomic.js";
 import { answeredFacts } from "./claims.js";
-import { PROFILE_DIR } from "./paths.js";
+import { DEFAULT_PROFILE_ID } from "./db.js";
+import { profileDirFor } from "./paths.js";
 
 /**
  * The standing answers a recruiter asks for first, as a form rather than a file.
@@ -20,7 +21,7 @@ import { PROFILE_DIR } from "./paths.js";
  * satisfy so the coupling is visible from here.
  */
 
-const ANSWERS_FILE = join(PROFILE_DIR, "answers.md");
+const answersFile = (profileId = DEFAULT_PROFILE_ID) => join(profileDirFor(profileId), "answers.md");
 
 export interface AnswerField {
   /** Stable key for the API and the form. Never written to the file. */
@@ -128,10 +129,10 @@ function allBullets(text: string): string[] {
     .filter(Boolean);
 }
 
-export async function readAnswers(): Promise<AnswerState> {
+export async function readAnswers(profileId = DEFAULT_PROFILE_ID): Promise<AnswerState> {
   let text = "";
   try {
-    text = await readFile(ANSWERS_FILE, "utf8");
+    text = await readFile(answersFile(profileId), "utf8");
   } catch {
     // No file yet is the same as no answers.
   }
@@ -171,9 +172,13 @@ export async function readAnswers(): Promise<AnswerState> {
  * used to, and the failure would only show up as a letter that no longer mentions a
  * notice period.
  */
-export async function writeAnswers(values: Record<string, string>): Promise<AnswerState> {
-  return withFileLock(ANSWERS_FILE, async () => {
-    const current = await readAnswers();
+export async function writeAnswers(
+  values: Record<string, string>,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<AnswerState> {
+  const file = answersFile(profileId);
+  return withFileLock(file, async () => {
+    const current = await readAnswers(profileId);
 
     const lines = ANSWER_FIELDS.map((field) => {
       const supplied = values[field.key];
@@ -198,7 +203,7 @@ export async function writeAnswers(values: Record<string, string>): Promise<Answ
      * silently deleted both.
      */
     const preamble = current.comments.length > 0 ? current.comments.join("\n\n") : HEADER;
-    await writeFileAtomic(ANSWERS_FILE, `${[preamble, "", ...lines, ...kept].join("\n")}\n`);
-    return readAnswers();
+    await writeFileAtomic(file, `${[preamble, "", ...lines, ...kept].join("\n")}\n`);
+    return readAnswers(profileId);
   });
 }

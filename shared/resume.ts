@@ -400,7 +400,7 @@ const SECTION_ALIASES: Array<[RegExp, string]> = [
   [/^references?$/i, "references"],
 ];
 
-function sectionOf(heading: string): string | undefined {
+export function sectionOf(heading: string): string | undefined {
   const clean = heading.replace(/[:\-–—]+\s*$/, "").trim();
   return SECTION_ALIASES.find(([pattern]) => pattern.test(clean))?.[1];
 }

@@ -1,7 +1,8 @@
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { withFileLock, writeFileAtomic, writeJsonAtomic } from "./atomic.js";
-import { PROFILE_DIR } from "./paths.js";
+import { DEFAULT_PROFILE_ID, database } from "./db.js";
+import { profileDirFor } from "./paths.js";
 import { CvError, parseResume, type ParsedResume } from "./cvfile.js";
 
 /**
@@ -25,8 +26,20 @@ import { CvError, parseResume, type ParsedResume } from "./cvfile.js";
  * a `cv.pdf` that some later attachment lookup would find and send.
  */
 
-const INDEX_FILE = join(PROFILE_DIR, "resumes.json");
-const RESUMES_DIR = join(PROFILE_DIR, "resumes");
+const indexFile = (profileId = DEFAULT_PROFILE_ID) => join(profileDirFor(profileId), "resumes.json");
+const resumesDir = (profileId = DEFAULT_PROFILE_ID) => join(profileDirFor(profileId), "resumes");
+
+function resumeDirFor(id: string, profileId = DEFAULT_PROFILE_ID): string {
+  if (!id || id.includes("/") || id.includes("\\") || id.includes("\0") || id === "." || id === "..") {
+    throw new CvError(`invalid resume id "${id}"`);
+  }
+  const base = resolve(resumesDir(profileId));
+  const resolved = resolve(base, id);
+  if (!resolved.startsWith(base + sep)) {
+    throw new CvError(`invalid resume id "${id}"`);
+  }
+  return resolved;
+}
 
 export interface ResumeEntry {
   id: string;
@@ -61,9 +74,9 @@ function idFor(label: string): string {
   return `${slug || "resume"}-${Date.now().toString(36)}`;
 }
 
-async function readIndex(): Promise<ResumeLibrary> {
+async function readIndex(profileId = DEFAULT_PROFILE_ID): Promise<ResumeLibrary> {
   try {
-    const parsed = JSON.parse(await readFile(INDEX_FILE, "utf8")) as Partial<ResumeLibrary>;
+    const parsed = JSON.parse(await readFile(indexFile(profileId), "utf8")) as Partial<ResumeLibrary>;
     const resumes = Array.isArray(parsed.resumes) ? parsed.resumes : [];
     const active =
       typeof parsed.active === "string" && resumes.some((r) => r.id === parsed.active)
@@ -82,26 +95,28 @@ async function readIndex(): Promise<ResumeLibrary> {
  * server and a cold `GET /api/resumes` all go through this. `adoptLegacyCv` returns immediately
  * once anything is in the library, so the cost after the first call is one `readIndex`.
  */
-export async function listResumes(): Promise<ResumeLibrary> {
-  return adoptLegacyCv();
+export async function listResumes(profileId = DEFAULT_PROFILE_ID): Promise<ResumeLibrary> {
+  return adoptLegacyCv(profileId);
 }
 
 /** The one every letter is written from, with its text and the file to attach. */
-export async function activeResume(): Promise<
+export async function activeResume(profileId = DEFAULT_PROFILE_ID): Promise<
   (ResumeEntry & { cv: string; attachmentPath: string }) | undefined
 > {
-  const { active, resumes } = await readIndex();
+  const { active, resumes } = await readIndex(profileId);
   const entry = resumes.find((r) => r.id === active);
   if (!entry) return undefined;
   let cv = "";
+  let directory: string;
   try {
-    cv = await readFile(join(RESUMES_DIR, entry.id, "cv.md"), "utf8");
+    directory = resumeDirFor(entry.id, profileId);
+    cv = await readFile(join(directory, "cv.md"), "utf8");
   } catch {
     // The index knows about a resume whose text is gone. Treat it as empty rather than
     // throwing: the caller's own "no CV on file" gate is the right place to stop.
     return undefined;
   }
-  return { ...entry, cv: cv.trim(), attachmentPath: join(RESUMES_DIR, entry.id, entry.filename) };
+  return { ...entry, cv: cv.trim(), attachmentPath: join(directory, entry.filename) };
 }
 
 /**
@@ -111,13 +126,16 @@ export async function activeResume(): Promise<
  * the other cards had nothing to show — so two resumes could not be compared before choosing between
  * them, which is the main thing a library is for.
  */
-export async function resumeText(id: string): Promise<{ entry: ResumeEntry; text: string }> {
-  const { resumes } = await readIndex();
+export async function resumeText(
+  id: string,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<{ entry: ResumeEntry; text: string }> {
+  const { resumes } = await readIndex(profileId);
   const entry = resumes.find((r) => r.id === id);
   if (!entry) throw new CvError(`no resume with id "${id}"`);
   let text = "";
   try {
-    text = await readFile(join(RESUMES_DIR, id, "cv.md"), "utf8");
+    text = await readFile(join(resumeDirFor(id, profileId), "cv.md"), "utf8");
   } catch {
     // The index knows about a resume whose text is gone; an empty body says so plainly.
   }
@@ -128,13 +146,15 @@ export async function addResume(
   filename: string,
   bytes: Buffer,
   label?: string,
+  profileId = DEFAULT_PROFILE_ID,
 ): Promise<{ entry: ResumeEntry; parsed: ParsedResume; library: ResumeLibrary }> {
   // Parsed before the lock: it reads a PDF, which is slow, and a failure here should not
   // have touched the library at all.
   const parsed = await parseResume(filename, bytes);
+  const file = indexFile(profileId);
 
-  return withFileLock(INDEX_FILE, async () => {
-    const library = await readIndex();
+  return withFileLock(file, async () => {
+    const library = await readIndex(profileId);
     /**
      * Named after what the document says it is, not after the file it arrived in.
      *
@@ -148,7 +168,7 @@ export async function addResume(
       parsed.contact.name.trim().slice(0, 80) ||
       filename;
     const id = idFor(clean);
-    const directory = join(RESUMES_DIR, id);
+    const directory = resumeDirFor(id, profileId);
     await mkdir(directory, { recursive: true });
 
     // The attachment keeps an extension matching its real format, or mail clients mislabel it.
@@ -172,40 +192,48 @@ export async function addResume(
       active: library.active ?? entry.id,
       resumes: [...library.resumes, entry],
     };
-    await writeJsonAtomic(INDEX_FILE, next);
+    await writeJsonAtomic(file, next);
     return { entry, parsed, library: next };
   });
 }
 
-export async function setActive(id: string): Promise<ResumeLibrary> {
-  return withFileLock(INDEX_FILE, async () => {
-    const library = await readIndex();
+export async function setActive(id: string, profileId = DEFAULT_PROFILE_ID): Promise<ResumeLibrary> {
+  const file = indexFile(profileId);
+  return withFileLock(file, async () => {
+    const library = await readIndex(profileId);
     if (!library.resumes.some((r) => r.id === id)) {
       throw new CvError(`no resume with id "${id}"`);
     }
     const next = { ...library, active: id };
-    await writeJsonAtomic(INDEX_FILE, next);
+    await writeJsonAtomic(file, next);
     return next;
   });
 }
 
-export async function renameResume(id: string, label: string): Promise<ResumeLibrary> {
-  return withFileLock(INDEX_FILE, async () => {
-    const library = await readIndex();
+export async function renameResume(
+  id: string,
+  label: string,
+  profileId = DEFAULT_PROFILE_ID,
+): Promise<ResumeLibrary> {
+  const file = indexFile(profileId);
+  return withFileLock(file, async () => {
+    const library = await readIndex(profileId);
     const clean = label.trim().slice(0, 80);
     if (!clean) throw new CvError("a resume needs a name");
     const next: ResumeLibrary = {
       ...library,
       resumes: library.resumes.map((r) => (r.id === id ? { ...r, label: clean } : r)),
     };
-    await writeJsonAtomic(INDEX_FILE, next);
+    await writeJsonAtomic(file, next);
     return next;
   });
 }
 
-export async function removeResume(id: string): Promise<ResumeLibrary> {
-  return withFileLock(INDEX_FILE, async () => {
-    const library = await readIndex();
+export async function removeResume(id: string, profileId = DEFAULT_PROFILE_ID): Promise<ResumeLibrary> {
+  const directory = resumeDirFor(id, profileId);
+  const file = indexFile(profileId);
+  return withFileLock(file, async () => {
+    const library = await readIndex(profileId);
     const remaining = library.resumes.filter((r) => r.id !== id);
     /**
      * Deleting the active resume promotes another rather than leaving none selected.
@@ -223,8 +251,9 @@ export async function removeResume(id: string): Promise<ResumeLibrary> {
      * The other order leaves an orphaned directory nothing points at if the delete fails. This way a
      * failed delete leaves the entry in place and the operation can simply be retried.
      */
-    await rm(join(RESUMES_DIR, id), { recursive: true, force: true });
-    await writeJsonAtomic(INDEX_FILE, next);
+    await rm(directory, { recursive: true, force: true });
+    await writeJsonAtomic(file, next);
+    database().prepare("DELETE FROM cv_data WHERE profile_id = ? AND resume_id = ?").run(profileId, id);
     return next;
   });
 }
@@ -235,44 +264,46 @@ export async function removeResume(id: string): Promise<ResumeLibrary> {
  * Only runs when the library is empty and that file exists, so it is a one-time migration for
  * anyone upgrading rather than something that fights the library afterwards.
  */
-export async function adoptLegacyCv(): Promise<ResumeLibrary> {
-  const existing = await readIndex();
+export async function adoptLegacyCv(profileId = DEFAULT_PROFILE_ID): Promise<ResumeLibrary> {
+  const existing = await readIndex(profileId);
   if (existing.resumes.length > 0) return existing;
+  const dir = profileDirFor(profileId);
+  const file = indexFile(profileId);
 
   // Cheap check before taking the lock; the authoritative one happens inside it.
   let probe = "";
   try {
-    probe = await readFile(join(PROFILE_DIR, "cv.md"), "utf8");
+    probe = await readFile(join(dir, "cv.md"), "utf8");
   } catch {
     return existing;
   }
   if (!probe.trim()) return existing;
 
-  return withFileLock(INDEX_FILE, async () => {
+  return withFileLock(file, async () => {
     // Re-read under the lock: another caller may have adopted it while this one waited.
-    const library = await readIndex();
+    const library = await readIndex(profileId);
     if (library.resumes.length > 0) return library;
 
     let markdown = "";
     try {
-      markdown = await readFile(join(PROFILE_DIR, "cv.md"), "utf8");
+      markdown = await readFile(join(dir, "cv.md"), "utf8");
     } catch {
       return library;
     }
     if (!markdown.trim()) return library;
 
     const id = idFor("my-cv");
-    const directory = join(RESUMES_DIR, id);
+    const directory = resumeDirFor(id, profileId);
     await mkdir(directory, { recursive: true });
     await writeFileAtomic(join(directory, "cv.md"), markdown);
 
     // Bring the old attachment across if one is sitting beside it.
     let filename = "cv.txt";
     try {
-      const entries = await readdir(PROFILE_DIR);
+      const entries = await readdir(dir);
       const found = entries.find((name) => /^cv\.(pdf|docx?)$/i.test(name));
       if (found) {
-        await writeFile(join(directory, found), await readFile(join(PROFILE_DIR, found)));
+        await writeFile(join(directory, found), await readFile(join(dir, found)));
         filename = found;
       } else {
         await writeFile(join(directory, filename), markdown, "utf8");
@@ -291,7 +322,7 @@ export async function adoptLegacyCv(): Promise<ResumeLibrary> {
       notes: ["brought across from the single-CV layout"],
     };
     const next: ResumeLibrary = { active: id, resumes: [entry] };
-    await writeJsonAtomic(INDEX_FILE, next);
+    await writeJsonAtomic(file, next);
     return next;
   });
 }
@@ -303,7 +334,7 @@ export async function adoptLegacyCv(): Promise<ResumeLibrary> {
  * document would a letter actually quote — and asking cvfile that would have made the two
  * modules import each other.
  */
-export async function cvStatus(): Promise<{
+export async function cvStatus(profileId = DEFAULT_PROFILE_ID): Promise<{
   hasText: boolean;
   chars: number;
   hasAttachment: boolean;
@@ -314,8 +345,9 @@ export async function cvStatus(): Promise<{
   /** How many are in the library, so the UI can tell "none yet" from "none selected". */
   count: number;
 }> {
-  const { resumes } = await listResumes();
-  const active = await activeResume();
+  const { resumes } = await listResumes(profileId);
+  const active = await activeResume(profileId);
+  const dir = profileDirFor(profileId);
 
   let text = active?.cv ?? "";
   let attachment: string | undefined = active?.filename;
@@ -323,13 +355,13 @@ export async function cvStatus(): Promise<{
   // A pre-library install still has profile/cv.md and a loose cv.pdf beside it.
   if (!active) {
     try {
-      text = await readFile(join(PROFILE_DIR, "cv.md"), "utf8");
+      text = await readFile(join(dir, "cv.md"), "utf8");
     } catch {
       // No file yet.
     }
     for (const extension of ["pdf", "docx", "doc", "txt"]) {
       try {
-        await readFile(join(PROFILE_DIR, `cv.${extension}`));
+        await readFile(join(dir, `cv.${extension}`));
         attachment = `cv.${extension}`;
         break;
       } catch {
